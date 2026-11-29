@@ -12,6 +12,20 @@ brew install AlexsJones/narsil/narsil && narsil setup
 
 <p align="center"><sub>One request, start to finish: the plan and two subagents at work, the files it touched, then the trace of each step, what it used, and a change of colours. A scripted session: <a href="docs/development.md#screenshots">how it is made</a>.</sub></p>
 
+## Why use narsil?
+
+- **Work survives the terminal.** A daemon owns the session, not the window. Close it, kill it
+  mid-command, reboot: it picks up where it was. Goals run unattended, and say whether they have
+  a finish line.
+- **It remembers in files you can read.** What it knows and what it is doing are Markdown notes,
+  in your Obsidian vault if you have one. Dead ends are written down so it doesn't repeat them.
+- **You can see everything it did, and what it cost.** A trace of every step, and a receipt under
+  every request: calls, tokens, how much was cached. Checked against what five providers report.
+- **Any model, hosted or local.** Switch mid-task, including between providers. It will tell you
+  which local model your machine can run an agent on.
+- **Just enough harness.** About 7,000 tokens of instructions and tools per call. On a first
+  [benchmark](docs/benchmark.md) it matched Claude Code for accuracy and speed with fewer tokens.
+
 A model on its own forgets what it was doing when it stops, loses the thread when its context fills,
 and cannot show you what it did. narsil supplies those three things and otherwise stays out of the
 way: it works with any model, keeps what it knows in Markdown files you can open and edit, and when
