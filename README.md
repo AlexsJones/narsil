@@ -88,6 +88,7 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
 | [Observability](docs/observability.md) | Traces, logs, status and totals |
 | [The terminal UI](docs/tui.md) | Tabs, keys, commands, the side panel |
+| [Benchmark](docs/benchmark.md) | narsil against Claude Code on one task: score, time, tokens |
 | [Development](docs/development.md) | Tests, and how a release is made |
 
 Early software, built and tested on Linux. macOS builds are released but have had little use.
