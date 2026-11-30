@@ -164,12 +164,37 @@ pub fn build(cfg: &Config, paths: &Paths, name: &str) -> Result<Provider> {
     }
 }
 
-pub fn http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+/// Seconds to wait for the next byte of a reply. 0 in the configuration picks by backend: the
+/// Messages API sends pings throughout a stream, so silence there means a dead connection; a
+/// local server can be silent for minutes while it reads the prompt.
+pub fn read_timeout_secs(kind: &str, configured: u64) -> u64 {
+    match (configured, kind) {
+        (0, "anthropic") => 90,
+        (0, _) => 900,
+        (n, _) => n.max(30),
+    }
+}
+
+/// A client that notices a dead connection. A link that drops without a reset (a Wi-Fi roam, a
+/// NAT timeout, a stalled tether) is otherwise found only when the read timeout runs out.
+pub fn http_client(kind: &str, timeout_secs: u64) -> Result<reqwest::Client> {
+    let b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(timeout_secs.max(30)))
-        .user_agent(concat!("narsil/", env!("CARGO_PKG_VERSION")))
-        .build()?)
+        .read_timeout(Duration::from_secs(read_timeout_secs(kind, timeout_secs)))
+        // HTTP/2: ping while a request is open, and drop the connection when no answer comes.
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
+        // HTTP/1.1: the same from the kernel, for a connection that is only being read.
+        .tcp_keepalive(Duration::from_secs(15))
+        .tcp_keepalive_interval(Duration::from_secs(5))
+        .tcp_keepalive_retries(3u32)
+        // Do not keep a connection across a pause long enough for the network to have changed.
+        .pool_idle_timeout(Duration::from_secs(20))
+        .user_agent(concat!("narsil/", env!("CARGO_PKG_VERSION")));
+    // A request written to a dead connection is never acknowledged, and keepalive does not cover that.
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    let b = b.tcp_user_timeout(Duration::from_secs(30));
+    Ok(b.build()?)
 }
 
 /// Parse accumulated tool arguments strictly. Models occasionally emit broken
@@ -187,6 +212,15 @@ pub fn parse_tool_input(raw: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_read_timeout_follows_the_backend_unless_set() {
+        assert_eq!(read_timeout_secs("anthropic", 0), 90);
+        assert_eq!(read_timeout_secs("openai", 0), 900);
+        assert_eq!(read_timeout_secs("anthropic", 600), 600);
+        assert_eq!(read_timeout_secs("openai", 5), 30);
+        assert!(http_client("anthropic", 0).is_ok());
+    }
 
     #[test]
     fn classifies_http_failures() {

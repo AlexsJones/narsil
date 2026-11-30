@@ -319,7 +319,8 @@ pub struct ProviderConfig {
     /// Compact the conversation once it reaches this many tokens. 0: use
     /// `[context] compact_at_tokens`. Set this below a local model's context size.
     pub compact_at_tokens: i64,
-    /// Seconds to wait for the next byte of a streaming response.
+    /// Seconds to wait for the next byte of a streaming response. 0: 90 for the
+    /// Messages API, 900 for an OpenAI-compatible server.
     pub timeout_secs: u64,
     /// Anthropic: let the API re-run a safety-classifier refusal on a fallback model.
     pub refusal_fallback: bool,
@@ -338,7 +339,7 @@ impl Default for ProviderConfig {
             base_url: String::new(),
             api_key_env: String::new(),
             compact_at_tokens: 0,
-            timeout_secs: 900,
+            timeout_secs: 0,
             refusal_fallback: true,
             reasoning_effort: String::new(),
             echo_reasoning: false,
@@ -675,6 +676,7 @@ pub fn render_config(c: &Config) -> String {
         s.push_str(&format!("api_key_env = {}\n", q(&p.api_key_env)));
         s.push_str("# Compact the conversation at this many tokens. 0: [context] compact_at_tokens.\n");
         s.push_str(&format!("compact_at_tokens = {}\n", p.compact_at_tokens));
+        s.push_str("# Seconds to wait for the next byte of a reply. 0: 90 for anthropic, 900 for openai.\n");
         s.push_str(&format!("timeout_secs = {}\n", p.timeout_secs));
         if p.kind == "anthropic" {
             s.push_str("# Re-run a safety-classifier refusal on a fallback model (server side).\n");

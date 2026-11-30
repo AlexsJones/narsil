@@ -38,7 +38,7 @@ impl Client {
         }
         let base_url = cfg.base_url.trim_end_matches('/').to_string();
         Ok(Client {
-            http: http_client(cfg.timeout_secs)?,
+            http: http_client(&cfg.kind, cfg.timeout_secs)?,
             is_openai: base_url.contains("api.openai.com"),
             base_url,
             api_key,

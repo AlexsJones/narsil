@@ -53,7 +53,7 @@ impl Client {
         let base = if cfg.base_url.is_empty() { DEFAULT_BASE } else { cfg.base_url.as_str() };
         let base_url = base.trim_end_matches('/').trim_end_matches("/v1").to_string();
         Ok(Client {
-            http: http_client(cfg.timeout_secs)?,
+            http: http_client(&cfg.kind, cfg.timeout_secs)?,
             first_party: base_url.contains("api.anthropic.com"),
             base_url,
             api_key,
