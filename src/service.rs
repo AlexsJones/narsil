@@ -28,6 +28,22 @@ fn managed_by_systemd() -> bool {
     std::env::var_os("NARSIL_HOME").is_none() && unit_path().exists()
 }
 
+/// Whether the running daemon is the unit's own. One started before the unit was installed, or
+/// by hand, is not, and asking systemd to stop it does nothing.
+fn running_under_systemd() -> bool {
+    managed_by_systemd() && systemctl(&["is-active", "--quiet", UNIT]).unwrap_or(false)
+}
+
+/// The program the unit runs, when it is not the one running now: `narsil restart` from a new
+/// build then starts the old one, since the unit names its program in full.
+fn unit_runs_another() -> Option<PathBuf> {
+    let unit = std::fs::read_to_string(unit_path()).ok()?;
+    let theirs = PathBuf::from(unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?.strip_suffix(" daemon")?);
+    let ours = std::env::current_exe().ok()?;
+    let same = |a: &PathBuf, b: &PathBuf| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    (!same(&theirs, &ours)).then_some(theirs)
+}
+
 fn systemctl(args: &[&str]) -> Result<bool> {
     let status = std::process::Command::new("systemctl").arg("--user").args(args).status().context("running systemctl")?;
     Ok(status.success())
@@ -100,6 +116,9 @@ pub async fn start(paths: &Paths, quiet: bool) -> Result<()> {
         if !systemctl(&["start", UNIT])? {
             bail!("systemctl --user start {UNIT} failed; see `journalctl --user -u narsil`");
         }
+        if let Some(theirs) = unit_runs_another().filter(|_| !quiet) {
+            println!("note: the systemd unit runs {}, not this program; `narsil service install` points it here", theirs.display());
+        }
     } else {
         let exe = std::env::current_exe().context("locating the narsil binary")?;
         let log = std::fs::OpenOptions::new()
@@ -144,7 +163,7 @@ pub async fn stop(paths: &Paths) -> Result<()> {
         println!("narsil is not running");
         return Ok(());
     }
-    if managed_by_systemd() {
+    if running_under_systemd() {
         systemctl(&["stop", UNIT])?;
     } else if let Ok(conn) = Conn::connect(paths).await {
         let _ = conn.call(Command::Shutdown).await;
@@ -180,7 +199,7 @@ pub async fn status(paths: &Paths) -> Result<()> {
         st["pid"],
         up / 3600,
         (up % 3600) / 60,
-        if managed_by_systemd() { ", managed by systemd" } else { "" }
+        if running_under_systemd() { ", managed by systemd" } else { "" }
     );
     if let Some(warning) = outdated(&st) {
         println!("  ! {warning}");
