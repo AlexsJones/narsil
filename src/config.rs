@@ -247,7 +247,7 @@ impl Default for MemoryConfig {
 }
 
 /// Optional link to an Obsidian vault. Off while `vault` is empty.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ObsidianConfig {
     /// Path of the vault folder.
@@ -264,6 +264,8 @@ pub struct ObsidianConfig {
     /// When a request arrives, look in the vault for notes on its subject and
     /// name the best matches to the agent before it starts.
     pub lookup: bool,
+    /// Seconds to wait for the vault's drive to answer before it is treated as away.
+    pub timeout_secs: u64,
 }
 
 impl Default for ObsidianConfig {
@@ -275,6 +277,7 @@ impl Default for ObsidianConfig {
             goal_notes: true,
             exclude: Vec::new(),
             lookup: true,
+            timeout_secs: 2,
         }
     }
 }
@@ -564,7 +567,9 @@ impl Config {
             return Ok(Config::default());
         }
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))
+        let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
+        crate::obsidian::set_wait(cfg.obsidian.timeout_secs);
+        Ok(cfg)
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
@@ -793,7 +798,10 @@ pub fn render_config(c: &Config) -> String {
     s.push_str(&format!("exclude = [{}]\n", c.obsidian.exclude.iter().map(|e| q(e)).collect::<Vec<_>>().join(", ")));
     s.push_str("# When you ask for something, look in the vault for notes on the subject and name the best\n");
     s.push_str("# matches to the agent, so that what you have written down is the first place it looks.\n");
-    s.push_str(&format!("lookup = {}\n\n", c.obsidian.lookup));
+    s.push_str(&format!("lookup = {}\n", c.obsidian.lookup));
+    s.push_str("# Seconds to wait for the vault's drive to answer before it is treated as away. A vault on a\n");
+    s.push_str("# network drive reached over a slow link may need more. /vault in the TUI changes these.\n");
+    s.push_str(&format!("timeout_secs = {}\n\n", c.obsidian.timeout_secs));
 
     s.push_str("[memory]\n");
     s.push_str("# Memory is a folder of Markdown notes that link to each other with [[Title]]. Edit,\n");

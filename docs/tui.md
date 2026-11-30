@@ -158,8 +158,11 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal <objective>` `/goals`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/auto` `/ask` `/reload` `/daemonrestart` `/title <text>`
-`/help`.
+`/logs [errors]` `/theme [name]` `/keys` `/vault` `/auto` `/ask` `/reload` `/daemonrestart`
+`/title <text>` `/help`.
+
+`/vault` shows how the Obsidian vault is reached and why it is away when it is, looks for it again,
+and changes its settings: see [Obsidian](obsidian.md#a-vault-on-a-network-drive).
 
 `/daemonrestart` stops the daemon and starts it again with the narsil program as it is on disk now
 (after an update, say), and gives every open tab a new connection with its session taken up again.

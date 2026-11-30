@@ -424,7 +424,8 @@ fn refresh_locked(store: &Store, root: &Root, force: bool) -> Result<Refresh> {
         store.conn().execute("UPDATE work_items SET path = NULL, mtime = 0, pending = 1 WHERE pending != 2", [])?;
         store.meta_set(META_ROOT, &key)?;
     }
-    if !root.dir.join(MARKER).is_file() {
+    // The vault is asked after first: on a network drive out of reach, looking for the marker would never return.
+    if root.vault.as_ref().is_some_and(|v| !Vault::present(v)) || !root.dir.join(MARKER).is_file() {
         return Ok(unavailable(format!("{} is missing or has been emptied; work is tracked in the index and written out when it returns", root.dir.display())));
     }
     let mut report = Refresh { available: true, ..Default::default() };

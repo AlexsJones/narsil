@@ -66,10 +66,11 @@ pub fn root(cfg: &Config, paths: &Paths) -> Root {
 /// when the daemon next looks, `None` it cannot be reached (a vault whose
 /// drive is not mounted).
 pub fn folder_state(root: &Root) -> Option<bool> {
-    if root.dir.join(MARKER).is_file() {
-        return Some(true);
+    // The vault first: on a network drive out of reach, looking for the marker would never return.
+    if root.vault.as_ref().is_some_and(|v| !crate::obsidian::Vault::present(v)) {
+        return None;
     }
-    root.vault.as_ref().is_none_or(|v| crate::obsidian::Vault::present(v)).then_some(false)
+    Some(root.dir.join(MARKER).is_file())
 }
 
 /// What a pass over the folder did.
@@ -229,7 +230,8 @@ fn refresh_locked(store: &Store, root: &Root) -> Result<Refresh> {
         store.memory_mark_all_pending()?;
         store.meta_set(META_ROOT, &key)?;
     }
-    if !root.dir.join(MARKER).is_file() {
+    // The vault is asked after first: on a network drive out of reach, looking for the marker would never return.
+    if !can_start(root) || !root.dir.join(MARKER).is_file() {
         return Ok(unavailable(format!(
             "{} is missing or has been emptied (a drive that is not mounted, or the folder was removed). Memory \
              is served from the index and new entries are held. If the folder is gone for good, \

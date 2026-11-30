@@ -80,6 +80,9 @@ cargo build && docs/screenshots/make.sh        # needs tmux, git, python3 with P
 (`assets/demo.gif`): the terminal is read five times a second and each reading drawn as a frame. It
 needs ffmpeg as well.
 
+`docs/screenshots/vault.sh` films the `/vault` window for `docs/img/vault.gif`, with a vault whose
+drive goes away and comes back.
+
 ## Releasing
 
 The git tag is the version. Pushing one releases it:

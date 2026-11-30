@@ -48,6 +48,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/voice", "", "start or stop voice input"),
     cmd("/logs", "[errors]", "the log, filtered, in a window"),
     cmd("/keys", "", "the key bindings in force"),
+    cmd("/vault", "", "the Obsidian vault: its connection and settings"),
     cmd("/help", "", "keys and commands"),
     cmd("/quit", "", "leave; work continues"),
 ];

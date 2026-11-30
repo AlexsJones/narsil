@@ -12,7 +12,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::net::ToSocketAddrs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -368,12 +371,141 @@ pub fn read_note(path: &Path) -> Option<String> {
     if small { std::fs::read_to_string(path).ok() } else { None }
 }
 
+/// How long a drive is given to answer, in seconds: `[obsidian] timeout_secs`.
+static WAIT_SECS: AtomicU64 = AtomicU64::new(2);
+
+/// Set from the configuration each time it is read.
+pub fn set_wait(secs: u64) {
+    WAIT_SECS.store(secs.clamp(1, 120), Ordering::Relaxed);
+}
+
+fn wait() -> Duration {
+    Duration::from_secs(WAIT_SECS.load(Ordering::Relaxed))
+}
+
+/// How the vault's folder is reached, for saying why a vault is away.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Link {
+    /// Whether the vault answered and is there.
+    pub there: bool,
+    /// A question put to the drive earlier is still waiting for its answer.
+    pub waiting: bool,
+    /// The drive the folder is on, when it is a network drive: what is mounted, and how ("nfs").
+    pub drive: Option<(String, String)>,
+    /// The machine that serves it, and whether it answered a knock just now.
+    pub server: Option<(String, bool)>,
+}
+
+impl Link {
+    /// Look at the vault at `root`. This waits for the drive and then for the server, so it is
+    /// not for the thread that draws.
+    pub fn look(root: &Path) -> Link {
+        let there = Vault::present(root);
+        let waiting = UNANSWERED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(root);
+        let drive = std::fs::read_to_string("/proc/self/mounts").ok().and_then(|mounts| network_drive(&mounts, root));
+        let server = drive.as_ref().and_then(|(what, how)| server_of(what, how)).map(|(host, port)| {
+            let up = (host.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut found| found.next())
+                .is_some_and(|at| std::net::TcpStream::connect_timeout(&at, Duration::from_millis(1500)).is_ok());
+            (host, up)
+        });
+        Link { there, waiting, drive, server }
+    }
+
+    /// One line on the state of things, as the /vault window shows it.
+    pub fn describe(&self) -> String {
+        match (self.there, &self.server) {
+            (true, _) => "connected".to_string(),
+            (false, Some((host, false))) => format!("away: {host} cannot be reached from this network"),
+            (false, Some((host, true))) if self.waiting => format!("away: {host} is in reach again, and the drive has yet to answer"),
+            (false, Some((host, true))) => format!("away: {host} is in reach, but no vault is at this folder"),
+            (false, None) if self.waiting => "away: the drive does not answer".to_string(),
+            (false, None) => "away: no vault is at this folder (a drive not mounted, or the wrong folder)".to_string(),
+        }
+    }
+
+    /// The network drive the vault is on, in words: empty for a folder on this machine.
+    pub fn drive_line(&self) -> String {
+        self.drive.as_ref().map(|(what, how)| format!("the vault is on a network drive: {how} from {what}")).unwrap_or_default()
+    }
+}
+
+/// The network drive `root` is on, from the kernel's list of what is mounted: what is mounted
+/// there and how. None for a folder on this machine's own disks.
+fn network_drive(mounts: &str, root: &Path) -> Option<(String, String)> {
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split(' ');
+            let (what, at, how) = (parts.next()?, parts.next()?, parts.next()?);
+            // A space in a mount point is written \040 there.
+            let at = PathBuf::from(at.replace("\\040", " "));
+            root.starts_with(&at).then(|| (at.components().count(), what.to_string(), how.to_string()))
+        })
+        .max_by_key(|(depth, _, _)| *depth)
+        .filter(|(_, _, how)| how.starts_with("nfs") || matches!(how.as_str(), "cifs" | "smb3" | "fuse.sshfs" | "9p"))
+        .map(|(_, what, how)| (what, how))
+}
+
+/// The machine a network drive is served from and the port it is served on: `host:/path` for
+/// NFS and sshfs (which may have `user@` before it), `//host/share` for SMB.
+fn server_of(what: &str, how: &str) -> Option<(String, u16)> {
+    let (host, port) = match how {
+        "cifs" | "smb3" => (what.strip_prefix("//")?.split('/').next()?, 445),
+        "fuse.sshfs" => (what.split_once(':')?.0.rsplit('@').next()?, 22),
+        _ if how.starts_with("nfs") => (what.rsplit_once(":/")?.0, 2049),
+        _ => return None,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (!host.is_empty()).then(|| (host.to_string(), port))
+}
+
+/// Questions put to a drive that have had no answer yet, by the folder asked about.
+static UNANSWERED: LazyLock<Mutex<HashMap<PathBuf, mpsc::Receiver<bool>>>> = LazyLock::new(Default::default);
+
+/// Ask something of the files under `root` and wait no longer than `wait` for the answer: false
+/// when none comes. A hard NFS mount whose server is out of reach holds whoever asks until the
+/// server returns, which may be never, so the asking is done on a thread that can be left
+/// behind. While that thread waits nothing more is asked, and the answer is false at once.
+fn answers(root: &Path, wait: Duration, ask: impl FnOnce() -> bool + Send + 'static) -> bool {
+    let mut unanswered = UNANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(earlier) = unanswered.get(root) {
+        if matches!(earlier.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return false;
+        }
+        // The drive has answered at last: ask afresh, since that answer is an old one.
+        unanswered.remove(root);
+        tracing::info!("{} answers again", root.display());
+    }
+    let (tx, rx) = mpsc::channel();
+    let asked = std::thread::Builder::new().name("narsil-drive".into()).spawn(move || {
+        let _ = tx.send(ask());
+    });
+    if asked.is_err() {
+        return false;
+    }
+    match rx.recv_timeout(wait) {
+        Ok(answer) => answer,
+        Err(_) => {
+            tracing::warn!("{} did not answer in {} s (a network drive out of reach?); treating it as away", root.display(), wait.as_secs());
+            unanswered.insert(root.to_path_buf(), rx);
+            false
+        }
+    }
+}
+
 impl Vault {
     /// Whether a vault is really at `root`. A drive that is not mounted leaves
     /// an empty folder with the right name, which must not be mistaken for a
-    /// vault with nothing in it.
+    /// vault with nothing in it. A network drive whose server cannot be reached
+    /// does not answer at all, so the question is given `[obsidian] timeout_secs`.
     pub fn present(root: &Path) -> bool {
-        root.is_dir() && (root.join(".obsidian").is_dir() || std::fs::read_dir(root).is_ok_and(|mut d| d.next().is_some()))
+        let at = root.to_path_buf();
+        answers(root, wait(), move || {
+            at.is_dir() && (at.join(".obsidian").is_dir() || std::fs::read_dir(&at).is_ok_and(|mut d| d.next().is_some()))
+        })
     }
 
     /// The configured vault, if the integration is on and the vault is there.
@@ -844,6 +976,45 @@ pub fn known_vaults() -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use crate::store::NewSession;
+
+    #[test]
+    fn a_network_drive_and_its_server_are_read_from_what_is_mounted() {
+        let mounts = "/dev/nvme0n1p3 / btrfs rw 0 0\n\
+                      /dev/nvme0n1p3 /home btrfs rw 0 0\n\
+                      192.168.1.199:/volume1/obsidian /home/me/nas/Obsidian\\040Mount nfs rw,hard 0 0\n\
+                      //nas.local/share /mnt/smb cifs rw 0 0\n\
+                      me@box:/srv/notes /mnt/ssh fuse.sshfs rw 0 0\n";
+        let drive = network_drive(mounts, Path::new("/home/me/nas/Obsidian Mount/creation")).unwrap();
+        assert_eq!(drive, ("192.168.1.199:/volume1/obsidian".to_string(), "nfs".to_string()));
+        assert_eq!(server_of(&drive.0, &drive.1), Some(("192.168.1.199".to_string(), 2049)));
+        assert_eq!(network_drive(mounts, Path::new("/home/me/Vault")), None, "a folder on this machine's disk");
+        let smb = network_drive(mounts, Path::new("/mnt/smb/Vault")).unwrap();
+        assert_eq!(server_of(&smb.0, &smb.1), Some(("nas.local".to_string(), 445)));
+        let ssh = network_drive(mounts, Path::new("/mnt/ssh")).unwrap();
+        assert_eq!(server_of(&ssh.0, &ssh.1), Some(("box".to_string(), 22)));
+        assert_eq!(server_of("[fd00::1]:/export", "nfs4"), Some(("fd00::1".to_string(), 2049)));
+
+        let away = Link { there: false, waiting: true, drive: Some(drive), server: Some(("192.168.1.199".into(), false)) };
+        assert_eq!(away.describe(), "away: 192.168.1.199 cannot be reached from this network");
+        assert_eq!(away.drive_line(), "the vault is on a network drive: nfs from 192.168.1.199:/volume1/obsidian");
+        assert_eq!(Link { there: true, ..Default::default() }.describe(), "connected");
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_is_away_and_is_not_asked_again_until_it_does() {
+        let root = PathBuf::from(format!("/narsil-test-drive-{}", crate::util::new_id()));
+        let (release, held) = mpsc::channel::<()>();
+        let began = std::time::Instant::now();
+        // The first question hangs, as a read of a hard NFS mount does with its server gone.
+        assert!(!answers(&root, Duration::from_millis(50), move || held.recv().is_ok()));
+        // While it hangs, nothing more is asked, and the answer comes at once.
+        assert!(!answers(&root, Duration::from_secs(30), || panic!("asked a drive that has not answered")));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // The server returns: the old question is answered, and the next one is asked afresh.
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(answers(&root, Duration::from_secs(5), || true));
+    }
 
     /// A vault in a fresh temporary folder, removed when dropped.
     struct TempVault(Vault);

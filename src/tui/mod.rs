@@ -9,6 +9,7 @@ mod models;
 mod render;
 mod theme;
 mod trace;
+mod vault;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -105,6 +106,7 @@ Obsidian (when a vault is set under [obsidian] in config.toml)
   ◈ in purple marks everything that touches your vault: a search or read of your notes, a file
   tool or command that reaches into it, and the notes narsil names when you ask for something.
   The status line shows ◈ vault, how many parts of it you have closed, and when it is away.
+  /vault           how the vault is reached and why it is away, look again, and change its settings
 
 Memory (a folder of linked Markdown notes; edit them in any editor, or in Obsidian)
   /memory [query]  list or search          /remember <text>     save a global memory
@@ -145,6 +147,8 @@ enum Overlay {
     Budget { goal: String, sel: usize },
     /// The themes, the one under the selection in force as it is moved over, and the one to go back to.
     Themes { sel: usize, before: String },
+    /// How the Obsidian vault is reached, and its settings.
+    Vault(vault::VaultView),
 }
 
 /// What can be given to a goal with no finish line: what is shown, and the action that gives it.
@@ -280,6 +284,8 @@ enum Bg {
     Done { label: String, result: Result<Value, String> },
     Voice(Result<String, String>),
     Models { result: Result<Value, String>, view: PickerView },
+    /// The vault at `root` has been looked at: `full` when its drive and server were too, for /vault.
+    Vault { root: std::path::PathBuf, link: crate::obsidian::Link, full: bool },
 }
 
 /// What to open once the model lists have arrived.
@@ -380,6 +386,11 @@ struct App {
     budget_asked: std::collections::HashSet<String>,
     /// The Obsidian vault: None when none is set, else whether it can be reached, and when that was last checked.
     vault: Option<(bool, Instant)>,
+    /// When the vault was last asked after. The asking is done off this thread: a network drive
+    /// out of reach takes its time to say nothing.
+    vault_asked: Instant,
+    /// Whether it has been said that `[obsidian] vault` names the folder above the vault.
+    vault_inside_said: bool,
     bg_tx: mpsc::UnboundedSender<Bg>,
     /// The key bindings in force, shared by every tab.
     keys: Arc<KeyMap>,
@@ -843,12 +854,6 @@ pub async fn run(paths: Paths, cfg: Config, opts: Opts) -> Result<()> {
             app.note(warning);
         }
     }
-    if let Some(inner) = crate::obsidian::Vault::open(&app.cfg).and_then(|v| v.vault_inside()) {
-        app.note(format!(
-            "obsidian: [obsidian] vault names the folder above your vault; the vault itself is {}. `narsil doctor` says more.",
-            inner.display()
-        ));
-    }
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
@@ -934,6 +939,8 @@ impl App {
             trace: None,
             budget_asked: Default::default(),
             vault: None,
+            vault_asked: Instant::now(),
+            vault_inside_said: false,
             bg_tx,
             keys,
             want_keys: false,
@@ -950,22 +957,95 @@ impl App {
     }
 
     /// See whether the Obsidian vault is there, for the status line and for
-    /// marking what touches it.
+    /// marking what touches it. The answer comes back as `Bg::Vault`.
     fn check_vault(&mut self) {
         let set = self.cfg.obsidian.vault.trim();
-        let was = self.vault.map(|(there, _)| there);
-        self.vault = (!set.is_empty()).then(|| (crate::obsidian::Vault::present(&crate::util::expand_tilde(set)), Instant::now()));
         render::set_vault(&if set.is_empty() { String::new() } else { crate::util::expand_tilde(set).to_string_lossy().into_owned() });
-        if was != self.vault.map(|(there, _)| there) {
+        if set.is_empty() && self.vault.take().is_some() {
             self.dirty = true;
         }
+        self.look_at_vault(false);
+    }
+
+    /// Ask after the vault on another thread. `full` also finds the drive it is on and knocks
+    /// at the machine that serves it, which is what /vault shows.
+    fn look_at_vault(&mut self, full: bool) {
+        self.vault_asked = Instant::now();
+        let set = self.cfg.obsidian.vault.trim();
+        if set.is_empty() {
+            return;
+        }
+        let root = crate::util::expand_tilde(set);
+        let tx = self.bg_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let link = if full {
+                crate::obsidian::Link::look(&root)
+            } else {
+                crate::obsidian::Link { there: crate::obsidian::Vault::present(&root), ..Default::default() }
+            };
+            let _ = tx.send(Bg::Vault { root, link, full });
+        });
+    }
+
+    /// What was found when the vault was asked after.
+    fn vault_seen(&mut self, root: std::path::PathBuf, link: crate::obsidian::Link, full: bool) {
+        let set = self.cfg.obsidian.vault.trim();
+        if set.is_empty() || crate::util::expand_tilde(set) != root {
+            return; // an answer about a vault that is no longer the one set
+        }
+        if self.vault.map(|(there, _)| there) != Some(link.there) {
+            self.dirty = true;
+        }
+        self.vault = Some((link.there, Instant::now()));
+        if link.there && !std::mem::replace(&mut self.vault_inside_said, true) {
+            if let Some(inner) = crate::obsidian::Vault::open(&self.cfg).and_then(|v| v.vault_inside()) {
+                self.note(format!(
+                    "obsidian: [obsidian] vault names the folder above your vault; the vault itself is {}. `narsil doctor` says more.",
+                    inner.display()
+                ));
+            }
+        }
+        if let (true, Overlay::Vault(view)) = (full, &mut self.overlay) {
+            view.link = Some(link);
+            self.dirty = true;
+        }
+    }
+
+    fn open_vault(&mut self) {
+        self.overlay = Overlay::Vault(vault::VaultView::new(self.cfg.obsidian.clone(), crate::obsidian::known_vaults()));
+        self.look_at_vault(true);
+    }
+
+    /// Keep the vault's settings as /vault left them: in config.toml, here, and in the daemon.
+    async fn keep_vault(&mut self, obsidian: crate::config::ObsidianConfig) {
+        // Only these settings are changed, in the file as it stands now.
+        let kept = Config::load(&self.paths).and_then(|mut cfg| {
+            cfg.obsidian = obsidian.clone();
+            cfg.save(&self.paths)
+        });
+        crate::obsidian::set_wait(obsidian.timeout_secs);
+        self.cfg.obsidian = obsidian;
+        self.vault_inside_said = false;
+        let said = match kept {
+            Err(e) => format!("in force here for now, but could not be saved: {e:#}"),
+            Ok(()) => match self.conn.call(Command::Reload).await {
+                Ok(_) => "kept in config.toml, and the daemon has read it".to_string(),
+                Err(e) => format!("kept in config.toml, but the daemon has not read it (/reload asks again): {e:#}"),
+            },
+        };
+        if let Overlay::Vault(view) = &mut self.overlay {
+            view.said = said;
+        }
+        self.check_vault();
+        self.look_at_vault(true);
+        self.dirty = true;
     }
 
     /// Ten times a second: spinners, messages that time out, views that follow a run.
     fn on_tick(&mut self) {
         // A vault on a drive that comes and goes: look again now and then.
-        if self.vault.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(15)) {
-            self.check_vault();
+        if !self.cfg.obsidian.vault.trim().is_empty() && self.vault_asked.elapsed() > Duration::from_secs(15) {
+            self.look_at_vault(false);
         }
         if self.busy() {
             self.spin += 1;
@@ -1503,6 +1583,7 @@ impl App {
                     Err(e) => self.error(format!("could not list models: {e}")),
                 }
             }
+            Bg::Vault { root, link, full } => self.vault_seen(root, link, full),
             Bg::Voice(result) => {
                 self.transcribing = false;
                 match result {
@@ -2611,6 +2692,7 @@ impl App {
                 }
             }
             "/keys" => self.want_keys = true,
+            "/vault" => self.open_vault(),
             "/theme" => {
                 let names = theme::names();
                 if arg.is_empty() {
@@ -2906,6 +2988,17 @@ impl App {
 
     async fn overlay_key(&mut self, key: KeyEvent) {
         let code = key.code;
+        if let Overlay::Vault(view) = &mut self.overlay {
+            // Letters are text while a setting is typed, so this window has its own keys.
+            match view.key(key) {
+                vault::Act::Nothing => {}
+                vault::Act::Close => self.overlay = Overlay::None,
+                vault::Act::Look => self.look_at_vault(true),
+                vault::Act::Keep(cfg) => self.keep_vault(cfg).await,
+            }
+            self.dirty = true;
+            return;
+        }
         if let Overlay::Models(p) = &mut self.overlay {
             // Letters go to the filter here, so this list has its own keys.
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -3016,7 +3109,7 @@ impl App {
                 KeyCode::Enter => open_provider = data.all.get(*sel).map(|p| p.name.clone()),
                 _ => {}
             },
-            Overlay::Models(_) => {}
+            Overlay::Models(_) | Overlay::Vault(_) => {}
             Overlay::Sessions { list, sel } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(list.len().saturating_sub(1)),
@@ -4034,6 +4127,7 @@ impl App {
                 let (lines, sel) = p.lines();
                 (p.title(), lines, sel, "type to filter · enter select · tab session/new sessions/subagents · esc")
             }
+            Overlay::Vault(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
             Overlay::Providers { data, sel } => (
                 "providers".into(),
                 data.provider_lines(),

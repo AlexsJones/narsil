@@ -54,4 +54,41 @@ the index, new entries are held, and they are written into the vault when it ret
 written into the empty mount point. If the memory folder is lost for good, `narsil memory restore`
 writes every entry out again.
 
+## A vault on a network drive
+
+A vault on a NAS is there at home and gone everywhere else. A drive that is not mounted leaves an
+empty folder, which is easy to see. A network drive that is mounted but whose server is out of reach
+is worse: reading it does not fail, it waits, for as long as the server stays away (an NFS `hard`
+mount, the default, waits for ever). So narsil gives the drive `[obsidian] timeout_secs` seconds to
+answer, two unless you say otherwise, and treats the vault as away when it does not. The TUI opens,
+the daemon starts, memory is served from the index, and the vault tools tell the agent the vault is
+away. While that question is still waiting on the drive nothing more is asked of it, so being away
+costs the wait once, not on every look. When the server is in reach again the vault is found the
+next time it is looked for, within fifteen seconds in the TUI.
+
+`/vault` in the TUI is where to see and change all this:
+
+<p align="center"><img src="img/vault.gif" alt="The /vault window: the vault is away, it is looked for again and found, the wait is changed to ten seconds and a setting is switched off" width="880"></p>
+
+<p align="center"><sub><code>/vault</code>: why the vault is away, looking again once it is back, and changing its settings.</sub></p>
+
+- **connection** says whether the vault is there and, when it is not, why: no vault at that folder,
+  a drive that does not answer, or the machine that serves it out of reach from this network (for
+  NFS, SMB and sshfs it is named, and knocked at). `enter` on it, or `r` from any row, looks again
+  now.
+- **vault**, **narsil's folder**, **wait** and **closed parts** are typed: `enter` to change one,
+  `enter` again to keep it, `esc` to leave it as it was. While the vault's path is being typed,
+  `tab` offers the vaults the Obsidian app on this machine knows. An empty path turns the
+  integration off. Closed parts are separated by commas.
+- **memory notes**, **a note per goal** and **look up notes** are switched with `enter`.
+
+What is kept is written to `config.toml` and read by the daemon at once; there is no need to
+restart anything. Raise the wait for a vault reached over a slow link (a VPN, a relayed tunnel),
+where a healthy drive can take more than two seconds to answer the first question.
+
+Away from home, the drive itself can be brought back in reach by routing to the NAS through a
+machine that stays at home: with Tailscale, advertise the NAS's address from that machine
+(`tailscale set --advertise-routes=<nas address>/32`), approve the route, and accept routes on the
+laptop (`tailscale set --accept-routes`). The mount then answers again without being remounted.
+
 What is in a note the agent reads is sent to the model provider, like anything else it reads.
