@@ -64,13 +64,13 @@ Keys (f1 or /keys lists all of them as they are bound now; [keys] in config.toml
   {scroll_up} / {scroll_down:<12} scroll                  up / down            input history
   {expand_tools:<16} expand tool output      {thinking:<20} show or hide thinking
   {voice:<16} voice input             {quit:<20} quit (work continues)
-  {panel:<16} complete a command being typed; otherwise pop the goal and work panel in and
-                   out. In it, up/down jumps the conversation to where each work item, subagent
-                   or milestone was last touched; enter opens a subagent; {interrupt} returns to the end
-  {files:<16} pop the file explorer in and out. In it, up/down moves, enter opens a folder,
-                   or a file as a window on what narsil has done to it; with a vault connected the
-                   lower half lists its notes (tab or shift+up/down moves between the halves, / then
-                   typing searches them, enter opens a note); {interrupt} leaves it shown
+  {files:<16} complete a command being typed; otherwise pop the file explorer in and out. In it,
+                   up/down moves, enter opens a folder, or a file as a window on what narsil has done
+                   to it; with a vault connected the lower half lists its notes (shift+up/down moves
+                   between the halves, / then typing searches them, enter opens a note); {interrupt} leaves it shown
+  {panel:<16} pop the goal and work panel in and out. In it, up/down jumps the conversation to
+                   where each work item, subagent or milestone was last touched; enter opens a subagent;
+                   {interrupt} returns to the end
 
 Tabs (each tab is a session of its own; they all keep working at once)
   {new_tab:<16} new tab                 {close_tab:<20} close this tab
@@ -108,7 +108,7 @@ Sessions
   /daemonrestart   stop and start the daemon (after an update, say) and reconnect every tab
   /files           the file explorer on the left ({files}): the folder this session works in, with what
                    narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey. With a
-                   vault connected, the lower half lists its notes: tab or shift+up/down switches halves,
+                   vault connected, the lower half lists its notes: shift+up/down switches halves,
                    / then typing searches them, enter opens a note
   /cleargoal       clear the side panel: drop what is unfinished in this directory's plan (and
                    cancel this session's goal); what was done stays on record
@@ -2149,15 +2149,6 @@ impl App {
                 _ => {}
             }
         }
-        // Tab moves between the two halves, once both are there.
-        if key.code == KeyCode::Tab {
-            if !self.vault_notes.is_empty() {
-                self.files_side = if in_vault { FilesSide::Tree } else { FilesSide::Vault };
-                self.dirty = true;
-                return true;
-            }
-            return false;
-        }
         if in_vault {
             return self.vault_notes_key(key);
         }
@@ -2382,8 +2373,8 @@ impl App {
     /// The upper half of the explorer: the directory tree, as it was before the pane split.
     fn draw_file_tree(&self, f: &mut Frame, area: Rect, focus: bool) {
         let hint = match (focus, area.width) {
-            (true, w) if w >= 34 => " ↑↓ · enter open, go to · tab vault · esc ",
-            (true, _) => " ↑↓ enter tab esc ",
+            (true, w) if w >= 34 => " ↑↓ · enter open, go to · shift+↓ vault · esc ",
+            (true, _) => " ↑↓ enter shift+↓ esc ",
             (false, w) if w >= 36 => " + new  ~ changed  ○ read  ▶ now ",
             (false, w) if w >= 24 => " +new ~chg ○read ▶now ",
             (false, _) => "",
@@ -2463,7 +2454,7 @@ impl App {
         let n = matches.len();
         let hint: String = match (focus, searching, area.width) {
             (true, true, _) => " type to filter · enter open · esc clear ".to_string(),
-            (true, false, w) if w >= 46 => " / search · ↑↓ · enter open note · tab files · esc ".to_string(),
+            (true, false, w) if w >= 46 => " / search · ↑↓ · enter open note · shift+↑ files · esc ".to_string(),
             (true, false, w) if w >= 34 => " / search · ↑↓ enter open note · esc ".to_string(),
             (true, false, _) => " / ↑↓ enter esc ".to_string(),
             (false, _, _) => format!(" {n} notes "),
@@ -3298,7 +3289,7 @@ impl App {
             self.panel_focus = false;
         }
 
-        if action != Some(Action::Panel) && key.code != KeyCode::BackTab {
+        if key.code != KeyCode::Tab && key.code != KeyCode::BackTab {
             // Any other key ends a run through the matching commands.
             self.completing = None;
         }
@@ -3315,16 +3306,14 @@ impl App {
                 return;
             }
             Some(Action::Panel) => {
-                if !self.complete_command(false) {
+                // Shift+tab walks back through the matches; else pop the objectives panel.
+                if !(self.completing.is_some() && self.complete_command(true)) {
                     self.toggle_panel();
                 }
                 return;
             }
             Some(Action::Files) => {
-                // While walking through the commands that fit, shift+tab walks back.
-                if self.completing.is_some() && key.code == KeyCode::BackTab {
-                    self.complete_command(true);
-                } else {
+                if !self.complete_command(false) {
                     self.toggle_files();
                 }
                 return;
@@ -3382,7 +3371,7 @@ impl App {
             KeyCode::Backspace if ctrl || alt => self.input.delete_word(),
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
-            // Shift+tab walks back through the matching commands, or goes to the panel like tab.
+            // Shift+tab walks back through the matching commands, or pops the goal and work panel.
             KeyCode::BackTab => {
                 if !self.complete_command(true) {
                     self.toggle_panel();

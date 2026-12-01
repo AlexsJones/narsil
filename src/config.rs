@@ -230,13 +230,13 @@ impl Default for KeysConfig {
             goto_tab_with: "none".into(),
             keys: "f1 alt+k".into(),
             interrupt: "esc".into(),
-            panel: "tab".into(),
+            panel: "shift+tab".into(),
             expand_tools: "ctrl+o".into(),
             thinking: "alt+t".into(),
             voice: "f2".into(),
             scroll_up: "pageup".into(),
             scroll_down: "pagedown".into(),
-            files: "shift+tab".into(),
+            files: "tab".into(),
             quit: "ctrl+d".into(),
         }
     }

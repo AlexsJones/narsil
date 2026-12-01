@@ -141,13 +141,13 @@ const ACTIONS: [(Action, &str, &str, &str); 15] = [
     (Action::GotoTab, "goto_tab", "then 1 … 9: go to that tab (or ←/→, t new, w close)", "Tabs"),
     (Action::Keys, "keys", "show this list", "Tabs"),
     (Action::Interrupt, "interrupt", "interrupt the agent; from a subagent, go back", "Session"),
-    (Action::Panel, "panel", "complete a command; else pop the goal and work panel in and out", "Session"),
+    (Action::Panel, "panel", "pop the goal and work panel in and out", "Session"),
     (Action::ExpandTools, "expand_tools", "expand or fold tool output", "Session"),
     (Action::Thinking, "thinking", "show or hide the model's thinking", "Session"),
     (Action::Voice, "voice", "start or stop voice input", "Session"),
     (Action::ScrollUp, "scroll_up", "scroll the conversation up", "Session"),
     (Action::ScrollDown, "scroll_down", "scroll the conversation down", "Session"),
-    (Action::Files, "files", "pop the file explorer in and out", "Session"),
+    (Action::Files, "files", "complete a command; else pop the file explorer in and out", "Session"),
     (Action::Quit, "quit", "leave narsil (work carries on)", "Session"),
 ];
 
@@ -286,9 +286,10 @@ mod tests {
         assert_eq!(map.action(&key(KeyCode::Right, KeyModifiers::CONTROL)), None, "word movement is left alone");
         assert_eq!(map.action(&key(KeyCode::F(1), KeyModifiers::NONE)), Some(Action::Keys));
         assert_eq!(map.action(&key(KeyCode::Char('k'), KeyModifiers::ALT)), Some(Action::Keys));
-        assert_eq!(map.action(&key(KeyCode::Tab, KeyModifiers::NONE)), Some(Action::Panel));
-        assert_eq!(map.action(&key(KeyCode::BackTab, KeyModifiers::SHIFT)), Some(Action::Files), "shift+tab, as a terminal reports it");
-        assert_eq!(map.label(Action::Files), "shift+tab");
+        assert_eq!(map.action(&key(KeyCode::Tab, KeyModifiers::NONE)), Some(Action::Files));
+        assert_eq!(map.action(&key(KeyCode::BackTab, KeyModifiers::SHIFT)), Some(Action::Panel), "shift+tab, as a terminal reports it");
+        assert_eq!(map.label(Action::Files), "tab");
+        assert_eq!(map.label(Action::Panel), "shift+tab");
         assert_eq!(map.action(&key(KeyCode::Esc, KeyModifiers::NONE)), Some(Action::Interrupt));
         assert_eq!(map.action(&key(KeyCode::Char('t'), KeyModifiers::NONE)), None, "plain typing is never an action");
         assert_eq!(map.action(&key(KeyCode::Char('g'), KeyModifiers::CONTROL)), Some(Action::GotoTab));
