@@ -62,7 +62,9 @@ Keys (f1 or /keys lists all of them as they are bound now; [keys] in config.toml
                    out. In it, up/down jumps the conversation to where each work item, subagent
                    or milestone was last touched; enter opens a subagent; esc returns to the end
   shift+tab        pop the file explorer in and out. In it, up/down moves, enter opens a folder,
-                   or a file as a window on what narsil has done to it; esc leaves it shown
+                   or a file as a window on what narsil has done to it; with a vault connected the
+                   lower half lists its notes (tab moves between the halves, enter opens a note);
+                   esc leaves it shown
 
 Tabs (each tab is a session of its own; they all keep working at once)
   ctrl+t           new tab                 alt+w                close this tab
@@ -81,7 +83,8 @@ Sessions
                    l wraps long lines or cuts them off
   /daemonrestart   stop and start the daemon (after an update, say) and reconnect every tab
   /files           the file explorer on the left (shift+tab): the folder this session works in, with what
-                   narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey
+                   narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey. With a
+                   vault connected, the lower half lists its notes: tab switches halves, enter opens a note
   /cleargoal       clear the side panel: drop what is unfinished in this directory's plan (and
                    cancel this session's goal); what was done stays on record
   /cd <directory>  move this session to another directory (tab completes folder names): its commands, project memory and
@@ -286,12 +289,22 @@ enum Bg {
     Models { result: Result<Value, String>, view: PickerView },
     /// The vault at `root` has been looked at: `full` when its drive and server were too, for /vault.
     Vault { root: std::path::PathBuf, link: crate::obsidian::Link, full: bool },
+    /// The connected vault's notes, relative to its root, found off the UI thread.
+    VaultNotes { root: std::path::PathBuf, notes: Vec<std::path::PathBuf> },
 }
 
 /// What to open once the model lists have arrived.
 enum PickerView {
     Models { only: Option<String>, filter: String },
     Providers,
+}
+
+/// Which half of the file explorer has the keyboard: the directory tree above,
+/// or the connected vault's notes below.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FilesSide {
+    Tree,
+    Vault,
 }
 
 struct App {
@@ -374,6 +387,16 @@ struct App {
     files_last: bool,
     /// The directory the explorer last showed, to notice a move at once.
     files_root: String,
+    /// Which half of the explorer has the keyboard.
+    files_side: FilesSide,
+    /// The notes of the connected vault, relative to its root, for the lower half of the explorer.
+    vault_notes: Vec<std::path::PathBuf>,
+    /// The note in `vault_notes` the keyboard is on.
+    vault_sel: usize,
+    /// When the vault's notes were last asked for, so the ask is not sent every tick.
+    vault_notes_asked: Option<Instant>,
+    /// The root the notes were listed from, so a changed or away vault is noticed.
+    vault_notes_root: std::path::PathBuf,
     /// The request cleared from the panel with /cleargoal: the message it was, so a later one shows again.
     objective_cleared: Option<i64>,
     /// Work the user cleared from the panel with /cleargoal: top-level items no longer shown here.
@@ -933,6 +956,11 @@ impl App {
             files_on_disk: Default::default(),
             files_last: false,
             files_root: String::new(),
+            files_side: FilesSide::Tree,
+            vault_notes: Vec::new(),
+            vault_sel: 0,
+            vault_notes_asked: None,
+            vault_notes_root: std::path::PathBuf::new(),
             objective_cleared: None,
             work_cleared: Default::default(),
             logs: None,
@@ -1052,6 +1080,7 @@ impl App {
             self.dirty = true;
         }
         self.refresh_files(false);
+        self.refresh_vault_notes();
         if self.flash.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
             self.flash = None;
             self.dirty = true;
@@ -1584,6 +1613,16 @@ impl App {
                 }
             }
             Bg::Vault { root, link, full } => self.vault_seen(root, link, full),
+            Bg::VaultNotes { root, notes } => {
+                // Only an answer about the vault still set is kept.
+                if crate::util::expand_tilde(self.cfg.obsidian.vault.trim()) == root {
+                    self.vault_notes = notes;
+                    self.vault_sel = self.vault_sel.min(self.vault_notes.len().saturating_sub(1));
+                    if self.vault_notes.is_empty() && self.files_side == FilesSide::Vault {
+                        self.files_side = FilesSide::Tree;
+                    }
+                }
+            }
             Bg::Voice(result) => {
                 self.transcribing = false;
                 match result {
@@ -1878,6 +1917,46 @@ impl App {
         self.files_read = Some(Instant::now());
     }
 
+    /// Keep the explorer's lower half: the notes of the connected vault, asked for
+    /// off the UI thread so a vault on a slow drive does not stall the screen.
+    fn refresh_vault_notes(&mut self) {
+        if !self.files_visible {
+            return;
+        }
+        let raw = self.cfg.obsidian.vault.trim();
+        if raw.is_empty() {
+            self.vault_notes.clear();
+            self.vault_sel = 0;
+            self.vault_notes_root = std::path::PathBuf::new();
+            self.vault_notes_asked = None;
+            return;
+        }
+        let root = crate::util::expand_tilde(raw);
+        if self.vault_notes_root != root {
+            // A different vault: start afresh.
+            self.vault_notes.clear();
+            self.vault_sel = 0;
+            self.vault_notes_root = root.clone();
+            self.vault_notes_asked = None;
+            self.dirty = true;
+        }
+        // A list that fresh is left alone; one asked for recently is not asked again.
+        if self.vault_notes_asked.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        if !self.vault.is_some_and(|(there, _)| there) {
+            return; // out of reach: nothing to list; asked again once it is back
+        }
+        self.vault_notes_asked = Some(Instant::now());
+        let folder = self.cfg.obsidian.folder.clone();
+        let exclude = self.cfg.obsidian.exclude.clone();
+        let tx = self.bg_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let vault = crate::obsidian::Vault::at(root, &folder, &exclude);
+            let _ = tx.send(Bg::VaultNotes { root: vault.root.clone(), notes: vault.notes() });
+        });
+    }
+
     /// The explorer's key: show it and go to it, then hide it.
     fn toggle_files(&mut self) {
         match (self.files_visible, self.files_focus) {
@@ -1887,6 +1966,7 @@ impl App {
                 self.files_last = true;
                 self.panel_focus = false;
                 self.refresh_files(true);
+                self.refresh_vault_notes();
                 // Start where the work is: the file being worked on, else the last one touched here.
                 let on = |m: files::Mark| self.files_rows.iter().position(|r| !r.dir && !r.elsewhere && r.mark == m);
                 self.files_sel = on(files::Mark::Now)
@@ -1909,7 +1989,23 @@ impl App {
 
     /// Keys while the explorer has the keyboard. Returns false for keys it does not use.
     fn files_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL) || self.files_rows.is_empty() {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        let in_vault = self.files_side == FilesSide::Vault && !self.vault_notes.is_empty();
+        // Tab moves between the two halves, once both are there.
+        if key.code == KeyCode::Tab {
+            if !self.vault_notes.is_empty() {
+                self.files_side = if in_vault { FilesSide::Tree } else { FilesSide::Vault };
+                self.dirty = true;
+                return true;
+            }
+            return false;
+        }
+        if in_vault {
+            return self.vault_notes_key(key);
+        }
+        if self.files_rows.is_empty() {
             return false;
         }
         let last = self.files_rows.len() - 1;
@@ -1949,6 +2045,39 @@ impl App {
         }
         self.dirty = true;
         true
+    }
+
+    /// Keys while the lower half, the vault's notes, has the keyboard.
+    fn vault_notes_key(&mut self, key: KeyEvent) -> bool {
+        let last = self.vault_notes.len() - 1;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.vault_sel = self.vault_sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.vault_sel = (self.vault_sel + 1).min(last),
+            KeyCode::Home | KeyCode::Char('g') => self.vault_sel = 0,
+            KeyCode::End | KeyCode::Char('G') => self.vault_sel = last,
+            KeyCode::PageUp => self.vault_sel = self.vault_sel.saturating_sub(10),
+            KeyCode::PageDown => self.vault_sel = (self.vault_sel + 10).min(last),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_vault_note(),
+            KeyCode::Left | KeyCode::Char('h') => self.files_side = FilesSide::Tree,
+            KeyCode::Esc => self.files_focus = false,
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Open the note under the cursor in the vault's lower half, in a read-only window.
+    fn open_vault_note(&mut self) {
+        let Some(rel) = self.vault_notes.get(self.vault_sel).cloned() else { return };
+        let path = crate::util::expand_tilde(self.cfg.obsidian.vault.trim()).join(&rel);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            self.flash(format!("could not read {} (is the vault there?)", rel.display()));
+            return;
+        };
+        self.logs = None;
+        self.file_view = None;
+        self.overlay = Overlay::Text { title: files::short(&path), lines: text.lines().map(crate::secrets::kept).collect(), scroll: 0 };
+        self.dirty = true;
     }
 
     /// Open a window on one file: what narsil has done to it in this session,
@@ -2024,10 +2153,20 @@ impl App {
     }
 
     fn draw_files(&mut self, f: &mut Frame, area: Rect) {
-        let focus = self.files_focus;
+        if self.vault_notes.is_empty() {
+            self.draw_file_tree(f, area, self.files_focus);
+            return;
+        }
+        let [tree, vault] = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
+        self.draw_file_tree(f, tree, self.files_focus && self.files_side == FilesSide::Tree);
+        self.draw_vault_notes(f, vault, self.files_focus && self.files_side == FilesSide::Vault);
+    }
+
+    /// The upper half of the explorer: the directory tree, as it was before the pane split.
+    fn draw_file_tree(&self, f: &mut Frame, area: Rect, focus: bool) {
         let hint = match (focus, area.width) {
-            (true, w) if w >= 34 => " ↑↓ · enter open, go to · esc ",
-            (true, _) => " ↑↓ enter esc ",
+            (true, w) if w >= 34 => " ↑↓ · enter open, go to · tab vault · esc ",
+            (true, _) => " ↑↓ enter tab esc ",
             (false, w) if w >= 36 => " + new  ~ changed  ○ read  ▶ now ",
             (false, w) if w >= 24 => " +new ~chg ○read ▶now ",
             (false, _) => "",
@@ -2097,6 +2236,38 @@ impl App {
         let room = inner.height as usize;
         let keep = if focus { selected_line } else { now_line.unwrap_or(0) };
         let offset = keep.saturating_sub(room.saturating_sub(2)).min(lines.len().saturating_sub(room));
+        f.render_widget(Paragraph::new(lines.into_iter().skip(offset).take(room).collect::<Vec<_>>()).block(block), area);
+    }
+
+    /// The lower half of the explorer: the connected vault's notes, one per line.
+    fn draw_vault_notes(&self, f: &mut Frame, area: Rect, focus: bool) {
+        let n = self.vault_notes.len();
+        let hint: String = match (focus, area.width) {
+            (true, w) if w >= 34 => " ↑↓ · enter open note · tab files · esc ".to_string(),
+            (true, _) => " ↑↓ enter tab esc ".to_string(),
+            (false, _) => format!(" {n} notes "),
+        };
+        let block = UiBlock::bordered()
+            .border_style(Style::new().fg(if focus { Color::LightBlue } else { Color::DarkGray }))
+            .title(" vault ")
+            .title_bottom(hint);
+        let inner = block.inner(area);
+        let width = inner.width.saturating_sub(1) as usize;
+        let tail = |text: &str, room: usize| -> String {
+            let n = text.chars().count();
+            if n > room { format!("…{}", text.chars().skip(n - room.saturating_sub(1)).collect::<String>()) } else { text.to_string() }
+        };
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(n);
+        for (i, rel) in self.vault_notes.iter().enumerate() {
+            let mut line = Line::styled(format!(" {}", tail(&rel.to_string_lossy(), width)), Style::new());
+            if focus && i == self.vault_sel {
+                line = line.style(Style::new().bg(Color::LightBlue).fg(Color::Black));
+            }
+            lines.push(line);
+        }
+        let room = inner.height as usize;
+        let keep = if focus { self.vault_sel } else { 0 };
+        let offset = keep.saturating_sub(room.saturating_sub(1)).min(lines.len().saturating_sub(room));
         f.render_widget(Paragraph::new(lines.into_iter().skip(offset).take(room).collect::<Vec<_>>()).block(block), area);
     }
 

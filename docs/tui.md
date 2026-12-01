@@ -108,6 +108,11 @@ Enter on a file opens a window on **what narsil has done to that file**: each re
 latest first, with what an edit took out and put in, and below that what stands changed in the file
 against git. From there enter goes to that step in the conversation, and esc closes the window.
 
+With an Obsidian vault connected, the pane splits: the tree above, the vault's notes below. `tab`
+moves the keyboard between the two halves. In the lower half, up and down move through the notes,
+enter (or right) opens one in a read-only window (up and down scroll, esc closes), and left goes
+back to the tree. Parts of the vault closed to narsil are left out of the list.
+
 <p align="center"><img src="img/file-history.png" alt="What narsil did to one file: each read and edit with what was taken out and put in, and the change not yet committed" width="880"></p>
 
 <p align="center"><sub>Enter on a file: every read and edit narsil made to it, latest first, and what stands uncommitted.</sub></p>
