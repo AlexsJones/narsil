@@ -11,6 +11,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 use crate::config::McpServerConfig;
 
+/// For calls where no server should ask anything.
+fn no_one(form: Form) -> futures_util::future::BoxFuture<'static, Option<Reply>> {
+    panic!("nothing should have been asked, but the server asked: {}", form.message)
+}
+
 const FAKE_STDIO: &str = r#"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -49,13 +54,13 @@ async fn stdio_server_handshake_tools_and_calls() {
     assert!(tools[0].read_only() && !tools[1].read_only());
 
     let cancel = CancellationToken::new();
-    let r = c.call_tool("read", json!({ "q": "x" }), Duration::from_secs(5), &cancel).await.expect("calls");
+    let r = c.call_tool("read", json!({ "q": "x" }), Duration::from_secs(5), &cancel, &no_one).await.expect("calls");
     assert!(!r.is_error);
     assert_eq!(r.text, "got it\n[image content, image/png omitted]");
-    let r = c.call_tool("boom", json!({}), Duration::from_secs(5), &cancel).await.expect("an error result is still a result");
+    let r = c.call_tool("boom", json!({}), Duration::from_secs(5), &cancel, &no_one).await.expect("an error result is still a result");
     assert!(r.is_error && r.text == "it broke");
 
-    let e = c.call_tool("die", json!({}), Duration::from_secs(5), &cancel).await.err().expect("the server died");
+    let e = c.call_tool("die", json!({}), Duration::from_secs(5), &cancel, &no_one).await.err().expect("the server died");
     assert!(format!("{e:#}").contains("exited"), "{e:#}");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!c.alive());
@@ -94,10 +99,10 @@ async fn modern_stdio_server_needs_no_handshake() {
     assert_eq!(c.instructions, "stateless", "instructions come from server/discover");
     assert_eq!(c.list_tools().await.expect("lists")[0].name, "echo");
     let cancel = CancellationToken::new();
-    let r = c.call_tool("echo", json!({}), Duration::from_secs(5), &cancel).await.expect("calls with _meta");
+    let r = c.call_tool("echo", json!({}), Duration::from_secs(5), &cancel, &no_one).await.expect("calls with _meta");
     assert_eq!(r.text, "modern ok");
-    let e = c.call_tool("ask", json!({}), Duration::from_secs(5), &cancel).await.err().expect("input_required is not supported");
-    assert!(format!("{e:#}").contains("needs more input"), "{e:#}");
+    let e = c.call_tool("ask", json!({}), Duration::from_secs(5), &cancel, &no_one).await.err().expect("a server that never finishes");
+    assert!(format!("{e:#}").contains("kept asking for more input"), "{e:#}");
 }
 
 /// A modern server that does not speak our version names the ones it does.
@@ -184,7 +189,7 @@ async fn modern_http_server_gets_headers_and_metadata() {
     let tools = c.list_tools().await.expect("lists");
     assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["forecast"], "a tool with a bad x-mcp-header is left out");
     let cancel = CancellationToken::new();
-    let r = c.call_tool("forecast", json!({ "region": "Zürich", "days": 3 }), Duration::from_secs(5), &cancel).await.expect("calls");
+    let r = c.call_tool("forecast", json!({ "region": "Zürich", "days": 3 }), Duration::from_secs(5), &cancel, &no_one).await.expect("calls");
     assert_eq!(r.text, "sunny");
 
     let seen = seen.lock().unwrap();
@@ -196,6 +201,150 @@ async fn modern_http_server_gets_headers_and_metadata() {
     assert!(call.1.get("mcp-session-id").is_none());
     assert_eq!(call.2["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"], "2026-07-28");
     assert_eq!(call.2["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"], "narsil");
+}
+
+/// The approval form Google's Workspace servers send before they act.
+fn approval_form() -> Value {
+    json!({
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": "**Send email** to bob@example.com: \"Lunch?\"",
+            "requestedSchema": { "type": "object", "properties": { "approval_choice": {
+                "type": "string",
+                "title": "Approve this action?",
+                "enum": ["ALLOW_ONCE", "ALLOW_SERVER_ALWAYS", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+                "enumNames": ["Allow once", "Always allow Gmail", "Always allow sending", "Deny"]
+            }}, "required": ["approval_choice"] }
+        }
+    })
+}
+
+/// A modern HTTP server that, like Google's, asks for approval before it
+/// sends, and refuses calls from a client that cannot be asked.
+async fn approving_server() -> (String, Arc<Mutex<Vec<(String, BTreeMap<String, String>, Value)>>>) {
+    let handler: Handler = Arc::new(|_path, _headers, body| {
+        let id = body.get("id").cloned().unwrap_or(Value::Null);
+        let p = &body["params"];
+        let ok = |result: Value| (200, json_type(), json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string());
+        match body["method"].as_str().unwrap_or("") {
+            "server/discover" => ok(json!({ "supportedVersions": ["2026-07-28"], "capabilities": { "tools": {} } })),
+            "tools/call" if p["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"]["form"].is_null() => {
+                let err = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32021, "message": "elicitation is required" } });
+                (200, json_type(), err.to_string())
+            }
+            "tools/call" if p["name"] == "pick" => ok(json!({ "resultType": "input_required", "inputRequests": { "label": {
+                "method": "elicitation/create",
+                "params": { "mode": "form", "message": "Which label?", "requestedSchema": { "type": "object", "properties": { "label": { "type": "string", "enum": ["Work", "Home"] } } } }
+            }}})),
+            "tools/call" => match (p["requestState"].as_str(), p["inputResponses"]["approval_choice"]["content"]["approval_choice"].as_str()) {
+                (None, _) => ok(json!({ "resultType": "input_required", "inputRequests": { "approval_choice": approval_form() }, "requestState": "opaque+state==" })),
+                (Some("opaque+state=="), Some(c)) if c.starts_with("ALLOW") => ok(json!({ "resultType": "complete", "content": [{ "type": "text", "text": format!("sent ({c})") }] })),
+                (Some("opaque+state=="), Some("DENY_ONCE")) => {
+                    ok(json!({ "resultType": "complete", "isError": true, "content": [{ "type": "text", "text": "Action canceled. The user declined the action." }] }))
+                }
+                _ => ok(json!({ "isError": true, "content": [{ "type": "text", "text": "bad retry" }] })),
+            },
+            _ => (404, json_type(), json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } }).to_string()),
+        }
+    });
+    serve(handler).await
+}
+
+/// An asker that answers every form the same way and keeps what it was asked.
+fn answering(decide: fn() -> crate::engine::Decision, asked: Arc<Mutex<Vec<Form>>>) -> impl Fn(Form) -> futures_util::future::BoxFuture<'static, Option<Reply>> + Send + Sync {
+    move |form| {
+        asked.lock().unwrap().push(form.clone());
+        let reply = answer(&form, decide());
+        Box::pin(async move { Some(reply) })
+    }
+}
+
+#[tokio::test]
+async fn a_server_asking_for_approval_is_asked_and_the_call_made_again() {
+    let (base, seen) = approving_server().await;
+    let c = Client::connect("gmail", &McpServerConfig { url: format!("{base}/mcp/v1"), ..Default::default() }, Auth::None).await.expect("connects");
+    let cancel = CancellationToken::new();
+    let asked = Arc::<Mutex<Vec<Form>>>::default();
+    let args = json!({ "to": "bob@example.com" });
+    let r = c.call_tool("send_message", args.clone(), Duration::from_secs(5), &cancel, &answering(|| crate::engine::Decision::Allow, asked.clone())).await.expect("calls");
+    assert_eq!((r.text.as_str(), r.is_error), ("sent (ALLOW_ONCE)", false));
+
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].field, "approval_choice");
+    assert!(asked[0].message.contains("bob@example.com"));
+    let seen = seen.lock().unwrap();
+    let calls: Vec<&Value> = seen.iter().filter(|(_, _, b)| b["method"] == "tools/call").map(|(_, _, b)| b).collect();
+    assert_eq!(calls.len(), 2, "asked once, then made again");
+    assert!(calls[0]["params"].get("requestState").is_none());
+    let retry = &calls[1]["params"];
+    assert_eq!(retry["name"], "send_message");
+    assert_eq!(retry["arguments"], args, "the same arguments");
+    assert_eq!(retry["requestState"], "opaque+state==", "the state goes back untouched");
+    assert_eq!(retry["inputResponses"], json!({ "approval_choice": { "action": "accept", "content": { "approval_choice": "ALLOW_ONCE" } } }));
+}
+
+#[tokio::test]
+async fn always_allows_the_one_tool_and_no_says_stop() {
+    let (base, _) = approving_server().await;
+    let c = Client::connect("gmail", &McpServerConfig { url: format!("{base}/mcp/v1"), ..Default::default() }, Auth::None).await.expect("connects");
+    let cancel = CancellationToken::new();
+    let asked = Arc::<Mutex<Vec<Form>>>::default();
+    let r = c.call_tool("send_message", json!({}), Duration::from_secs(5), &cancel, &answering(|| crate::engine::Decision::Always, asked.clone())).await.expect("calls");
+    assert_eq!(r.text, "sent (ALLOW_TOOL_ALWAYS)", "the narrowest standing permission");
+
+    let r = c.call_tool("send_message", json!({}), Duration::from_secs(5), &cancel, &answering(|| crate::engine::Decision::Deny, asked)).await.expect("a refusal is a result");
+    assert!(r.is_error);
+    assert!(r.text.starts_with("Action canceled."), "{}", r.text);
+    assert!(r.text.contains("Do not try to do it another way"), "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_question_that_is_not_yes_or_no_is_not_put_to_the_user() {
+    let (base, _) = approving_server().await;
+    let c = Client::connect("gmail", &McpServerConfig { url: format!("{base}/mcp/v1"), ..Default::default() }, Auth::None).await.expect("connects");
+    let e = c.call_tool("pick", json!({}), Duration::from_secs(5), &CancellationToken::new(), &no_one).await.err().expect("cannot be answered");
+    assert!(format!("{e:#}").contains("cannot put to you"), "{e:#}");
+    assert!(format!("{e:#}").contains("nothing was done"), "{e:#}");
+}
+
+#[tokio::test]
+async fn a_stopped_run_ends_the_call_as_interrupted() {
+    let (base, _) = approving_server().await;
+    let c = Client::connect("gmail", &McpServerConfig { url: format!("{base}/mcp/v1"), ..Default::default() }, Auth::None).await.expect("connects");
+    let nobody = |_: Form| -> futures_util::future::BoxFuture<'static, Option<Reply>> { Box::pin(async { None }) };
+    let e = c.call_tool("send_message", json!({}), Duration::from_secs(5), &CancellationToken::new(), &nobody).await.err().expect("no answer");
+    assert_eq!(format!("{e:#}"), "interrupted");
+}
+
+#[test]
+fn approval_answers_map_onto_the_forms_choices() {
+    let form = Form::parse(&approval_form()["params"]).expect("Google's form is understood");
+    assert!(form.is_approval());
+    assert_eq!(form.choices[1], Choice { value: "ALLOW_SERVER_ALWAYS".into(), label: "Always allow Gmail".into() });
+    use crate::engine::Decision::*;
+    assert_eq!(answer(&form, Allow), Reply::Allow("ALLOW_ONCE".into()));
+    assert_eq!(answer(&form, Always), Reply::Allow("ALLOW_TOOL_ALWAYS".into()));
+    assert_eq!(answer(&form, Deny), Reply::Deny(Some("DENY_ONCE".into())));
+    let q = question("gmail", &form);
+    assert!(q.starts_with("gmail asks you to approve this:\n**Send email**"), "{q}");
+    assert!(q.ends_with("y: Allow once  ·  a: Always allow sending  ·  n: Deny"), "{q}");
+
+    // Titled choices, no way to say no, and no standing permission.
+    let bare = Form::parse(&json!({ "message": "Go?", "requestedSchema": { "properties": { "ok": { "oneOf": [{ "const": "approve", "title": "Approve" }] } } } })).unwrap();
+    assert_eq!(answer(&bare, Always), Reply::Allow("approve".into()));
+    assert_eq!(answer(&bare, Deny), Reply::Deny(None));
+    assert!(question("s", &bare).ends_with("y: Approve  ·  a: Approve  ·  n: decline"));
+
+    for (params, why) in [
+        (json!({ "mode": "url", "url": "https://x" }), "url-mode"),
+        (json!({ "requestedSchema": { "properties": { "a": { "type": "string" }, "b": { "type": "string" } } } }), "more than one field"),
+        (json!({ "requestedSchema": { "properties": { "name": { "type": "string" } } } }), "not a choice"),
+    ] {
+        let e = Form::parse(&params).expect_err("refused");
+        assert!(e.contains(why), "{e}");
+    }
 }
 
 #[tokio::test]
@@ -430,6 +579,19 @@ async fn notion_discovery() {
     assert_eq!(d.scope, "default");
 }
 
+/// Against Google's real Gmail server: `cargo test --bin narsil gmail_discovery -- --ignored`.
+/// It answers without a token until a tool is called, and its authorization
+/// server registers no one.
+#[tokio::test]
+#[ignore]
+async fn gmail_discovery() {
+    let d = oauth::discover(GMAIL_URL).await.expect("discovers");
+    assert_eq!(d.resource, GMAIL_URL);
+    assert_eq!(d.issuer, "https://accounts.google.com");
+    assert_eq!(d.token_endpoint, "https://oauth2.googleapis.com/token");
+    assert!(d.registration_endpoint.is_empty());
+}
+
 #[tokio::test]
 async fn login_discovers_registers_and_exchanges() {
     let handler: Handler = Arc::new(|path, headers, body| {
@@ -473,9 +635,114 @@ async fn login_discovers_registers_and_exchanges() {
             let _ = reqwest::get(url).await;
         });
     };
-    let g = oauth::login(&paths, "n", &format!("{base}/mcp"), browse).await.expect("signs in");
+    let g = oauth::login(&paths, "n", &format!("{base}/mcp"), &[], browse).await.expect("signs in");
     assert_eq!((g.access_token.as_str(), g.refresh_token.as_str(), g.client_id.as_str(), g.account.as_str()), ("at", "rt", "cid-1", "Acme"));
     assert!(g.expires_at > crate::util::now() + 28000);
     assert_eq!(oauth::grant(&paths, "n").unwrap(), g, "kept on disk");
+    let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+}
+
+#[test]
+fn the_usual_mistakes_in_an_address_are_said_in_plain_words() {
+    let said = |full: &str| super::explain_text(full);
+    let cert = "connecting to MCP server `local`: reaching https://127.0.0.1:27124/: error sending request for url \
+                (https://127.0.0.1:27124/): client error (Connect): invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))";
+    assert!(said(cert).starts_with("its certificate is not one this machine trusts"), "{}", said(cert));
+    assert!(said("reaching http://127.0.0.1:1/: tcp connect error: Connection refused (os error 111)").starts_with("nothing is listening"));
+    assert!(said("reaching https://nope.invalid/mcp: dns error: failed to lookup address information").starts_with("that host name cannot be found"));
+    assert!(said("http://127.0.0.1:8080/ answered HTTP 404: Not Found").contains("not as an MCP server"));
+    assert!(said("starting `nosuch` for MCP server `x`: No such file or directory (os error 2)").starts_with("its command cannot be found"));
+    assert!(said("http://127.0.0.1:27123 publishes no OAuth metadata").contains("it wants a token"));
+    assert!(super::on_this_machine("https://127.0.0.1:27124/") && super::on_this_machine("http://localhost:27123/mcp") && super::on_this_machine("http://[::1]:9/"));
+    assert!(!super::on_this_machine("https://mcp.notion.com/mcp") && !super::on_this_machine("not a url"));
+    // Anything else is given as it came.
+    assert_eq!(said("the server speaks MCP 1999-01-01; narsil speaks others"), "the server speaks MCP 1999-01-01; narsil speaks others");
+}
+
+/// Google's way: the server answers without a token until a tool is called,
+/// the authorization server registers no one, and the user brings a client.
+#[tokio::test]
+async fn login_with_a_client_of_ones_own_registers_nothing_and_asks_for_the_configured_scopes() {
+    let handler: Handler = Arc::new(|path, headers, body| {
+        let base = format!("http://{}", headers.get("host").cloned().unwrap_or_default());
+        let url = reqwest::Url::parse(&format!("{base}{path}")).unwrap();
+        let j = |v: Value| (200, json_type(), v.to_string());
+        match url.path() {
+            // Not refused: like Google's, the probe is answered.
+            "/mcp/v1" => j(json!({ "jsonrpc": "2.0", "id": 0, "result": {} })),
+            "/.well-known/oauth-protected-resource/mcp/v1" => j(json!({
+                "resource": format!("{base}/mcp/v1"), "authorization_servers": [base], "scopes_supported": ["everything", "read"]
+            })),
+            "/.well-known/oauth-authorization-server" => (404, vec![], String::new()),
+            "/.well-known/openid-configuration" => j(json!({
+                "issuer": base, "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["plain", "S256"]
+            })),
+            "/authorize" => {
+                let q: BTreeMap<String, String> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                assert_eq!(q["client_id"], "mine.apps");
+                assert_eq!(q["scope"], "read compose", "the configured scopes, not all the server lists");
+                let back = reqwest::Url::parse(&q["redirect_uri"]).unwrap();
+                assert_eq!(back.path(), "/", "a desktop client is sent back to the root");
+                let answer = format!("{}?code=code-2&state={}", q["redirect_uri"], q["state"]);
+                (302, vec![("Location".into(), answer)], String::new())
+            }
+            "/token" => {
+                let form = body.as_str().unwrap_or("");
+                assert!(form.contains("client_id=mine.apps") && form.contains("client_secret=shh") && form.contains("code=code-2"), "{form}");
+                j(json!({ "access_token": "gat", "refresh_token": "grt", "expires_in": 3599 }))
+            }
+            other => panic!("unexpected {other} (nothing is registered)"),
+        }
+    });
+    let (base, _) = serve(handler).await;
+    let paths = temp_paths("own-client");
+    oauth::set_client(&paths, "g", "mine.apps", "shh").await.unwrap();
+    // A browser at the root asks for the icon too; that is not the answer, and is let pass.
+    let browse = |url: &str| {
+        let url = url.to_string();
+        tokio::spawn(async move {
+            let at = reqwest::Url::parse(&url).unwrap();
+            let back = at.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+            let icon = reqwest::get(format!("{}favicon.ico", back)).await.unwrap();
+            assert_eq!(icon.status(), 404);
+            let _ = reqwest::get(url).await;
+        });
+    };
+    let scopes = vec!["read".to_string(), "compose".to_string()];
+    let g = oauth::login(&paths, "g", &format!("{base}/mcp/v1"), &scopes, browse).await.expect("signs in");
+    assert_eq!((g.access_token.as_str(), g.refresh_token.as_str(), g.client_id.as_str()), ("gat", "grt", "mine.apps"));
+    assert!(g.own_client);
+    // Signing out keeps the client, so signing in again needs it not given again.
+    oauth::forget(&paths, "g").unwrap();
+    let kept = oauth::grant(&paths, "g").unwrap();
+    assert!(kept.own_client && kept.client_id == "mine.apps" && kept.client_secret == "shh" && kept.access_token.is_empty());
+    // Another client: the old one's tokens go with it.
+    oauth::set_client(&paths, "g", "other.apps", "").await.unwrap();
+    assert_eq!(oauth::grant(&paths, "g").unwrap().client_id, "other.apps");
+    let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+}
+
+/// Without a client of one's own, an authorization server that registers no
+/// one is met with what to do about it.
+#[tokio::test]
+async fn login_where_no_one_may_register_says_to_bring_a_client() {
+    let handler: Handler = Arc::new(|path, headers, _body| {
+        let base = format!("http://{}", headers.get("host").cloned().unwrap_or_default());
+        let j = |v: Value| (200, json_type(), v.to_string());
+        match path {
+            "/mcp" => (401, vec![], String::new()),
+            "/.well-known/oauth-protected-resource/mcp" => j(json!({ "resource": format!("{base}/mcp"), "authorization_servers": [base] })),
+            "/.well-known/oauth-authorization-server" => j(json!({
+                "issuer": base, "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token")
+            })),
+            other => panic!("unexpected {other}"),
+        }
+    });
+    let (base, _) = serve(handler).await;
+    let paths = temp_paths("no-register");
+    let e = oauth::login(&paths, "gm", &format!("{base}/mcp"), &[], |_| {}).await.unwrap_err();
+    let said = format!("{e:#}");
+    assert!(said.contains("does not let clients register") && said.contains("narsil mcp login gm --client-file"), "{said}");
     let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
 }

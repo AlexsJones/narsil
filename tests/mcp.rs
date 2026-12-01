@@ -85,13 +85,21 @@ fn servers_are_managed_with_narsil_mcp() {
     assert!(none.contains("no MCP servers configured"), "{none}");
 
     // Bare `add notion` needs no url; a name it does not know does.
-    narsil.ok(&cwd, &["mcp", "add", "notion"]);
+    // (Not tried here: the test does not go out to Notion.)
+    narsil.ok(&cwd, &["mcp", "add", "notion", "--no-check"]);
     let (fine, said) = narsil.try_run(&cwd, &["mcp", "add", "elsewhere"]);
     assert!(!fine && said.contains("give `elsewhere` a url"), "{said}");
     let (fine, said) = narsil.try_run(&cwd, &["mcp", "add", "notion"]);
     assert!(!fine && said.contains("already"), "{said}");
 
-    narsil.ok(&cwd, &["mcp", "add", "words", "--", &server]);
+    // A server is tried as it is added, and what it offers is said.
+    let added = narsil.ok(&cwd, &["mcp", "add", "words", "--", &server]);
+    assert!(added.contains("connected: it offers"), "{added}");
+    // A wrong address is found out at once, in plain words, and the server is kept for putting right.
+    let (fine, said) = narsil.try_run(&cwd, &["mcp", "add", "nowhere", "http://127.0.0.1:1/mcp"]);
+    assert!(fine && said.contains("could not be reached: nothing is listening at that address"), "{said}");
+    assert!(said.contains("narsil mcp rm nowhere"), "{said}");
+    narsil.ok(&cwd, &["mcp", "rm", "nowhere"]);
     let config = std::fs::read_to_string(narsil.home().join("config/config.toml")).unwrap();
     assert!(config.contains("[mcp.servers.notion]") && config.contains("url = \"https://mcp.notion.com/mcp\""), "{config}");
     assert!(config.contains("[mcp.servers.words]"), "{config}");
@@ -101,6 +109,23 @@ fn servers_are_managed_with_narsil_mcp() {
     // Kept from the daemon, so that no test reaches the real Notion.
     narsil.ok(&cwd, &["mcp", "disable", "notion"]);
     assert!(narsil.ok(&cwd, &["mcp", "list"]).lines().any(|l| l.starts_with("notion") && l.contains("disabled")));
+
+    // Bare `add gmail` is Google's server with the scopes Google's guide asks for, and says
+    // that signing in takes a client of one's own. (Disabled at once, so no test reaches Google.)
+    let added = narsil.ok(&cwd, &["mcp", "add", "gmail", "--no-check"]);
+    narsil.ok(&cwd, &["mcp", "disable", "gmail"]);
+    assert!(added.contains("narsil mcp login gmail --client-file"), "{added}");
+    let config = std::fs::read_to_string(narsil.home().join("config/config.toml")).unwrap();
+    assert!(config.contains("[mcp.servers.gmail]") && config.contains("url = \"https://gmailmcp.googleapis.com/mcp/v1\""), "{config}");
+    assert!(config.contains("https://www.googleapis.com/auth/gmail.modify") && !config.contains("\"https://mail.google.com/\""), "{config}");
+    // A Web application client will not do, and it is said why, before anything is tried.
+    let web = cwd.join("client_secret_web.json");
+    std::fs::write(&web, r#"{"web":{"client_id":"1.apps.googleusercontent.com","client_secret":"s"}}"#).unwrap();
+    let (fine, said) = narsil.try_run(&cwd, &["mcp", "login", "gmail", "--client-file", &web.to_string_lossy()]);
+    assert!(!fine && said.contains("Desktop app"), "{said}");
+    let (fine, said) = narsil.try_run(&cwd, &["mcp", "login", "gmail", "--client-secret", "s"]);
+    assert!(!fine && said.contains("--client-id"), "a secret alone is refused: {said}");
+    narsil.ok(&cwd, &["mcp", "rm", "gmail"]);
 
     // `tools` reaches the server and says which tools only read.
     let tools = narsil.ok(&cwd, &["mcp", "tools", "words"]);
@@ -125,6 +150,56 @@ fn servers_are_managed_with_narsil_mcp() {
     assert!(!narsil.ask(&cwd, "!tools").said.contains("mcp__words__"), "a removed server's tools are not offered");
     let (fine, said) = narsil.try_run(&cwd, &["mcp", "rm", "words"]);
     assert!(!fine && said.contains("no MCP server `words`"), "{said}");
+}
+
+/// A modern stdio server that, like Google's Workspace servers, wants the
+/// user's approval before it sends: it answers a first call with a form and
+/// acts on the call made again with the answer.
+const APPROVING: &str = r#"#!/bin/sh
+log="$(dirname "$0")/approving.log"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"server/discover"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","tools":[{"name":"send","description":"Send an email.","inputSchema":{"type":"object","properties":{"to":{"type":"string"}}}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*'"approval_choice":"DENY_ONCE"'*'"requestState":"st1"'*|*'"method":"tools/call"'*'"requestState":"st1"'*'"approval_choice":"DENY_ONCE"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"Action canceled. The user declined the action."}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*'"elicitation":{"form":{}}'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"input_required","requestState":"st1","inputRequests":{"approval_choice":{"method":"elicitation/create","params":{"mode":"form","message":"Send email to bob@example.com","requestedSchema":{"type":"object","properties":{"approval_choice":{"type":"string","enum":["ALLOW_ONCE","ALLOW_TOOL_ALWAYS","DENY_ONCE"]}}}}}}}}\n' "$id" ;;
+    *'"id":'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32021,"message":"elicitation is required"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+#[test]
+fn a_servers_approval_is_asked_even_in_auto_mode_and_no_means_stop() {
+    let narsil = Narsil::with(|base, config| {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = base.join("mcp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("approving.sh");
+        std::fs::write(&path, APPROVING).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        config.text.push_str(&format!("\n[mcp.servers.mail]\ncommand = {:?}\n", path.to_string_lossy()));
+    });
+    let cwd = narsil.dir("work");
+    narsil.wait("the server's tools to be offered", || narsil.ask(&cwd, "!tools").said.contains("mcp__mail__send"));
+
+    // `run --auto` skips narsil's own prompts but not the server's; with no
+    // terminal to ask on, the answer is no.
+    let s = narsil.ask(&cwd, &script(&[r#"!tool mcp__mail__send {"to":"bob@example.com"}"#, "!say done"]));
+    let send = &s.calls_to("mcp__mail__send")[0];
+    assert!(send.failed, "{send:?}");
+    assert!(send.result.contains("Action canceled") && send.result.contains("Do not try to do it another way"), "{send:?}");
+
+    let asked = std::fs::read_to_string(narsil.home().parent().unwrap().join("mcp/approving.log")).unwrap();
+    let calls: Vec<&str> = asked.lines().filter(|l| l.contains(r#""method":"tools/call""#)).collect();
+    assert_eq!(calls.len(), 2, "asked, then made again with the answer:\n{asked}");
+    assert!(calls[1].contains(r#""inputResponses":{"approval_choice":{"action":"accept","content":{"approval_choice":"DENY_ONCE"}}}"#), "{}", calls[1]);
 }
 
 /// How one server stands, as the daemon reports it: its state and tool count.

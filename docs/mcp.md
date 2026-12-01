@@ -19,6 +19,50 @@ No API key and no Node: the hosted server signs you in with OAuth, and the agent
 read and write in the workspaces you approved. In the TUI: `/mcp`, enter, type `notion`, enter to
 add it, and enter again to sign in.
 
+## Gmail
+
+Google's hosted Gmail server, `https://gmailmcp.googleapis.com/mcp/v1`, lets the agent search and
+read mail, draft and send, label, archive and trash, and make filters. Google has no way for an app
+to register itself, so it needs one thing first: an OAuth client of your own, made once in Google
+Cloud.
+
+1. Open [Personal mode onboarding](https://developers.google.com/workspace/guides/configure-mcp-servers#quick-setup)
+   in the Google Cloud console and choose the **Desktop app** setup (not the Web application one the
+   button picks by default: narsil signs in on `127.0.0.1` at a port it picks, which only a Desktop
+   client allows).
+2. Pick or create a project, leave **Use this client for an AI-powered agent** ticked, agree to the
+   user data policy, and click **Continue**. Google turns on the Gmail API and its MCP service and
+   makes the client. A personal-mode client works only for your own account and needs no app
+   review.
+3. Download the client's JSON (`client_secret_….json`), or copy its ID and secret.
+
+Then:
+
+```sh
+narsil mcp add gmail
+narsil mcp login gmail --client-file ~/Downloads/client_secret_….json
+# or: narsil mcp login gmail --client-id <id> --client-secret <secret>
+```
+
+The client is kept with the sign-in in `mcp-auth.json`, so later sign-ins (`narsil mcp login gmail`,
+or `l` in `/mcp`) need no flags. Giving a different client drops the old sign-in.
+
+narsil asks for four scopes, the ones Google's guide lists for this server: `gmail.readonly`,
+`gmail.compose` (drafts and sending), `gmail.modify` (labels, archive, trash) and
+`gmail.settings.basic` (filters). Not `https://mail.google.com/`, which can also delete mail for
+good. They are the `scopes` in `[mcp.servers.gmail]`; trim the list there to give it less, and sign
+in again. Google gives a refresh token only to a sign-in that asks for offline access, so narsil
+asks for it, and you stay signed in.
+
+**Google asks before it acts.** Sending, changing and some reading are approved by you, each time,
+through a question the server sends back (MCP form elicitation). narsil puts it to you as an
+ordinary approval: what Google says it is about to do, then `y` to allow it once, `a` to let that
+tool through from now on (Google remembers this, not narsil), and `n` to refuse. A refusal tells the
+agent not to find another way round. These questions are asked whatever the permission mode,
+`--auto` included, because they are Google's and not narsil's; with no terminal to ask on, the
+answer is no. In `ask` mode a tool that changes something is approved twice, once by narsil's own
+prompt and once by Google's.
+
 ## Managing servers
 
 From the shell:
@@ -27,7 +71,7 @@ From the shell:
 narsil mcp                                   # list: state, sign-in, how many tools
 narsil mcp add <name> <url>                  # a remote server
 narsil mcp add <name> -- <command> [args...] # a local one
-narsil mcp add notion                        # a server narsil knows needs no url
+narsil mcp add notion | gmail                # a server narsil knows needs no url
 narsil mcp rm <name>                         # remove it, with its sign-in
 narsil mcp enable | disable <name>           # offer its tools again, or stop (keeps config and sign-in)
 narsil mcp login | logout <name>             # sign in to a remote server, or forget the sign-in
@@ -37,6 +81,12 @@ narsil mcp tools <name>                      # connect, list its tools, refresh 
 `add` also takes `--env KEY=VALUE` for a local server, `--header "Name: value"` and
 `--bearer-env VAR` for a remote one, and `--tool <tool>` (repeatable) to offer only some of a
 server's tools. A name is 1 to 24 letters, digits, `-` or `_`; it becomes part of every tool's name.
+
+`add` tries the server as it adds it, and says what it found: how many tools it offers, that it
+asks for sign-in, or why it could not be reached (nothing listening at that address, a host name
+that cannot be found, a certificate this machine does not trust, something there that is not an MCP
+server, a command that cannot be found). A server that could not be reached is kept as given, for
+putting right; `--no-check` adds one without trying it.
 
 ```
 $ narsil mcp
@@ -61,7 +111,7 @@ has the new set of tools. Without a daemon, `narsil mcp` says so and shows what 
 | `r` | reconnect and fetch its tools again |
 | `l` / `s` | sign in / sign out (remote servers that use OAuth) |
 | `x` `x` | remove it, with its sign-in (press twice) |
-| `a` | add a server: type `name url`, `name command args…`, or just `notion` |
+| `a` | add a server: type `name url`, `name command args…`, or just `notion` or `gmail` |
 | `esc` | close |
 
 `●` is connected, `!` needs attention (the line under the list says why), `…` is on its way and
@@ -100,6 +150,7 @@ timeout_secs = 60
 | `bearer_env` | an environment variable of the daemon's that holds a bearer token |
 | `tools` | offer only these of its tools, by the names the server gives them; empty means all |
 | `timeout_secs` | how long to wait for one tool call; `0` means 300 |
+| `scopes` | the OAuth scopes to ask for when signing in; empty means what the server publishes |
 
 A server has a `url` or a `command`, not both.
 
@@ -108,7 +159,9 @@ A server has a `url` or a `command`, not both.
 A remote server with no `bearer_env` and no `Authorization` header is signed in to with OAuth, the
 way the MCP specification lays it out. narsil finds the server's authorization server, registers
 itself there, and opens the browser. The approval comes back to a listener on `127.0.0.1`. Nothing
-needs setting up in advance.
+needs setting up in advance, except where the authorization server lets no one register: Google is
+one ([Gmail](#gmail)). There, `narsil mcp login <name>` takes a client you made yourself, with
+`--client-file <file>` (the JSON the console gives you) or `--client-id` and `--client-secret`.
 
 The sign-in is kept in `mcp-auth.json` in the config directory, mode 0600, one per server, and is
 refreshed when it runs out. Notion issues a new refresh token on every refresh and cancels the
@@ -164,5 +217,36 @@ them sent as `Mcp-Param-<Name>` headers too, base64-encoded when they are not pl
 A tool with a malformed `x-mcp-header` is left out, with a warning in the log. If the server says
 the headers do not match, narsil fetches its tools again and retries the call once.
 
-Not yet supported: a tool that answers that it needs more input from the user
-(`input_required`) fails with a message saying so.
+A 2026-07-28 server may answer a tool call by asking the user something first
+(`input_required`). narsil says it can be asked forms, answers a question that is a choice with a
+yes in it (an approval) through its approval prompt, and makes the call again with the answer and
+the server's state, up to 8 times. A form asking for anything else, or a request for something
+other than a form, fails the call saying so, with nothing done.
+
+## Troubleshooting
+
+`narsil mcp add` tries a server as it adds it, `narsil mcp tools <name>` tries it again, and
+`narsil mcp` shows where each one stands. What they say, and what to do about it:
+
+| What it says | What it means | What to do |
+|---|---|---|
+| nothing is listening at that address | The connection was refused. | Start the server, or put the port right. |
+| that host name cannot be found | The name does not resolve. | Check the spelling of the address. |
+| its certificate is not one this machine trusts (`invalid peer certificate`) | The server answers over https with a certificate of its own making, as servers on this machine often do. narsil does not accept those. | Use the server's plain `http://` address. |
+| something answers there, but not as an MCP server | The address reaches a web server, but not the MCP endpoint. | Put the path right: many servers are at `/mcp`, not `/`. |
+| it has no sign-in in the browser (`publishes no OAuth metadata`) | The server wants a token (an API key), not a sign-in. | Add it with `--bearer-env VAR` or `--header "Authorization: Bearer <token>"`. |
+| its command cannot be found | A local server's program is not installed, or its path is wrong. | Install it, or give the full path after `--`. |
+
+**A server on this machine needs no `narsil mcp login`.** Signing in is for hosted servers such as
+Notion's, which send you to the browser. A server at `127.0.0.1` or `localhost` takes a token or
+nothing at all, so an error from `narsil mcp login` for one is about its address or its token, not
+about signing in. Obsidian's Local REST API plugin is an example: its MCP server is at
+`http://127.0.0.1:27123/mcp` (its `https` port, 27124, has a self-signed certificate), and it takes
+the plugin's API key:
+
+```sh
+narsil mcp add obsidian http://127.0.0.1:27123/mcp --bearer-env OBSIDIAN_API_KEY
+```
+
+The variable is read by the daemon, so it must be set where the daemon runs. A daemon under
+systemd does not see your shell's environment: set the variable in the unit, then `narsil restart`.

@@ -102,11 +102,11 @@ impl McpView {
             notes.push("~ asking the daemon…".to_string());
         }
         if self.loaded && self.servers.is_empty() && self.typing.is_none() {
-            notes.push("~ no servers yet: enter, then `notion` adds Notion's".to_string());
+            notes.push("~ no servers yet: enter, then `notion` adds Notion's, `gmail` Gmail".to_string());
         }
         if self.typing.is_some() {
             notes.push("~ name, then a url (remote) or a command and its arguments (local):".to_string());
-            notes.push("~   notion  ·  linear https://mcp.linear.app/mcp  ·  files npx -y @modelcontextprotocol/server-filesystem ~/docs".to_string());
+            notes.push("~   notion  ·  gmail  ·  linear https://mcp.linear.app/mcp  ·  files npx -y @modelcontextprotocol/server-filesystem ~/docs".to_string());
         }
         for s in &self.servers {
             match &s.state {
@@ -222,13 +222,13 @@ fn status(s: &ServerInfo) -> String {
 }
 
 /// A server as typed: its name, then a url, a command line, or nothing for a
-/// service narsil knows (`notion`).
+/// service narsil knows (`notion`, `gmail`).
 pub fn parse_add(text: &str) -> Result<(String, McpServerConfig), String> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let Some((name, rest)) = words.split_first() else { return Err("type a name first".to_string()) };
     let server = match rest {
         [] => crate::mcp::preset(name)
-            .ok_or_else(|| format!("give {name} a url or a command after its name (only `notion` is known without one)"))?,
+            .ok_or_else(|| format!("give {name} a url or a command after its name (only {} are known without one)", crate::mcp::KNOWN))?,
         [url] if url.starts_with("http://") || url.starts_with("https://") => McpServerConfig { url: url.to_string(), ..Default::default() },
         [program, args @ ..] => McpServerConfig {
             command: crate::util::expand_tilde(program).to_string_lossy().into_owned(),
@@ -336,7 +336,7 @@ mod tests {
             press(&mut v, KeyCode::Char(c));
         }
         assert_eq!(press(&mut v, KeyCode::Enter), Act::Nothing);
-        assert!(v.typing.is_some() && v.said.contains("only `notion` is known"), "{}", v.said);
+        assert!(v.typing.is_some() && v.said.contains("only `notion` and `gmail` are known"), "{}", v.said);
         assert_eq!(press(&mut v, KeyCode::Esc), Act::Nothing);
         assert!(v.typing.is_none() && v.said.is_empty());
     }

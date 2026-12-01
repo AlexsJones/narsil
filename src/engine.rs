@@ -1029,6 +1029,18 @@ impl Engine {
     }
 
     async fn ask_approval(&self, session: &Session, call: &ToolCall, cancel: &CancellationToken) -> Option<Decision> {
+        self.ask(session, call, tools::describe_call(&call.name, &call.input), cancel).await
+    }
+
+    /// Put a question about a call that is already running to the user, as
+    /// an approval with this summary. It is asked whatever the permission
+    /// mode, because it is not narsil's to waive: an MCP server wants the
+    /// user's say before it acts. None when the run is stopped first.
+    pub async fn ask_during(&self, session: &Session, call: &ToolCall, summary: String, cancel: &CancellationToken) -> Option<Decision> {
+        self.ask(session, call, summary, cancel).await
+    }
+
+    async fn ask(&self, session: &Session, call: &ToolCall, summary: String, cancel: &CancellationToken) -> Option<Decision> {
         let id = new_id();
         let (tx, rx) = oneshot::channel();
         let info = ApprovalInfo {
@@ -1036,7 +1048,7 @@ impl Engine {
             session: session.id.clone(),
             agent: session.agent_name.clone(),
             tool: call.name.clone(),
-            summary: tools::describe_call(&call.name, &call.input),
+            summary,
         };
         self.approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id.clone(),

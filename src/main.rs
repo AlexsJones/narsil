@@ -310,11 +310,11 @@ enum MemoryCmd {
 enum McpCmd {
     /// List servers: whether each is connected and signed in, and how many tools it offers
     List,
-    /// Add a server: `add notion`, `add <name> <url>`, or `add <name> -- <command> [args...]`
+    /// Add a server: `add notion`, `add gmail`, `add <name> <url>`, or `add <name> -- <command> [args...]`
     Add {
         /// What to call it; its tools reach sessions as mcp__<name>__<tool>
         name: String,
-        /// A remote server's url (Streamable HTTP). `notion` needs none
+        /// A remote server's url (Streamable HTTP). `notion` and `gmail` need none
         url: Option<String>,
         /// A local server's command and its arguments, after `--`
         #[arg(last = true, value_name = "COMMAND")]
@@ -331,6 +331,9 @@ enum McpCmd {
         /// Offer sessions only this tool of the server's (repeatable; default: all)
         #[arg(long = "tool", value_name = "TOOL")]
         tools: Vec<String>,
+        /// Add it without trying to reach it first
+        #[arg(long)]
+        no_check: bool,
     },
     /// Remove a server, with its sign-in
     Rm { name: String },
@@ -339,7 +342,19 @@ enum McpCmd {
     /// Stop offering a server's tools, keeping its configuration and sign-in
     Disable { name: String },
     /// Sign in to a remote server in the browser
-    Login { name: String },
+    Login {
+        name: String,
+        /// Sign in with a client of your own: the JSON file Google Cloud offers to download for an
+        /// OAuth client (Desktop app). Kept with the sign-in, so it is given once
+        #[arg(long, value_name = "FILE", conflicts_with = "client_id")]
+        client_file: Option<std::path::PathBuf>,
+        /// Sign in with a client of your own, by its id (with --client-secret if it has one)
+        #[arg(long, value_name = "ID")]
+        client_id: Option<String>,
+        /// The secret of the client given with --client-id
+        #[arg(long, value_name = "SECRET", requires = "client_id")]
+        client_secret: Option<String>,
+    },
     /// Forget the sign-in for a server
     Logout { name: String },
     /// Connect to a server and list its tools (this also refreshes what sessions are offered)
@@ -1035,7 +1050,7 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
                 println!("{:<width$}  {}", "", s.target);
             }
         }
-        McpCmd::Add { name, url, command, env, headers, bearer_env, tools } => {
+        McpCmd::Add { name, url, command, env, headers, bearer_env, tools, no_check } => {
             if cfg.mcp.servers.contains_key(&name) {
                 bail!("there is already an MCP server `{name}`; remove it first with `narsil mcp rm {name}`");
             }
@@ -1044,7 +1059,7 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
                 (Some(url), None) => config::McpServerConfig { url, ..Default::default() },
                 (None, Some((program, args))) => config::McpServerConfig { command: program.clone(), args: args.to_vec(), ..Default::default() },
                 (None, None) => mcp::preset(&name)
-                    .ok_or_else(|| anyhow!("give `{name}` a url, or a command after `--` (only `notion` is known without one)"))?,
+                    .ok_or_else(|| anyhow!("give `{name}` a url, or a command after `--` (only {} are known without one)", mcp::KNOWN))?,
             };
             for pair in env {
                 let (k, v) = pair.split_once('=').ok_or_else(|| anyhow!("--env takes KEY=VALUE, not {pair:?}"))?;
@@ -1064,11 +1079,40 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
             }
             mcp::validate(&name, &server)?;
             let oauth = mcp::uses_oauth(&server);
+            let hint = mcp::sign_in_hint(paths, &name, &server);
+            let signed_out = oauth && mcp::oauth::grant(paths, &name).is_none_or(|g| g.access_token.is_empty());
             cfg.mcp.servers.insert(name.clone(), server);
             cfg.save(paths)?;
             println!("added MCP server `{name}` to {}", paths.config_file().display());
-            if oauth && mcp::oauth::grant(paths, &name).is_none_or(|g| g.access_token.is_empty()) {
-                println!("if it asks for sign-in: narsil mcp login {name}");
+            if no_check {
+                if signed_out {
+                    println!("if it asks for sign-in: {hint}");
+                }
+            } else {
+                // Tried now, so that a wrong address or command is found out here and not later, somewhere else.
+                match tokio::time::timeout(std::time::Duration::from_secs(20), mcp::refresh(paths, &cfg, &name)).await {
+                    Ok(Ok(n)) => {
+                        println!("connected: it offers {n} tool{}", if n == 1 { "" } else { "s" });
+                        // Google's servers list their tools to anyone, and want a sign-in only to use one.
+                        if signed_out && cfg.mcp.servers.get(&name).is_some_and(mcp::wants_own_client) {
+                            println!("to use them, sign in: {hint}");
+                        }
+                    }
+                    Ok(Err(e)) if mcp::asks_for_sign_in(&e) => println!("it answers, and wants signing in to: {hint}\n(if it takes a token instead, add it with --bearer-env VAR or --header \"Authorization: Bearer <token>\")"),
+                    failed => {
+                        let why = match &failed {
+                            Ok(Err(e)) => mcp::explain(e),
+                            _ => "it did not answer within 20 seconds".to_string(),
+                        };
+                        eprintln!("\nbut it could not be reached: {why}");
+                        if let Ok(Err(e)) = &failed {
+                            eprintln!("  ({})", util::first_line(&format!("{e:#}"), 300));
+                        }
+                        eprintln!("\nIt is kept as given, and tried again whenever narsil starts. If it is wrong:");
+                        eprintln!("  narsil mcp rm {name}        and add it again");
+                        eprintln!("  narsil mcp tools {name}     tries it again as it is");
+                    }
+                }
             }
             reload_daemon(paths).await;
         }
@@ -1097,7 +1141,7 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
             println!("MCP server `{name}` disabled; its tools are no longer offered");
             reload_daemon(paths).await;
         }
-        McpCmd::Login { name } => {
+        McpCmd::Login { name, client_file, client_id, client_secret } => {
             known(&cfg, &name)?;
             let server = &cfg.mcp.servers[&name];
             if server.url.is_empty() {
@@ -1106,10 +1150,33 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
             if !mcp::uses_oauth(server) {
                 bail!("`{name}` is given its token by its configuration (bearer_env or an Authorization header), not by signing in");
             }
-            let grant = mcp::oauth::login(paths, &name, &server.url, |url| {
+            let client = match (client_file, client_id) {
+                (Some(file), _) => Some(mcp::oauth::read_client_file(&util::expand_tilde(&file.to_string_lossy()))?),
+                (None, Some(id)) => Some((id, client_secret.unwrap_or_default())),
+                (None, None) => None,
+            };
+            if let Some((id, secret)) = client {
+                mcp::oauth::set_client(paths, &name, &id, &secret).await?;
+                println!("signing in to {name} with your client {id} (kept in {})", mcp::oauth::file(paths).display());
+            }
+            let grant = mcp::oauth::login(paths, &name, &server.url, &server.scopes, |url| {
                 println!("Sign in to {name} in the browser. If it did not open, visit:\n\n  {url}\n\nWaiting (up to 10 minutes)...");
             })
-            .await?;
+            .await
+            .map_err(mcp::explained)
+            .map_err(|e| {
+                // A server on this machine is the usual case of a sign-in that was never needed.
+                if mcp::on_this_machine(&server.url) {
+                    anyhow!(
+                        "{e:#}\n\n`{name}` is on this machine, and a server here is not signed in to in the browser: it takes a token, or \
+                         nothing. So there is no need for `narsil mcp login {name}`. Put its address right if it is wrong (`narsil mcp rm {name}`, \
+                         and add it again), give it its token with --bearer-env or --header if it wants one, and `narsil mcp tools {name}` \
+                         says whether it is reached."
+                    )
+                } else {
+                    e
+                }
+            })?;
             println!("signed in to {name}{}", if grant.account.is_empty() { String::new() } else { format!(" ({})", grant.account) });
             if server.enabled {
                 match mcp::refresh(paths, &cfg, &name).await {
@@ -1133,7 +1200,7 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
             if !cfg.mcp.servers[&name].enabled {
                 bail!("`{name}` is disabled; enable it first with `narsil mcp enable {name}`");
             }
-            mcp::refresh(paths, &cfg, &name).await?;
+            mcp::refresh(paths, &cfg, &name).await.map_err(mcp::explained)?;
             let tools = mcp::tool_names(&cfg, &name);
             if tools.is_empty() {
                 println!("{name} offers no tools");

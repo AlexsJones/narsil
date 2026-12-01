@@ -23,12 +23,28 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, McpServerConfig, Paths};
+use crate::engine::Decision;
 use crate::types::ToolSpec;
 
-pub use client::{Auth, CallResult, Client, Tool};
+pub use client::{Ask, Auth, CallResult, Choice, Client, Form, Reply, Tool};
 
 /// Notion's hosted MCP server, which `narsil mcp add notion` sets up.
 pub const NOTION_URL: &str = "https://mcp.notion.com/mcp";
+/// Google's hosted Gmail MCP server, which `narsil mcp add gmail` sets up.
+/// `/mcp/v1` and not `/mcp/v1self`: narsil answers the server's approval
+/// prompts, so it can have every tool.
+pub const GMAIL_URL: &str = "https://gmailmcp.googleapis.com/mcp/v1";
+/// What Google's guide for the Gmail server asks for: read, draft and send,
+/// label and trash, and filters. Not `https://mail.google.com/`, which can
+/// also delete for good.
+pub const GMAIL_SCOPES: [&str; 4] = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+];
+/// The services `narsil mcp add <name>` knows without a url.
+pub const KNOWN: &str = "`notion` and `gmail`";
 
 /// A remote server refused narsil until someone signs in.
 #[derive(Debug)]
@@ -281,7 +297,26 @@ pub fn validate(name: &str, cfg: &McpServerConfig) -> Result<()> {
 pub fn preset(name: &str) -> Option<McpServerConfig> {
     match name {
         "notion" => Some(McpServerConfig { url: NOTION_URL.into(), ..Default::default() }),
+        "gmail" => Some(McpServerConfig { url: GMAIL_URL.into(), scopes: GMAIL_SCOPES.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
         _ => None,
+    }
+}
+
+/// Google's servers (Gmail, Drive, Calendar, …) are signed in to with a
+/// client the user makes in Google Cloud, as Google registers no one.
+pub fn wants_own_client(cfg: &McpServerConfig) -> bool {
+    reqwest::Url::parse(&cfg.url).ok().and_then(|u| u.host_str().map(|h| h.ends_with(".googleapis.com"))).unwrap_or(false)
+}
+
+/// How to sign in to a server, as a command to run.
+pub fn sign_in_hint(paths: &Paths, name: &str, cfg: &McpServerConfig) -> String {
+    if wants_own_client(cfg) && !oauth::grant(paths, name).is_some_and(|g| g.own_client) {
+        format!(
+            "narsil mcp login {name} --client-file <file>\n  (Google registers no one: make a Desktop app OAuth client in Google Cloud and give the \
+             JSON file it offers to download; see docs/mcp.md, \"Gmail\")"
+        )
+    } else {
+        format!("narsil mcp login {name}")
     }
 }
 
@@ -322,11 +357,62 @@ async fn connection(paths: &Paths, cfg: &Config, server: &str) -> Result<Arc<Cli
 }
 
 fn failure_state(e: &anyhow::Error) -> State {
-    if e.chain().any(|c| c.downcast_ref::<NeedsLogin>().is_some_and(|n| !n.server.is_empty())) {
+    if asks_for_sign_in(e) {
         State::NeedsLogin
     } else {
-        State::Failed(crate::util::first_line(&format!("{e:#}"), 200))
+        State::Failed(crate::util::first_line(&explain(e), 200))
     }
+}
+
+/// Whether a server was reached and refused narsil until someone signs in.
+pub fn asks_for_sign_in(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<NeedsLogin>().is_some_and(|n| !n.server.is_empty()))
+}
+
+/// Why a server could not be reached, in words that say what to look at: the usual mistakes
+/// (nothing there, a name that is not one, a certificate of the server's own making, an address
+/// that is not an MCP server) are named; anything else is the error as it came.
+pub fn explain(e: &anyhow::Error) -> String {
+    explain_text(&format!("{e:#}"))
+}
+
+/// Whether a remote server's address is this machine's own (127.0.0.1, localhost, ::1). Such a
+/// server is not signed in to in the browser: it takes a token, or nothing at all.
+pub fn on_this_machine(url: &str) -> bool {
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_string()));
+    host.is_some_and(|h| h == "localhost" || h.ends_with(".localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
+/// The error with the plain words first, where there are some, and the error as it came after.
+pub fn explained(e: anyhow::Error) -> anyhow::Error {
+    let (plain, full) = (explain(&e), format!("{e:#}"));
+    if plain == full { e } else { anyhow!("{plain}\n  ({})", crate::util::first_line(&full, 300)) }
+}
+
+fn explain_text(full: &str) -> String {
+    let low = full.to_lowercase();
+    let has = |parts: &[&str]| parts.iter().any(|p| low.contains(p));
+    let plain = if has(&["certificate", "invalidcertificate"]) {
+        "its certificate is not one this machine trusts (a local server's own, self-signed one?). narsil does not \
+         accept those: use the server's plain http:// address if it has one"
+    } else if has(&["publishes no oauth metadata"]) {
+        "it has no sign-in in the browser: it wants a token (an API key) instead. Remove it and add it again with \
+         --bearer-env VAR, naming an environment variable of the daemon's that holds the token, or with \
+         --header \"Authorization: Bearer <token>\""
+    } else if has(&["connection refused"]) {
+        "nothing is listening at that address: is the server running, and is the port right?"
+    } else if has(&["dns error", "failed to lookup address", "name or service not known", "nodename nor servname"]) {
+        "that host name cannot be found: is the address spelled right?"
+    } else if has(&["timed out", "did not answer"]) {
+        "it did not answer in time: is the address right, and can this machine reach it?"
+    } else if has(&["no such file or directory", "os error 2"]) && low.contains("starting `") {
+        "its command cannot be found: is the program installed, and is its name or path right?"
+    } else if has(&["answered http 404", "answered http 405", "expected value", "event stream ended", "answered http 30"]) {
+        "something answers there, but not as an MCP server: is the path right? Many servers are at /mcp, not /"
+    } else {
+        return full.to_string();
+    };
+    plain.to_string()
 }
 
 /// Drop the connection to a server, if there is one.
@@ -396,13 +482,13 @@ pub fn begin_login(paths: &Paths, cfg: Arc<Config>, server: &str) -> Result<()> 
         bail!("`{server}` is given its token by its configuration (bearer_env or an Authorization header), not by signing in");
     }
     set_state(server, State::SigningIn(String::new()));
-    let (paths, name, url, enabled) = (paths.clone(), server.to_string(), scfg.url.clone(), scfg.enabled);
+    let (paths, name, url, scopes, enabled) = (paths.clone(), server.to_string(), scfg.url.clone(), scfg.scopes.clone(), scfg.enabled);
     let id = NEXT_LOGIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Held until the task is entered, so that it cannot finish and leave before it is.
     let mut logins = LOGINS.lock().unwrap_or_else(|e| e.into_inner());
     let task = tokio::spawn(async move {
         let shown = name.clone();
-        let result = oauth::login(&paths, &name, &url, move |u| set_state(&shown, State::SigningIn(u.to_string()))).await;
+        let result = oauth::login(&paths, &name, &url, &scopes, move |u| set_state(&shown, State::SigningIn(u.to_string()))).await;
         {
             let mut logins = LOGINS.lock().unwrap_or_else(|e| e.into_inner());
             if logins.get(&name).is_some_and(|(mine, _)| *mine == id) {
@@ -473,15 +559,24 @@ pub async fn sync_all(paths: &Paths, cfg: &Arc<Config>) {
 }
 
 /// Call a server's tool. A connection that has gone away is made again once.
-pub async fn call(paths: &Paths, cfg: &Config, server: &str, tool: &str, arguments: Value, cancel: &CancellationToken) -> Result<CallResult> {
+/// `ask` puts a server's question (see [`client::Form`]) to the user.
+pub async fn call(
+    paths: &Paths,
+    cfg: &Config,
+    server: &str,
+    tool: &str,
+    arguments: Value,
+    cancel: &CancellationToken,
+    ask: Ask<'_, '_>,
+) -> Result<CallResult> {
     let scfg = cfg.mcp.servers.get(server).ok_or_else(|| anyhow!("no MCP server `{server}` is configured"))?;
     let timeout = Duration::from_secs(if scfg.timeout_secs == 0 { 300 } else { scfg.timeout_secs });
     let c = connection(paths, cfg, server).await?;
-    match c.call_tool(tool, arguments.clone(), timeout, cancel).await {
+    match c.call_tool(tool, arguments.clone(), timeout, cancel, ask).await {
         Err(e) if !c.alive() || (matches!(c.era(), client::Era::Legacy(_)) && is_stale_session(&e)) => {
             disconnect(server).await;
             let c = connection(paths, cfg, server).await?;
-            c.call_tool(tool, arguments, timeout, cancel).await
+            c.call_tool(tool, arguments, timeout, cancel, ask).await
         }
         Err(e) => {
             if e.chain().any(|c| c.downcast_ref::<NeedsLogin>().is_some()) {
@@ -491,6 +586,44 @@ pub async fn call(paths: &Paths, cfg: &Config, server: &str, tool: &str, argumen
             Err(e)
         }
         ok => ok,
+    }
+}
+
+/// What a server's approval question looks like to the user: what it says,
+/// and what each of narsil's answers (y, a, n) will send.
+pub fn question(server: &str, form: &Form) -> String {
+    let mut out = format!("{server} asks you to approve this:\n{}\n", form.message.trim());
+    let label = |r: Reply| match r {
+        Reply::Allow(v) | Reply::Deny(Some(v)) => form.choices.iter().find(|c| c.value == v).map(|c| c.label.clone()).unwrap_or(v),
+        Reply::Deny(None) => "decline".into(),
+    };
+    out.push_str(&format!(
+        "\ny: {}  ·  a: {}  ·  n: {}",
+        label(answer(form, Decision::Allow)),
+        label(answer(form, Decision::Always)),
+        label(answer(form, Decision::Deny))
+    ));
+    out
+}
+
+/// The choice that matches the user's answer: once for yes, the narrowest
+/// standing permission for always (one tool rather than the whole server),
+/// and the form's own no, or declining when it has none.
+pub fn answer(form: &Form, decision: Decision) -> Reply {
+    use client::{says_no, says_yes};
+    let upper = |c: &Choice| c.value.to_ascii_uppercase();
+    let once = form.choices.iter().find(|c| says_yes(&c.value) && !upper(c).contains("ALWAYS"));
+    let always = form
+        .choices
+        .iter()
+        .filter(|c| says_yes(&c.value) && upper(c).contains("ALWAYS"))
+        .min_by_key(|c| !upper(c).contains("TOOL"));
+    let yes = |c: Option<&Choice>| c.or(once).or_else(|| form.choices.iter().find(|c| says_yes(&c.value))).map(|c| Reply::Allow(c.value.clone()));
+    let no = || Reply::Deny(form.choices.iter().find(|c| says_no(&c.value)).map(|c| c.value.clone()));
+    match decision {
+        Decision::Allow => yes(once).unwrap_or_else(no),
+        Decision::Always => yes(always).unwrap_or_else(no),
+        Decision::Deny => no(),
     }
 }
 

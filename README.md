@@ -54,8 +54,8 @@ The agent starts each step with what bears on it, and without the rest.
   side. A subagent is handed its piece: the item, why it exists, and what it rests on.
 - With an Obsidian vault, your own notes are the first place it looks, and the parts you close to
   it stay closed.
-- Notion, and any other [MCP server](docs/mcp.md), adds its tools beside narsil's own. Sign in once
-  from `/mcp`; each server can be switched off without touching the rest.
+- Notion, Gmail, and any other [MCP server](docs/mcp.md), adds its tools beside narsil's own. Sign
+  in once from `/mcp`; each server can be switched off without touching the rest.
 
 [Context cohesion](docs/context.md) · [Memory](docs/memory.md) · [Obsidian](docs/obsidian.md) · [MCP](docs/mcp.md)
 
@@ -103,7 +103,7 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Memory](docs/memory.md) | What is remembered, when it is written, when it comes back |
 | [Context cohesion](docs/context.md) | What is in front of the agent at each step, and what is kept out |
 | [Obsidian](docs/obsidian.md) | Your vault as the first place to look; closing parts of it |
-| [MCP servers](docs/mcp.md) | Notion and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
+| [MCP servers](docs/mcp.md) | Notion, Gmail and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
 | [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
 | [Observability](docs/observability.md) | Traces, logs, status and totals |
 | [The terminal UI](docs/tui.md) | Tabs, keys, commands, the side panel |

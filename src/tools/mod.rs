@@ -664,7 +664,16 @@ async fn mcp_call(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
         return Ok(ToolOutput::err(format!("unknown tool: {name} (its MCP server is not configured, is disabled, or no longer offers it)")));
     };
     let args = if ctx.call.input.is_object() { ctx.call.input.clone() } else { json!({}) };
-    let r = crate::mcp::call(&ctx.engine.paths, ctx.cfg, &server, &tool.name, args, ctx.cancel).await?;
+    // A server that wants the user's approval before it acts asks through
+    // narsil's own approval prompt.
+    let ask = |form: crate::mcp::Form| -> futures_util::future::BoxFuture<'_, Option<crate::mcp::Reply>> {
+        let server = &server;
+        Box::pin(async move {
+            let decision = ctx.engine.ask_during(ctx.session, ctx.call, crate::mcp::question(server, &form), ctx.cancel).await?;
+            Some(crate::mcp::answer(&form, decision))
+        })
+    };
+    let r = crate::mcp::call(&ctx.engine.paths, ctx.cfg, &server, &tool.name, args, ctx.cancel, &ask).await?;
     Ok(ToolOutput { content: r.text, is_error: r.is_error })
 }
 

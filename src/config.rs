@@ -141,6 +141,8 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
     /// Environment variable holding a bearer token. Empty: OAuth (`narsil mcp login`) when the server asks for it.
     pub bearer_env: String,
+    /// OAuth scopes to ask for when signing in. Empty: what the server asks for, or else all it lists.
+    pub scopes: Vec<String>,
     /// Offer only these of the server's tools. Empty: all of them.
     pub tools: Vec<String>,
     /// Seconds to wait for a tool call. 0: 300.
@@ -157,6 +159,7 @@ impl Default for McpServerConfig {
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
             bearer_env: String::new(),
+            scopes: Vec::new(),
             tools: Vec::new(),
             timeout_secs: 0,
         }
@@ -880,7 +883,7 @@ pub fn render_config(c: &Config) -> String {
     s.push_str("# MCP servers: their tools are offered to every session as mcp__<server>__<tool>.\n");
     s.push_str("# A remote server has a `url` (Streamable HTTP); one that needs OAuth is signed in to with\n");
     s.push_str("# `narsil mcp login <name>`. A local server has a `command` (stdio). `narsil mcp add notion`\n");
-    s.push_str("# adds Notion's hosted server. See docs/mcp.md.\n");
+    s.push_str("# adds Notion's hosted server, `narsil mcp add gmail` Google's Gmail one. See docs/mcp.md.\n");
     for (name, m) in &c.mcp.servers {
         s.push_str(&format!("[mcp.servers.{}]\n", toml_key(name)));
         s.push_str(&format!("enabled = {}\n", m.enabled));
@@ -889,6 +892,10 @@ pub fn render_config(c: &Config) -> String {
             s.push_str("# Environment variable with a bearer token. Empty: OAuth when the server asks for it.\n");
             s.push_str(&format!("bearer_env = {}\n", q(&m.bearer_env)));
             s.push_str(&format!("headers = {}\n", qmap(&m.headers)));
+            if !m.scopes.is_empty() {
+                s.push_str("# OAuth scopes asked for when signing in. Empty: what the server asks for.\n");
+                s.push_str(&format!("scopes = {}\n", qlist(&m.scopes)));
+            }
         }
         if !m.command.is_empty() {
             s.push_str(&format!("command = {}\n", q(&m.command)));
@@ -1007,6 +1014,10 @@ mod tests {
         c.shell.env.insert("FOO".into(), "bar baz".into());
         c.goals.max_hours = 7.5;
         c.mcp.servers.insert("notion".into(), McpServerConfig { url: "https://mcp.notion.com/mcp".into(), ..Default::default() });
+        c.mcp.servers.insert(
+            "gmail".into(),
+            McpServerConfig { url: "https://gmailmcp.googleapis.com/mcp/v1".into(), scopes: vec!["a".into(), "b c".into()], ..Default::default() },
+        );
         c.mcp.servers.insert(
             "files".into(),
             McpServerConfig { command: "npx".into(), args: vec!["-y".into(), "server".into()], tools: vec!["read".into()], ..Default::default() },

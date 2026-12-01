@@ -3,6 +3,10 @@
 //! (RFC 7591), the authorization code flow with PKCE (RFC 7636) through a
 //! loopback redirect (RFC 8252), and refresh.
 //!
+//! An authorization server that lets nobody register (Google's) is signed in
+//! to with a client the user made there and gave narsil (`set_client`): kept
+//! with the grant, marked `own_client`, and never registered or replaced.
+//!
 //! Grants are kept in `mcp-auth.json` in the config directory, mode 0600,
 //! one per server. Refresh tokens rotate on use and replaying a retired one
 //! can revoke the whole grant (Notion does), so a refresh holds a lock across
@@ -46,6 +50,18 @@ pub struct Grant {
     /// Who connected, when the server says (Notion does): for `narsil mcp list`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub account: String,
+    /// The client is one the user made with the authorization server and gave
+    /// narsil, not one narsil registered: it is kept until the server is removed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_client: bool,
+}
+
+/// Google's authorization server, which registers no one, and gives a
+/// refresh token only when asked for offline access.
+const GOOGLE_ISSUER: &str = "https://accounts.google.com";
+
+fn is_google(issuer: &str) -> bool {
+    issuer.trim_end_matches('/') == GOOGLE_ISSUER
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -94,6 +110,47 @@ pub fn forget(paths: &Paths, server: &str) -> Result<bool> {
     g.expires_at = 0;
     save(paths, &all)?;
     Ok(had)
+}
+
+/// Sign in to `server` with a client the user made with its authorization
+/// server: its id, and its secret (empty for a public client). Tokens from a
+/// different client are let go, as they no longer fit.
+pub async fn set_client(paths: &Paths, server: &str, client_id: &str, client_secret: &str) -> Result<()> {
+    if client_id.trim().is_empty() {
+        bail!("the client id is empty");
+    }
+    let _lock = FileLock::take(paths).await?;
+    let mut g = grant(paths, server).unwrap_or_default();
+    if g.client_id != client_id.trim() {
+        g = Grant::default();
+    }
+    g.client_id = client_id.trim().to_string();
+    g.client_secret = client_secret.trim().to_string();
+    g.own_client = true;
+    put(paths, server, g)
+}
+
+/// The client id and secret in a client file as Google's console downloads
+/// it (`client_secret_<id>.json`). Only a desktop client will do: narsil is
+/// sent back to a loopback address on a port it picks, which Google allows
+/// only for those.
+pub fn read_client_file(path: &std::path::Path) -> Result<(String, String)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let v: Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
+    if v.get("web").is_some() {
+        bail!(
+            "{} is a Web application client, and narsil needs a Desktop app client: it signs in through \
+             http://127.0.0.1 on a port it picks, which Google allows only for desktop clients. Make one with \
+             Application type \"Desktop app\" (and \"Use this client for an AI-powered agent\") and give that file",
+            path.display()
+        );
+    }
+    let c = v.get("installed").unwrap_or(&v);
+    let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    if s("client_id").is_empty() {
+        bail!("{} holds no client_id: give the JSON file the console offers to download for the client", path.display());
+    }
+    Ok((s("client_id"), s("client_secret")))
 }
 
 /// Remove everything kept for a server, registration included.
@@ -288,9 +345,10 @@ pub async fn discover(mcp_url: &str) -> Result<Discovered> {
         .await
         .with_context(|| format!("reaching {mcp_url}"))?;
     let challenge = probe.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    if probe.status() != reqwest::StatusCode::UNAUTHORIZED {
-        bail!("{mcp_url} did not ask to be signed in to (HTTP {}), so it needs no OAuth", probe.status());
-    }
+    // A server may answer some requests without a token and want one only to
+    // call a tool (Google's do), so a server that does not refuse the probe
+    // still needs OAuth if it publishes where to get a token.
+    let refused = probe.status() == reqwest::StatusCode::UNAUTHORIZED;
     let mut candidates = Vec::new();
     if let Some(m) = challenge_param(&challenge, "resource_metadata") {
         candidates.push(m);
@@ -307,6 +365,9 @@ pub async fn discover(mcp_url: &str) -> Result<Discovered> {
                 }
             }
         }
+    }
+    if prm.is_none() && !refused {
+        bail!("{mcp_url} did not ask to be signed in to (HTTP {}), so it needs no OAuth", probe.status());
     }
     // Servers from before RFC 9728 put the authorization server at their own origin.
     let origin = format!("{}://{}", url.scheme(), url.authority());
@@ -384,11 +445,13 @@ pub fn pkce_challenge(verifier: &str) -> String {
 }
 
 /// Sign in to a remote server: the user approves in a browser and the code
-/// comes back to a listener on the loopback interface. `show` is told the URL
+/// comes back to a listener on the loopback interface. `scopes` are asked
+/// for in place of what the server names, when given. `show` is told the URL
 /// to open, in case no browser could be started.
-pub async fn login(paths: &Paths, server: &str, mcp_url: &str, show: impl Fn(&str)) -> Result<Grant> {
+pub async fn login(paths: &Paths, server: &str, mcp_url: &str, scopes: &[String], show: impl Fn(&str)) -> Result<Grant> {
     let d = discover(mcp_url).await?;
-    let previous = grant(paths, server).filter(|g| g.issuer == d.issuer && !g.client_id.is_empty());
+    let own = grant(paths, server).filter(|g| g.own_client && !g.client_id.is_empty());
+    let previous = own.clone().or_else(|| grant(paths, server).filter(|g| g.issuer == d.issuer && !g.client_id.is_empty()));
 
     // Reuse the port registered before, so the registration still fits; else any free port.
     let wanted = previous.as_ref().and_then(|g| Url::parse(&g.redirect_uri).ok()).and_then(|u| u.port()).unwrap_or(0);
@@ -396,12 +459,25 @@ pub async fn login(paths: &Paths, server: &str, mcp_url: &str, show: impl Fn(&st
         Ok(l) => l,
         Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
     };
-    let redirect_uri = format!("http://127.0.0.1:{}/callback", listener.local_addr()?.port());
+    // A client of the user's own may allow any loopback port but no path
+    // (Google's desktop clients), so it is sent back to the root.
+    let path = if own.is_some() { "/" } else { "/callback" };
+    let redirect_uri = format!("http://127.0.0.1:{}{path}", listener.local_addr()?.port());
 
-    let (client_id, client_secret) = match previous.as_ref().filter(|g| g.redirect_uri == redirect_uri) {
-        Some(g) => (g.client_id.clone(), g.client_secret.clone()),
-        None => register(&d, &redirect_uri).await?,
+    let (client_id, client_secret) = match (&own, previous.as_ref().filter(|g| g.redirect_uri == redirect_uri)) {
+        (Some(g), _) | (None, Some(g)) => (g.client_id.clone(), g.client_secret.clone()),
+        (None, None) => register(&d, &redirect_uri).await.map_err(|e| {
+            if d.registration_endpoint.is_empty() {
+                anyhow!(
+                    "{e}. Make a client for narsil there and give it: narsil mcp login {server} --client-file <file> \
+                     (or --client-id and --client-secret)"
+                )
+            } else {
+                e
+            }
+        })?,
     };
+    let scope = if scopes.is_empty() { d.scope.clone() } else { scopes.join(" ") };
 
     let verifier = base64url(&random_bytes::<32>());
     let state = base64url(&random_bytes::<24>());
@@ -415,14 +491,18 @@ pub async fn login(paths: &Paths, server: &str, mcp_url: &str, show: impl Fn(&st
             .append_pair("code_challenge", &pkce_challenge(&verifier))
             .append_pair("code_challenge_method", "S256")
             .append_pair("resource", &d.resource);
-        if !d.scope.is_empty() {
-            q.append_pair("scope", &d.scope);
+        if !scope.is_empty() {
+            q.append_pair("scope", &scope);
+        }
+        if is_google(&d.issuer) {
+            // Without these Google gives no refresh token, and the sign-in lasts an hour.
+            q.append_pair("access_type", "offline").append_pair("prompt", "consent");
         }
     }
     show(auth_url.as_str());
     open_browser(auth_url.as_str());
 
-    let params = tokio::time::timeout(Duration::from_secs(600), wait_for_callback(&listener))
+    let params = tokio::time::timeout(Duration::from_secs(600), wait_for_callback(&listener, path))
         .await
         .map_err(|_| anyhow!("nobody came back from the browser within 10 minutes"))??;
     if params.get("state") != Some(&state) {
@@ -462,6 +542,7 @@ pub async fn login(paths: &Paths, server: &str, mcp_url: &str, show: impl Fn(&st
         client_id,
         client_secret,
         redirect_uri,
+        own_client: own.is_some(),
         ..Default::default()
     };
     apply(&mut g, &body);
@@ -511,8 +592,8 @@ pub fn open_browser(url: &str) {
         .spawn();
 }
 
-/// Serve the loopback redirect until the browser arrives with `/callback`.
-async fn wait_for_callback(listener: &tokio::net::TcpListener) -> Result<BTreeMap<String, String>> {
+/// Serve the loopback redirect until the browser arrives at `path`.
+async fn wait_for_callback(listener: &tokio::net::TcpListener, path: &str) -> Result<BTreeMap<String, String>> {
     loop {
         let (mut sock, _) = listener.accept().await?;
         let mut buf = vec![0u8; 8192];
@@ -520,11 +601,12 @@ async fn wait_for_callback(listener: &tokio::net::TcpListener) -> Result<BTreeMa
         let head = String::from_utf8_lossy(&buf[..n]);
         let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
         let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else { continue };
-        if url.path() != "/callback" {
+        let params: BTreeMap<String, String> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        // At the root a browser also asks for /favicon.ico and the like: only an answer will do.
+        if url.path() != path || (path == "/" && !(params.contains_key("code") || params.contains_key("error"))) {
             let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             continue;
         }
-        let params: BTreeMap<String, String> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         let message = if params.contains_key("code") {
             "narsil is signed in. You can close this tab."
         } else {
@@ -546,6 +628,28 @@ pub fn tests_put(paths: &Paths, server: &str, g: Grant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_is_known_by_its_issuer() {
+        assert!(is_google("https://accounts.google.com") && is_google("https://accounts.google.com/"));
+        assert!(!is_google("https://mcp.notion.com") && !is_google("https://accounts.google.com.evil.test"));
+    }
+
+    #[test]
+    fn a_client_file_from_googles_console_is_read() {
+        let dir = std::env::temp_dir().join(format!("narsil-client-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let desktop = dir.join("desktop.json");
+        std::fs::write(&desktop, r#"{"installed":{"client_id":"123.apps.googleusercontent.com","project_id":"p","client_secret":"GOCSPX-x","redirect_uris":["http://localhost"]}}"#).unwrap();
+        assert_eq!(read_client_file(&desktop).unwrap(), ("123.apps.googleusercontent.com".to_string(), "GOCSPX-x".to_string()));
+        let web = dir.join("web.json");
+        std::fs::write(&web, r#"{"web":{"client_id":"9.apps.googleusercontent.com","client_secret":"s"}}"#).unwrap();
+        assert!(format!("{:#}", read_client_file(&web).unwrap_err()).contains("Desktop app"));
+        let junk = dir.join("junk.json");
+        std::fs::write(&junk, r#"{"hello":1}"#).unwrap();
+        assert!(format!("{:#}", read_client_file(&junk).unwrap_err()).contains("no client_id"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pkce_matches_the_rfc_example() {

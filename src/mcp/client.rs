@@ -131,6 +131,96 @@ pub struct CallResult {
     pub is_error: bool,
 }
 
+/// How many times one tool call may come back asking for more input.
+const MAX_ROUNDS: usize = 8;
+
+/// A question a server puts to the user before it finishes a call (form
+/// elicitation, as Google's Workspace servers do to approve each action).
+/// narsil can only ask for one choice from a list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Form {
+    /// What the server says, in Markdown.
+    pub message: String,
+    /// The form's one field.
+    pub field: String,
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+}
+
+/// Puts a server's form to the user; None when no one answered (the run
+/// was stopped). Boxed, as an async closure's future cannot be shown to be
+/// `Send` for every lifetime.
+pub type Ask<'r, 'f> = &'r (dyn Fn(Form) -> futures_util::future::BoxFuture<'f, Option<Reply>> + Send + Sync);
+
+/// How the user answered a form.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    /// Go ahead, with this choice.
+    Allow(String),
+    /// No: with the form's own choice for saying no, or else by declining.
+    Deny(Option<String>),
+}
+
+impl Form {
+    /// The form in an `elicitation/create` request, or why narsil cannot
+    /// fill it.
+    pub fn parse(params: &Value) -> std::result::Result<Form, String> {
+        let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+        if mode != "form" {
+            return Err(format!("a {mode}-mode question"));
+        }
+        let message = params.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+        let props = params.pointer("/requestedSchema/properties").and_then(Value::as_object);
+        let Some((field, prop)) = props.filter(|p| p.len() == 1).and_then(|p| p.iter().next()) else {
+            return Err("a form with more than one field".into());
+        };
+        let mut choices = Vec::new();
+        if let Some(values) = prop.get("enum").and_then(Value::as_array) {
+            let names = prop.get("enumNames").and_then(Value::as_array);
+            for (i, v) in values.iter().enumerate() {
+                let Some(value) = v.as_str() else { return Err("a choice that is not text".into()) };
+                let label = names.and_then(|n| n.get(i)).and_then(Value::as_str).unwrap_or(value);
+                choices.push(Choice { value: value.into(), label: label.into() });
+            }
+        } else if let Some(options) = prop.get("oneOf").or_else(|| prop.get("anyOf")).and_then(Value::as_array) {
+            for o in options {
+                let Some(value) = o.get("const").and_then(Value::as_str) else { return Err("a choice that is not text".into()) };
+                let label = o.get("title").and_then(Value::as_str).unwrap_or(value);
+                choices.push(Choice { value: value.into(), label: label.into() });
+            }
+        }
+        if choices.is_empty() {
+            return Err(format!("a form asking for `{field}`, which is not a choice from a list"));
+        }
+        Ok(Form { message, field: field.clone(), choices })
+    }
+
+    /// Whether the form can be put to the user as yes, always or no: one
+    /// of its choices says yes.
+    pub fn is_approval(&self) -> bool {
+        self.choices.iter().any(|c| says_yes(&c.value))
+    }
+}
+
+fn words(v: &str) -> impl Iterator<Item = String> + '_ {
+    v.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.to_ascii_uppercase())
+}
+
+/// A choice's value says go ahead (`ALLOW_ONCE`, `approve`, ...).
+pub fn says_yes(v: &str) -> bool {
+    !says_no(v) && words(v).any(|w| matches!(w.as_str(), "ALLOW" | "APPROVE" | "ACCEPT" | "YES" | "CONFIRM" | "PROCEED"))
+}
+
+/// A choice's value says do not (`DENY_ONCE`, `reject`, ...).
+pub fn says_no(v: &str) -> bool {
+    words(v).any(|w| matches!(w.as_str(), "DENY" | "DECLINE" | "REJECT" | "NO" | "CANCEL"))
+}
+
 /// Arguments a tool wants mirrored into headers: the path to the value
 /// in the arguments, and the header name after `Mcp-Param-`.
 type ParamHeaders = Vec<(Vec<String>, String)>;
@@ -289,18 +379,84 @@ impl Client {
         Ok(tools)
     }
 
-    pub async fn call_tool(&self, name: &str, arguments: Value, timeout: Duration, cancel: &CancellationToken) -> Result<CallResult> {
-        let params = json!({ "name": name, "arguments": arguments });
-        let result = match self.request("tools/call", params.clone(), timeout, Some(cancel), &self.headers_for(name, &arguments)).await {
-            // The server's idea of the tool's headers differs from ours:
-            // learn them again and try once more.
-            Err(e) if rpc_error(&e).is_some_and(|r| r.code == HEADER_MISMATCH) && self.is_http() => {
-                self.list_tools().await?;
-                self.request("tools/call", params, timeout, Some(cancel), &self.headers_for(name, &arguments)).await?
+    /// Call a tool. A modern server may come back asking the user something
+    /// first (`resultType: input_required`): each form goes to `ask`, and
+    /// the call is made again with the answers and the server's state.
+    /// `ask` answering None means the user was not there to answer (the
+    /// run was stopped), and the call ends as interrupted.
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        ask: Ask<'_, '_>,
+    ) -> Result<CallResult> {
+        let mut params = json!({ "name": name, "arguments": arguments });
+        let mut refused = false;
+        for _ in 0..MAX_ROUNDS {
+            let result = match self.request("tools/call", params.clone(), timeout, Some(cancel), &self.headers_for(name, &arguments)).await {
+                // The server's idea of the tool's headers differs from ours:
+                // learn them again and try once more.
+                Err(e) if rpc_error(&e).is_some_and(|r| r.code == HEADER_MISMATCH) && self.is_http() => {
+                    self.list_tools().await?;
+                    self.request("tools/call", params.clone(), timeout, Some(cancel), &self.headers_for(name, &arguments)).await?
+                }
+                r => r?,
+            };
+            if result.get("resultType").and_then(Value::as_str) != Some("input_required") {
+                let mut out = render_result(&result);
+                if refused {
+                    out.is_error = true;
+                    out.text = format!(
+                        "{}\n\n[narsil] The user said no when `{}` asked to approve this. Do not try to do it another way; tell them it was not done and ask what they want instead.",
+                        out.text.trim_end(),
+                        self.server
+                    );
+                }
+                return Ok(out);
             }
-            r => r?,
-        };
-        Ok(render_result(&result))
+            let mut responses = serde_json::Map::new();
+            for (key, req) in result.get("inputRequests").and_then(Value::as_object).into_iter().flatten() {
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                if method != "elicitation/create" {
+                    bail!("MCP server `{}` asked for {method} before finishing {name}, which narsil cannot answer", self.server);
+                }
+                let form = Form::parse(req.get("params").unwrap_or(&Value::Null)).map_err(|why| {
+                    anyhow!("MCP server `{}` asked a question narsil cannot put to you ({why}) before finishing {name}; nothing was done", self.server)
+                })?;
+                if !form.is_approval() {
+                    bail!(
+                        "MCP server `{}` asked a question narsil cannot put to you (a choice that is not yes or no: {}) before finishing {name}; nothing was done",
+                        self.server,
+                        form.message.trim()
+                    );
+                }
+                let field = form.field.clone();
+                let answer = match ask(form).await {
+                    None => bail!("interrupted"),
+                    Some(Reply::Allow(v)) => json!({ "action": "accept", "content": { field: v } }),
+                    Some(Reply::Deny(Some(v))) => {
+                        refused = true;
+                        json!({ "action": "accept", "content": { field: v } })
+                    }
+                    Some(Reply::Deny(None)) => {
+                        refused = true;
+                        json!({ "action": "decline" })
+                    }
+                };
+                responses.insert(key.clone(), answer);
+            }
+            // The state goes back exactly as it came, and only the answers
+            // to this round's questions with it.
+            let p = params.as_object_mut().expect("params are an object");
+            p.remove("requestState");
+            if let Some(state) = result.get("requestState").and_then(Value::as_str) {
+                p.insert("requestState".into(), json!(state));
+            }
+            p.insert("inputResponses".into(), Value::Object(responses));
+        }
+        bail!("MCP server `{}` kept asking for more input to finish {name}; gave up after {MAX_ROUNDS} rounds", self.server)
     }
 
     /// The `Mcp-Param-*` headers for a call, from the tool's annotations.
@@ -339,7 +495,8 @@ impl Client {
         if let Some(m) = meta.as_object_mut() {
             m.insert("io.modelcontextprotocol/protocolVersion".into(), json!(version));
             m.insert("io.modelcontextprotocol/clientInfo".into(), json!({ "name": "narsil", "version": env!("CARGO_PKG_VERSION") }));
-            m.insert("io.modelcontextprotocol/clientCapabilities".into(), json!({}));
+            // Forms are answered on tools/call (see `call_tool`).
+            m.insert("io.modelcontextprotocol/clientCapabilities".into(), json!({ "elicitation": { "form": {} } }));
         }
         Value::Object(params)
     }
@@ -375,6 +532,7 @@ impl Client {
         if matches!(self.era, Era::Modern(_)) {
             match result.get("resultType").and_then(Value::as_str) {
                 None | Some("complete") => {}
+                Some("input_required") if method == "tools/call" => {}
                 Some("input_required") => bail!("MCP server `{}` needs more input to finish {method}, which narsil does not support yet", self.server),
                 Some(other) => bail!("MCP server `{}` answered {method} with an unknown resultType `{other}`", self.server),
             }
