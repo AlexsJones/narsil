@@ -214,8 +214,10 @@ impl Default for KeysConfig {
         KeysConfig {
             new_tab: "ctrl+t".into(),
             close_tab: "alt+w".into(),
-            next_tab: "alt+right".into(),
-            prev_tab: "alt+left".into(),
+            // alt+f / alt+b are what Option+arrow sends on macOS terminals that
+            // read Option as Meta, so both spellings move between tabs.
+            next_tab: "alt+right alt+f".into(),
+            prev_tab: "alt+left alt+b".into(),
             goto_tab: "ctrl+g".into(),
             goto_tab_with: "none".into(),
             keys: "f1 alt+k".into(),

@@ -53,28 +53,50 @@ pub struct Opts {
     pub cwd: String,
 }
 
-const HELP: &str = "\
+/// The help text, with every rebindable key shown as it is bound now (see `[keys]`).
+fn help_text(keys: &KeyMap) -> String {
+    let k = |a: Action| keys.label(a);
+    format!(
+        "\
 Keys (f1 or /keys lists all of them as they are bound now; [keys] in config.toml rebinds them)
   enter            send                    alt+enter / ctrl+j   new line
-  esc              interrupt the agent     ctrl+c               clear input, then quit
-  pgup / pgdn      scroll                  up / down            input history
-  ctrl+o           expand tool output      alt+t                show or hide thinking
-  f2               voice input             ctrl+d               quit (work continues)
-  tab              complete a command being typed; otherwise pop the goal and work panel in and
+  {interrupt:<16} interrupt the agent     ctrl+c               clear input; again to interrupt; again to quit
+  {scroll_up} / {scroll_down:<12} scroll                  up / down            input history
+  {expand_tools:<16} expand tool output      {thinking:<20} show or hide thinking
+  {voice:<16} voice input             {quit:<20} quit (work continues)
+  {panel:<16} complete a command being typed; otherwise pop the goal and work panel in and
                    out. In it, up/down jumps the conversation to where each work item, subagent
-                   or milestone was last touched; enter opens a subagent; esc returns to the end
-  shift+tab        pop the file explorer in and out. In it, up/down moves, enter opens a folder,
+                   or milestone was last touched; enter opens a subagent; {interrupt} returns to the end
+  {files:<16} pop the file explorer in and out. In it, up/down moves, enter opens a folder,
                    or a file as a window on what narsil has done to it; with a vault connected the
                    lower half lists its notes (tab moves between the halves, enter opens a note);
-                   esc leaves it shown
+                   {interrupt} leaves it shown
 
 Tabs (each tab is a session of its own; they all keep working at once)
-  ctrl+t           new tab                 alt+w                close this tab
-  alt+right/left   next / previous tab     ctrl+g then 1 … 9    go to that tab
-  After ctrl+g, left/right, t and w also work, for terminals that keep the alt keys for themselves.
+  {new_tab:<16} new tab                 {close_tab:<20} close this tab
+  {next_tab:<16} next tab                 {prev_tab:<20} previous tab
+  {goto_tab:<16} then 1 … 9: go to that tab   then ←/→ (or n/p), t new, w close also work, for
+                   terminals that keep the alt keys for themselves
   A tab shows a spinner while it works, ! when it wants an approval, and • when it has finished
-  since you last looked.
+  since you last looked.",
+        interrupt = k(Action::Interrupt),
+        scroll_up = k(Action::ScrollUp),
+        scroll_down = k(Action::ScrollDown),
+        expand_tools = k(Action::ExpandTools),
+        thinking = k(Action::Thinking),
+        voice = k(Action::Voice),
+        quit = k(Action::Quit),
+        panel = k(Action::Panel),
+        files = k(Action::Files),
+        new_tab = k(Action::NewTab),
+        close_tab = k(Action::CloseTab),
+        next_tab = k(Action::NextTab),
+        prev_tab = k(Action::PrevTab),
+        goto_tab = k(Action::GotoTab),
+    )
+}
 
+const HELP_REST: &str = "
 Sessions
   /new             start a fresh session   /sessions            pick a session to resume
   /resume <id>     open a session by id    /title <text>        rename this session
@@ -84,7 +106,7 @@ Sessions
                    e errors, w warnings, i info, a all; s this session or all; / find text;
                    l wraps long lines or cuts them off
   /daemonrestart   stop and start the daemon (after an update, say) and reconnect every tab
-  /files           the file explorer on the left (shift+tab): the folder this session works in, with what
+  /files           the file explorer on the left ({files}): the folder this session works in, with what
                    narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey. With a
                    vault connected, the lower half lists its notes: tab switches halves, enter opens a note
   /cleargoal       clear the side panel: drop what is unfinished in this directory's plan (and
@@ -2753,7 +2775,8 @@ impl App {
         };
         match cmd {
             "/help" | "/?" => {
-                self.overlay = Overlay::Text { title: "help".into(), lines: HELP.lines().map(str::to_string).collect(), scroll: 0 }
+                let text = help_text(&self.keys) + &HELP_REST.replace("{files}", &self.keys.label(Action::Files));
+                self.overlay = Overlay::Text { title: "help".into(), lines: text.lines().map(str::to_string).collect(), scroll: 0 }
             }
             "/quit" | "/exit" | "/q" => self.quit = true,
             "/budget" => match &self.goal {
@@ -2764,7 +2787,8 @@ impl App {
                 // The slate clean: what is unfinished in this directory's plan is dropped, a goal
                 // this session is working on is cancelled, and the panel forgets what it was showing.
                 if self.run_state == "running" {
-                    self.flash("it is working: esc to interrupt, then /cleargoal");
+                    let stop = self.keys.label(Action::Interrupt);
+                    self.flash(format!("it is working: {stop} to interrupt, then /cleargoal"));
                     return;
                 }
                 let goal = self.goal.as_ref().filter(|g| matches!(g.status.as_str(), "active" | "blocked" | "paused")).map(|g| g.id.clone());
@@ -3815,10 +3839,11 @@ impl App {
         let focus = self.panel_focus;
         let on_agent =
             focus && rows.iter().filter(|n| n.anchor.is_some()).nth(self.panel_sel).is_some_and(|n| n.open.is_some());
+        let (panel, back) = (self.keys.label(Action::Panel), self.keys.label(Action::Interrupt));
         let hint = match (focus, on_agent) {
-            (false, _) => " tab ",
-            (true, true) => " ↑↓ jump · enter open · esc live ",
-            (true, false) => " ↑↓ jump · esc live ",
+            (false, _) => format!(" {panel} "),
+            (true, true) => format!(" ↑↓ jump · enter open · {back} live "),
+            (true, false) => format!(" ↑↓ jump · {back} live "),
         };
         let title = if self.goal.is_some() || self.objective().is_some() {
             " objectives "
@@ -4121,9 +4146,11 @@ impl App {
         } else if let Some(s) = self.session.as_ref().filter(|s| s.parent_id.is_some()) {
             let name = s.agent_name.as_deref().unwrap_or("?");
             let stop = if self.run_state == "running" { " · /pause stops it" } else { "" };
-            (format!(" subagent {name}: esc back to its parent{stop} · enter sends it a message "), Color::Magenta)
+            let back = self.keys.label(Action::Interrupt);
+            (format!(" subagent {name}: {back} back to its parent{stop} · enter sends it a message "), Color::Magenta)
         } else if self.run_state == "running" {
-            (" working: esc interrupts, enter queues a message ".to_string(), Color::DarkGray)
+            let stop = self.keys.label(Action::Interrupt);
+            (format!(" working: {stop} interrupts, enter queues a message "), Color::DarkGray)
         } else {
             (" enter send · alt+enter new line · /help ".to_string(), Color::DarkGray)
         };

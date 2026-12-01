@@ -281,6 +281,8 @@ mod tests {
         assert_eq!(map.action(&key(KeyCode::Char('t'), KeyModifiers::CONTROL)), Some(Action::NewTab));
         assert_eq!(map.action(&key(KeyCode::Char('T'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)), Some(Action::NewTab));
         assert_eq!(map.action(&key(KeyCode::Right, KeyModifiers::ALT)), Some(Action::NextTab));
+        assert_eq!(map.action(&key(KeyCode::Char('f'), KeyModifiers::ALT)), Some(Action::NextTab), "Option+right on macOS");
+        assert_eq!(map.action(&key(KeyCode::Char('b'), KeyModifiers::ALT)), Some(Action::PrevTab), "Option+left on macOS");
         assert_eq!(map.action(&key(KeyCode::Right, KeyModifiers::CONTROL)), None, "word movement is left alone");
         assert_eq!(map.action(&key(KeyCode::F(1), KeyModifiers::NONE)), Some(Action::Keys));
         assert_eq!(map.action(&key(KeyCode::Char('k'), KeyModifiers::ALT)), Some(Action::Keys));
