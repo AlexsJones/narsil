@@ -20,15 +20,23 @@ static VAULT_ROOT: std::sync::RwLock<(String, String)> = std::sync::RwLock::new(
 
 /// Tell the renderer where the vault is (empty: there is none), so that file
 /// tools and commands that reach into it are marked like the vault tools.
+/// The resolved form is not found here: this is the thread that draws, and a vault on a
+/// network drive out of reach never answers. `set_vault_real` gives it once it is known.
 pub fn set_vault(root: &str) {
     let root = root.trim_end_matches('/').to_string();
-    let real = if root.is_empty() {
-        String::new()
-    } else {
-        std::fs::canonicalize(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-    };
-    let real = if real == root { String::new() } else { real };
-    *VAULT_ROOT.write().unwrap_or_else(|e| e.into_inner()) = (root, real);
+    let mut roots = VAULT_ROOT.write().unwrap_or_else(|e| e.into_inner());
+    if roots.0 != root {
+        *roots = (root, String::new());
+    }
+}
+
+/// The vault at `root` as resolved on disk, found off the thread that draws.
+pub fn set_vault_real(root: &str, real: &str) {
+    let (root, real) = (root.trim_end_matches('/'), real.trim_end_matches('/'));
+    let mut roots = VAULT_ROOT.write().unwrap_or_else(|e| e.into_inner());
+    if roots.0 == root {
+        roots.1 = if real == root { String::new() } else { real.to_string() };
+    }
 }
 
 /// Whether a tool call reads or writes the user's Obsidian vault, by either
@@ -566,6 +574,7 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(base.join("real"), &link).unwrap();
         set_vault(&link.to_string_lossy());
+        set_vault_real(&link.to_string_lossy(), &std::fs::canonicalize(&link).unwrap().to_string_lossy());
         let real = std::fs::canonicalize(base.join("real")).unwrap().join("Me.md");
         assert!(tool("read_file", json!({ "path": real.to_string_lossy() })).1, "the resolved path is the vault too");
         assert!(tool("read_file", json!({ "path": link.join("Me.md").to_string_lossy() })).1);

@@ -317,7 +317,7 @@ enum Bg {
     Voice(Result<String, String>),
     Models { result: Result<Value, String>, view: PickerView },
     /// The vault at `root` has been looked at: `full` when its drive and server were too, for /vault.
-    Vault { root: std::path::PathBuf, link: crate::obsidian::Link, full: bool },
+    Vault { root: std::path::PathBuf, link: crate::obsidian::Link, full: bool, real: Option<std::path::PathBuf> },
     /// The daemon's answer about MCP servers, for /mcp: the servers as they now
     /// stand, and what to say if it was something done to one.
     Mcp { result: Result<Value, String>, done: Option<String> },
@@ -1050,7 +1050,9 @@ impl App {
             } else {
                 crate::obsidian::Link { there: crate::obsidian::Vault::present(&root), ..Default::default() }
             };
-            let _ = tx.send(Bg::Vault { root, link, full });
+            // Its resolved form too, while off the thread that draws, and only of a vault that answered.
+            let real = link.there.then(|| std::fs::canonicalize(&root).ok()).flatten();
+            let _ = tx.send(Bg::Vault { root, link, full, real });
         });
     }
 
@@ -1695,7 +1697,12 @@ impl App {
                     Err(e) => self.error(format!("could not list models: {e}")),
                 }
             }
-            Bg::Vault { root, link, full } => self.vault_seen(root, link, full),
+            Bg::Vault { root, link, full, real } => {
+                if let Some(real) = &real {
+                    render::set_vault_real(&root.to_string_lossy(), &real.to_string_lossy());
+                }
+                self.vault_seen(root, link, full)
+            }
             Bg::Viz { live, result } => {
                 self.viz.got(live, result);
                 self.dirty = true;

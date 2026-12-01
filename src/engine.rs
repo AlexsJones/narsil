@@ -1415,7 +1415,8 @@ impl Engine {
             let real_root = if vault_root.is_empty() {
                 String::new()
             } else {
-                std::fs::canonicalize(&vault_root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+                // Not asked of a vault that is away: a network drive out of reach never answers.
+                crate::obsidian::Vault::resolved(std::path::Path::new(&vault_root)).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
             };
             let reaches_vault = crate::obsidian::call_reaches(&vault_root, &call.name, &call.input, &session.cwd)
                 || (!real_root.is_empty() && real_root != vault_root && crate::obsidian::call_reaches(&real_root, &call.name, &call.input, &session.cwd));

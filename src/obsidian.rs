@@ -532,6 +532,16 @@ impl Vault {
         })
     }
 
+    /// The vault's folder with links resolved (on macOS /var is /private/var, and the vault may
+    /// be a link), when the vault is there. Asked through `present`, so that a network drive out
+    /// of reach is not waited on: resolving a path on one never returns.
+    pub fn resolved(root: &Path) -> Option<PathBuf> {
+        if !Vault::present(root) {
+            return None;
+        }
+        std::fs::canonicalize(root).ok()
+    }
+
     /// The configured vault, if the integration is on and the vault is there.
     pub fn open(cfg: &Config) -> Option<Vault> {
         let raw = cfg.obsidian.vault.trim();
