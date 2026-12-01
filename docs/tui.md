@@ -118,9 +118,11 @@ latest first, with what an edit took out and put in, and below that what stands 
 against git. From there enter goes to that step in the conversation, and esc closes the window.
 
 With an Obsidian vault connected, the pane splits: the tree above, the vault's notes below. `tab`
-moves the keyboard between the two halves. In the lower half, up and down move through the notes,
-enter (or right) opens one in a read-only window (up and down scroll, esc closes), and left goes
-back to the tree. Parts of the vault closed to narsil are left out of the list.
+moves the keyboard between the two halves, and `shift+up` / `shift+down` go straight to one or the
+other. In the lower half, up and down move through the notes, enter (or right) opens one in a
+read-only window (up and down scroll, esc closes), and left goes back to the tree. Press `/` to
+search the notes: type to filter, backspace to widen, enter to open the one selected, and esc to
+clear the search. Parts of the vault closed to narsil are left out of the list.
 
 <p align="center"><img src="img/file-history.png" alt="What narsil did to one file: each read and edit with what was taken out and put in, and the change not yet committed" width="880"></p>
 

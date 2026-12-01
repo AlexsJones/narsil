@@ -69,8 +69,8 @@ Keys (f1 or /keys lists all of them as they are bound now; [keys] in config.toml
                    or milestone was last touched; enter opens a subagent; {interrupt} returns to the end
   {files:<16} pop the file explorer in and out. In it, up/down moves, enter opens a folder,
                    or a file as a window on what narsil has done to it; with a vault connected the
-                   lower half lists its notes (tab moves between the halves, enter opens a note);
-                   {interrupt} leaves it shown
+                   lower half lists its notes (tab or shift+up/down moves between the halves, / then
+                   typing searches them, enter opens a note); {interrupt} leaves it shown
 
 Tabs (each tab is a session of its own; they all keep working at once)
   {new_tab:<16} new tab                 {close_tab:<20} close this tab
@@ -108,7 +108,8 @@ Sessions
   /daemonrestart   stop and start the daemon (after an update, say) and reconnect every tab
   /files           the file explorer on the left ({files}): the folder this session works in, with what
                    narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey. With a
-                   vault connected, the lower half lists its notes: tab switches halves, enter opens a note
+                   vault connected, the lower half lists its notes: tab or shift+up/down switches halves,
+                   / then typing searches them, enter opens a note
   /cleargoal       clear the side panel: drop what is unfinished in this directory's plan (and
                    cancel this session's goal); what was done stays on record
   /cd <directory>  move this session to another directory (tab completes folder names): its commands, project memory and
@@ -240,6 +241,21 @@ impl LogView {
         };
         format!("logs · {whose} · {level}{find}{}", if self.wrap { "" } else { " · long lines cut" })
     }
+}
+
+/// The indices of `notes` whose path contains `search` (with the leading `/` and
+/// without it being meaningful): every note when the search is empty. Case is ignored.
+fn vault_notes_matching(notes: &[std::path::PathBuf], search: &str) -> Vec<usize> {
+    let q = search.trim_start_matches('/').to_lowercase();
+    if q.is_empty() {
+        return (0..notes.len()).collect();
+    }
+    notes
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| path.to_string_lossy().to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// How a window's width is shared between the explorer on the left and the
@@ -433,6 +449,8 @@ struct App {
     vault_notes_asked: Option<Instant>,
     /// The root the notes were listed from, so a changed or away vault is noticed.
     vault_notes_root: std::path::PathBuf,
+    /// The search typed after `/` in the vault half: "/" while searching, "" otherwise.
+    vault_search: String,
     /// The request cleared from the panel with /cleargoal: the message it was, so a later one shows again.
     objective_cleared: Option<i64>,
     /// Work the user cleared from the panel with /cleargoal: top-level items no longer shown here.
@@ -1000,6 +1018,7 @@ impl App {
             vault_sel: 0,
             vault_notes_asked: None,
             vault_notes_root: std::path::PathBuf::new(),
+            vault_search: String::new(),
             objective_cleared: None,
             work_cleared: Default::default(),
             logs: None,
@@ -2046,6 +2065,7 @@ impl App {
         if raw.is_empty() {
             self.vault_notes.clear();
             self.vault_sel = 0;
+            self.vault_search.clear();
             self.vault_notes_root = std::path::PathBuf::new();
             self.vault_notes_asked = None;
             return;
@@ -2055,6 +2075,7 @@ impl App {
             // A different vault: start afresh.
             self.vault_notes.clear();
             self.vault_sel = 0;
+            self.vault_search.clear();
             self.vault_notes_root = root.clone();
             self.vault_notes_asked = None;
             self.dirty = true;
@@ -2112,6 +2133,22 @@ impl App {
             return false;
         }
         let in_vault = self.files_side == FilesSide::Vault && !self.vault_notes.is_empty();
+        // Shift+up/down moves between the two halves, once both are there.
+        if key.modifiers.contains(KeyModifiers::SHIFT) && !self.vault_notes.is_empty() {
+            match key.code {
+                KeyCode::Up => {
+                    self.files_side = FilesSide::Tree;
+                    self.dirty = true;
+                    return true;
+                }
+                KeyCode::Down => {
+                    self.files_side = FilesSide::Vault;
+                    self.dirty = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // Tab moves between the two halves, once both are there.
         if key.code == KeyCode::Tab {
             if !self.vault_notes.is_empty() {
@@ -2168,14 +2205,45 @@ impl App {
 
     /// Keys while the lower half, the vault's notes, has the keyboard.
     fn vault_notes_key(&mut self, key: KeyEvent) -> bool {
-        let last = self.vault_notes.len() - 1;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // While a search is being typed, letters extend it and backspace trims it;
+        // the movement keys still move through the matches.
+        if !self.vault_search.is_empty() {
+            match key.code {
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.vault_search.push(c);
+                    self.vault_keep_sel();
+                    self.dirty = true;
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    self.vault_search.pop();
+                    self.vault_keep_sel();
+                    self.dirty = true;
+                    return true;
+                }
+                KeyCode::Esc => {
+                    self.vault_search.clear();
+                    self.dirty = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.vault_sel = self.vault_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.vault_sel = (self.vault_sel + 1).min(last),
-            KeyCode::Home | KeyCode::Char('g') => self.vault_sel = 0,
-            KeyCode::End | KeyCode::Char('G') => self.vault_sel = last,
-            KeyCode::PageUp => self.vault_sel = self.vault_sel.saturating_sub(10),
-            KeyCode::PageDown => self.vault_sel = (self.vault_sel + 10).min(last),
+            // `/` begins a search across the vault's notes.
+            KeyCode::Char('/') if !ctrl && !alt => {
+                self.vault_search.push('/');
+                self.dirty = true;
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.vault_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.vault_move(1),
+            KeyCode::Home | KeyCode::Char('g') => self.vault_sel = self.vault_matches().first().copied().unwrap_or(0),
+            KeyCode::End | KeyCode::Char('G') => self.vault_sel = self.vault_matches().last().copied().unwrap_or(0),
+            KeyCode::PageUp => self.vault_move(-10),
+            KeyCode::PageDown => self.vault_move(10),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_vault_note(),
             KeyCode::Left | KeyCode::Char('h') => self.files_side = FilesSide::Tree,
             KeyCode::Esc => self.files_focus = false,
@@ -2185,8 +2253,39 @@ impl App {
         true
     }
 
+    /// The indices of `vault_notes` whose path contains the search, all of them when there is none.
+    fn vault_matches(&self) -> Vec<usize> {
+        vault_notes_matching(&self.vault_notes, &self.vault_search)
+    }
+
+    /// Move the selection `delta` places among the notes that match the search.
+    fn vault_move(&mut self, delta: isize) {
+        let matches = self.vault_matches();
+        if matches.is_empty() {
+            self.vault_sel = 0;
+            return;
+        }
+        let pos = matches.iter().position(|&i| i == self.vault_sel).unwrap_or(0) as isize;
+        self.vault_sel = matches[(pos + delta).clamp(0, matches.len() as isize - 1) as usize];
+    }
+
+    /// After the search or the selection changes, keep the selection on a note that matches.
+    fn vault_keep_sel(&mut self) {
+        let matches = self.vault_matches();
+        self.vault_sel = if matches.is_empty() {
+            0
+        } else if matches.contains(&self.vault_sel) {
+            self.vault_sel
+        } else {
+            matches[0]
+        };
+    }
+
     /// Open the note under the cursor in the vault's lower half, in a read-only window.
     fn open_vault_note(&mut self) {
+        if !self.vault_matches().contains(&self.vault_sel) {
+            return; // a search with no matches: nothing to open
+        }
         let Some(rel) = self.vault_notes.get(self.vault_sel).cloned() else { return };
         let path = crate::util::expand_tilde(self.cfg.obsidian.vault.trim()).join(&rel);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -2359,32 +2458,51 @@ impl App {
 
     /// The lower half of the explorer: the connected vault's notes, one per line.
     fn draw_vault_notes(&self, f: &mut Frame, area: Rect, focus: bool) {
-        let n = self.vault_notes.len();
-        let hint: String = match (focus, area.width) {
-            (true, w) if w >= 34 => " ↑↓ · enter open note · tab files · esc ".to_string(),
-            (true, _) => " ↑↓ enter tab esc ".to_string(),
-            (false, _) => format!(" {n} notes "),
+        let matches = self.vault_matches();
+        let searching = !self.vault_search.is_empty();
+        let n = matches.len();
+        let hint: String = match (focus, searching, area.width) {
+            (true, true, _) => " type to filter · enter open · esc clear ".to_string(),
+            (true, false, w) if w >= 46 => " / search · ↑↓ · enter open note · tab files · esc ".to_string(),
+            (true, false, w) if w >= 34 => " / search · ↑↓ enter open note · esc ".to_string(),
+            (true, false, _) => " / ↑↓ enter esc ".to_string(),
+            (false, _, _) => format!(" {n} notes "),
+        };
+        let title = if searching {
+            format!(" vault {}▏ ", self.vault_search)
+        } else {
+            " vault ".to_string()
         };
         let block = UiBlock::bordered()
             .border_style(Style::new().fg(if focus { Color::LightBlue } else { Color::DarkGray }))
-            .title(" vault ")
+            .title(title)
             .title_bottom(hint);
         let inner = block.inner(area);
         let width = inner.width.saturating_sub(1) as usize;
+        let dim = Style::new().fg(Color::DarkGray);
         let tail = |text: &str, room: usize| -> String {
             let n = text.chars().count();
             if n > room { format!("…{}", text.chars().skip(n - room.saturating_sub(1)).collect::<String>()) } else { text.to_string() }
         };
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(n);
-        for (i, rel) in self.vault_notes.iter().enumerate() {
+        for &idx in &matches {
+            let rel = &self.vault_notes[idx];
             let mut line = Line::styled(format!(" {}", tail(&rel.to_string_lossy(), width)), Style::new());
-            if focus && i == self.vault_sel {
+            if focus && idx == self.vault_sel {
                 line = line.style(Style::new().bg(Color::LightBlue).fg(Color::Black));
             }
             lines.push(line);
         }
+        if searching && matches.is_empty() {
+            lines.push(Line::styled(" no notes match ", dim));
+        }
         let room = inner.height as usize;
-        let keep = if focus { self.vault_sel } else { 0 };
+        // With a filter, the selection is a note, not a line, so the view starts at its match.
+        let keep = if focus {
+            if searching { matches.iter().position(|&i| i == self.vault_sel).unwrap_or(0) } else { self.vault_sel }
+        } else {
+            0
+        };
         let offset = keep.saturating_sub(room.saturating_sub(1)).min(lines.len().saturating_sub(room));
         f.render_widget(Paragraph::new(lines.into_iter().skip(offset).take(room).collect::<Vec<_>>()).block(block), area);
     }
@@ -4570,7 +4688,21 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::side_widths;
+    use super::{side_widths, vault_notes_matching};
+
+    #[test]
+    fn vault_notes_filter_by_path_and_ignore_case() {
+        let notes = |paths: &[&str]| paths.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        let notes = notes(&["Areas/Health.md", "Projects/Tideline.md", "narsil/Memory/Health note.md", "Journal/2026-12-01.md"]);
+        // Empty and slash-only searches show everything, in order.
+        assert_eq!(vault_notes_matching(&notes, ""), vec![0, 1, 2, 3]);
+        assert_eq!(vault_notes_matching(&notes, "/"), vec![0, 1, 2, 3]);
+        // A query matches anywhere in the path, not just the file name, and ignores case.
+        assert_eq!(vault_notes_matching(&notes, "/health"), vec![0, 2]);
+        assert_eq!(vault_notes_matching(&notes, "/HEALTH"), vec![0, 2]);
+        assert_eq!(vault_notes_matching(&notes, "/projects"), vec![1]);
+        assert_eq!(vault_notes_matching(&notes, "/zzz"), Vec::<usize>::new());
+    }
 
     #[test]
     fn both_side_panels_fit_from_an_ordinary_window_up() {
