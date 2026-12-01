@@ -7,10 +7,10 @@ brew install AlexsJones/narsil/narsil && narsil setup
 ```
 
 <p align="center">
-  <img src="assets/demo.gif" alt="narsil working on a request: the plan with two subagents at work, the files it made and changed, then the trace of every step, the tokens it used, and the theme picker" width="920">
+  <img src="assets/demo.gif" alt="narsil working on a request: the plan with two subagents at work and the activity meter pulsing, the files it made and changed, the MCP servers it has connected to, then the trace of every step, the tokens it used, and the theme picker" width="920">
 </p>
 
-<p align="center"><sub>One request, start to finish: the plan and two subagents at work, the files it touched, then the trace of each step, what it used, and a change of colours. A scripted session: <a href="docs/development.md#screenshots">how it is made</a>.</sub></p>
+<p align="center"><sub>One request, start to finish: the plan and two subagents at work, an MCP tool call among them, the files touched, the MCP servers connected, then the trace of each step, what it used, and a change of colours. A scripted session: <a href="docs/development.md#screenshots">how it is made</a>.</sub></p>
 
 ## Why use narsil?
 
@@ -54,8 +54,10 @@ The agent starts each step with what bears on it, and without the rest.
   side. A subagent is handed its piece: the item, why it exists, and what it rests on.
 - With an Obsidian vault, your own notes are the first place it looks, and the parts you close to
   it stay closed.
+- Notion, and any other [MCP server](docs/mcp.md), adds its tools beside narsil's own. Sign in once
+  from `/mcp`; each server can be switched off without touching the rest.
 
-[Context cohesion](docs/context.md) · [Memory](docs/memory.md) · [Obsidian](docs/obsidian.md)
+[Context cohesion](docs/context.md) · [Memory](docs/memory.md) · [Obsidian](docs/obsidian.md) · [MCP](docs/mcp.md)
 
 ## Observability
 
@@ -69,6 +71,8 @@ You can see what it did, what it is doing, and whose work each line is.
   breaks it down, including what narsil itself adds to each call.
 - The plan, who holds which item, and what each subagent is doing now are in the side panel. What
   the agent knows and what there is to do are files, not rows in a database you cannot read.
+- Under the plan, an activity meter shows the last hour of calls to the model, files, the shell,
+  the vault and MCP servers, so you can tell at a glance what it has been busy with.
 
 [Observability](docs/observability.md) · [The terminal UI](docs/tui.md)
 
@@ -99,6 +103,7 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Memory](docs/memory.md) | What is remembered, when it is written, when it comes back |
 | [Context cohesion](docs/context.md) | What is in front of the agent at each step, and what is kept out |
 | [Obsidian](docs/obsidian.md) | Your vault as the first place to look; closing parts of it |
+| [MCP servers](docs/mcp.md) | Notion and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
 | [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
 | [Observability](docs/observability.md) | Traces, logs, status and totals |
 | [The terminal UI](docs/tui.md) | Tabs, keys, commands, the side panel |

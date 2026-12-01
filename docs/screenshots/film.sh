@@ -13,6 +13,8 @@ python=${PYTHON:-python3}
 demo=/tmp/narsil-demo
 T=narsil-film COLS=104 ROWS=30 FPS=5
 
+# The renderer looks for fonts with the real home: fontconfig finds a user's own fonts under it.
+home=$HOME
 export HOME=$demo/home NARSIL_HOME=$demo/nh NARSIL_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp}/narsil-demo NARSIL_MOCK_SCRIPT=$demo/script.txt
 tmux kill-session -t $T 2>/dev/null || true
 "$bin/narsil" stop >/dev/null 2>&1 || true
@@ -24,9 +26,16 @@ git -C $demo/home/tideline add -A
 git -C $demo/home/tideline -c user.name=demo -c user.email=demo@example.org commit -q -m "tideline 0.3.0"
 "$python" "$here/script.py" $demo/script.txt 7 >/dev/null
 "$bin/narsil" setup --yes --provider mock --name demo --model scripted >/dev/null
-sed -i -e 's/^theme = .*/theme = "gruvbox"/' \
+# -i.bak, then the copy removed: the one way GNU and BSD sed both edit in place.
+sed -i.bak -e 's/^theme = .*/theme = "gruvbox"/' \
   -e '/^\[permissions\]/,/^\[/ s/^mode = .*/mode = "auto"/' \
   -e '/^\[llmfit\]/,/^\[/ s/^command = .*/command = ""/' $NARSIL_HOME/config/config.toml
+rm -f $NARSIL_HOME/config/config.toml.bak
+# The same MCP servers as make.sh: tracker so the script's mcp__tracker__* calls have something
+# to call, and Notion, left unsigned-in, so /mcp has one of each to show.
+cp "$here/tracker-mcp.sh" $demo/tracker-mcp.sh
+"$bin/narsil" mcp add tracker -- $demo/tracker-mcp.sh >/dev/null
+"$bin/narsil" mcp add notion >/dev/null
 
 keys() { tmux send-keys -t $T "$@"; }
 # Typed as a person types, so that it can be read as it goes in.
@@ -49,9 +58,12 @@ type_in "add retry with backoff to the client, and cover it with tests"
 wait_for "2 subagents working" 30
 sleep 1.2
 type_in "/files"                      # what it has made, changed and read
-wait_for "● ready" 60
-sleep 2.5
+sleep 1.8
 keys Escape
+sleep 2.8                             # the same moment without it: the activity meter pulsing
+type_in "/mcp"; sleep 2.2             # the mcp servers: tracker connected, notion waiting to sign in
+keys Escape; sleep 0.6
+wait_for "● ready" 60
 type_in "/trace"; sleep 1.5           # every step, and the whole of the one under the cursor
 for _ in 1 2 3 4 5; do keys Down; sleep 0.45; done
 sleep 2.2; keys Escape; sleep 0.6
@@ -68,7 +80,7 @@ tmux kill-session -t $T
 # Each reading drawn as a frame, then the frames put together with one palette for them all.
 n=0
 for f in $demo/frames/*.ansi; do
-  "$python" "$here/render.py" "${f%.ansi}.png" --cols $COLS --rows $ROWS --size 16 --pad 14 --square < "$f" >/dev/null &
+  HOME=$home "$python" "$here/render.py" "${f%.ansi}.png" --cols $COLS --rows $ROWS --size 16 --pad 14 --square < "$f" >/dev/null &
   n=$((n + 1)); if [ $((n % 8)) -eq 0 ]; then wait; fi
 done
 wait

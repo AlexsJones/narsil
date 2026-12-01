@@ -15,6 +15,8 @@ python=${PYTHON:-python3}
 demo=/tmp/narsil-demo
 T=narsil-vault COLS=104 ROWS=22 FPS=5
 
+# The renderer looks for fonts with the real home: fontconfig finds a user's own fonts under it.
+home=$HOME
 export HOME=$demo/home NARSIL_HOME=$demo/nh NARSIL_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp}/narsil-demo
 tmux kill-session -t $T 2>/dev/null || true
 "$bin/narsil" stop >/dev/null 2>&1 || true
@@ -23,9 +25,11 @@ vault=$demo/home/nas/Vault
 mkdir -p $demo/home/project $demo/frames $vault/.obsidian $vault/Projects
 printf '# Tideline\n\nThe feed drops connections when it is busy.\n' > $vault/Projects/Tideline.md
 "$bin/narsil" setup --yes --provider mock --name demo --model scripted >/dev/null
-sed -i -e 's/^theme = .*/theme = "gruvbox"/' \
+# -i.bak, then the copy removed: the one way GNU and BSD sed both edit in place.
+sed -i.bak -e 's/^theme = .*/theme = "gruvbox"/' \
   -e "/^\[obsidian\]/,/^\[/ s|^vault = .*|vault = \"~/nas/Vault\"|" \
   -e '/^\[llmfit\]/,/^\[/ s/^command = .*/command = ""/' $NARSIL_HOME/config/config.toml
+rm -f $NARSIL_HOME/config/config.toml.bak
 
 keys() { tmux send-keys -t $T "$@"; }
 # Typed as a person types, so that it can be read as it goes in.
@@ -65,7 +69,7 @@ tmux kill-session -t $T
 # Each reading drawn as a frame, then the frames put together with one palette for them all.
 n=0
 for f in $demo/frames/*.ansi; do
-  "$python" "$here/render.py" "${f%.ansi}.png" --cols $COLS --rows $ROWS --size 16 --pad 14 --square < "$f" >/dev/null &
+  HOME=$home "$python" "$here/render.py" "${f%.ansi}.png" --cols $COLS --rows $ROWS --size 16 --pad 14 --square < "$f" >/dev/null &
   n=$((n + 1)); if [ $((n % 8)) -eq 0 ]; then wait; fi
 done
 wait

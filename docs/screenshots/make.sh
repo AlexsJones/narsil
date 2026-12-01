@@ -7,7 +7,9 @@
 # follows script.py, working in a copy of the small project in tideline/.
 #
 # Needs tmux, git, python3 with Pillow (PYTHON names another python), and
-# fontconfig. The font is Adwaita Mono where it is installed.
+# fontconfig. The font is Adwaita Mono where it is installed. On a Mac:
+# brew install tmux fontconfig ffmpeg && brew install --cask font-adwaita, and Pillow in a venv
+# named by PYTHON.
 #
 #   cargo build && docs/screenshots/make.sh
 set -euo pipefail
@@ -20,6 +22,8 @@ out=$repo/docs/img
 demo=/tmp/narsil-demo
 T=narsil-shots COLS=118 ROWS=36
 
+# The renderer looks for fonts with the real home: fontconfig finds a user's own fonts under it.
+home=$HOME
 export HOME=$demo/home NARSIL_HOME=$demo/nh NARSIL_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp}/narsil-demo NARSIL_MOCK_SCRIPT=$demo/script.txt
 tmux kill-session -t $T 2>/dev/null || true
 "$bin/narsil" stop >/dev/null 2>&1 || true
@@ -31,9 +35,15 @@ git -C $demo/home/tideline add -A
 git -C $demo/home/tideline -c user.name=demo -c user.email=demo@example.org commit -q -m "tideline 0.3.0"
 "$python" "$here/script.py" $demo/script.txt >/dev/null
 "$bin/narsil" setup --yes --provider mock --name demo --model scripted >/dev/null
-sed -i -e 's/^theme = .*/theme = "gruvbox"/' \
+# -i.bak, then the copy removed: the one way GNU and BSD sed both edit in place.
+sed -i.bak -e 's/^theme = .*/theme = "gruvbox"/' \
   -e '/^\[permissions\]/,/^\[/ s/^mode = .*/mode = "auto"/' \
   -e '/^\[llmfit\]/,/^\[/ s/^command = .*/command = ""/' $NARSIL_HOME/config/config.toml
+rm -f $NARSIL_HOME/config/config.toml.bak
+# Two MCP servers: tideline's issue tracker, a local one over stdio, and Notion, not signed in.
+cp "$here/tracker-mcp.sh" $demo/tracker-mcp.sh
+"$bin/narsil" mcp add tracker -- $demo/tracker-mcp.sh >/dev/null
+"$bin/narsil" mcp add notion >/dev/null
 
 keys() { tmux send-keys -t $T "$@"; }
 say() { tmux send-keys -t $T -l "$1"; keys Enter; }
@@ -48,7 +58,7 @@ wait_for() {
 }
 shot() {
   sleep "${2:-0.8}"
-  tmux capture-pane -e -p -t $T | "$python" "$here/render.py" "$out/$1.png" --cols $COLS --size 24 --pad 22
+  tmux capture-pane -e -p -t $T | HOME=$home "$python" "$here/render.py" "$out/$1.png" --cols $COLS --size 24 --pad 22
 }
 
 tmux new-session -d -s $T -x $COLS -y $ROWS -c $demo/home/tideline "bash --norc --noprofile"
@@ -64,7 +74,13 @@ wait_for "2 subagents working" 30
 say "/files"
 shot overview 1.5
 keys Escape
+# The same moment without the explorer: the tracker's answers in the conversation, and the
+# activity meter under the plan.
+shot activity 1
 wait_for "● ready" 90
+
+# The MCP servers: the tracker connected, Notion waiting to be signed in to.
+say "/mcp"; shot mcp 1.2; keys Escape; sleep 0.4
 
 # A second request, then the windows.
 say "what happens now if the feed is down?"

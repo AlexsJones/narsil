@@ -70,7 +70,7 @@ session; `narsil resume <id>` (printed for every tab when you leave) reopens one
 
 ## The goal and work panel
 
-On the right. It appears when there is something to show, and `tab` pops it out and back in.
+On the right, whenever there is room for it; `tab` (or `/panel`) pops it out and back in.
 
 - **The objective.** A goal, with its status and turn. Or, with no goal set, the last thing you asked
   for that narsil acted on: `▶` while it works on it, ticked and struck through when it is done,
@@ -81,6 +81,15 @@ On the right. It appears when there is something to show, and `tab` pops it out 
   made for something asked in passing hangs under the request, and then stands for it. Plans that
   are finished leave the panel when you ask for the next thing; they stay on record.
 - **Subagents** holding no item, and recorded milestones.
+- **Activity**, at its foot: the calls narsil makes, by channel (the model, files, the shell, the
+  vault and MCP servers), from every session and goal, not only this one. On top, a band of bars per
+  channel bounces with what is going on: the centre bar is the second just gone and the bars either
+  side the seconds before, so a burst ripples outward and falls back under its peak caps, over a
+  slow wave that keeps it moving when nothing happens. A channel with a call in progress has its name
+  lit. Below, when there is room, a strip per channel counts the calls in each of the last minutes
+  (up to an hour, as many as fit), in blocks from `░` to `█` against that channel's busiest minute.
+
+<p align="center"><img src="img/activity.png" alt="The work panel with two subagents working and the activity meter under it: bars bouncing per channel and a strip of the last minutes for each" width="880"></p>
 
 With the keyboard in it, up and down move through the items and the conversation follows, jumping to
 where each was last touched; enter opens a subagent; esc returns to the end of the conversation. A
@@ -163,11 +172,14 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal <objective>` `/goals`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/vault` `/auto` `/ask` `/reload` `/daemonrestart`
+`/logs [errors]` `/theme [name]` `/keys` `/vault` `/mcp` `/auto` `/ask` `/reload` `/daemonrestart`
 `/title <text>` `/help`.
 
 `/vault` shows how the Obsidian vault is reached and why it is away when it is, looks for it again,
 and changes its settings: see [Obsidian](obsidian.md#a-vault-on-a-network-drive).
+
+`/mcp` lists the MCP servers and where each stands, and adds, signs in to, switches on and off and
+removes them: see [MCP servers](mcp.md#in-the-tui).
 
 `/daemonrestart` stops the daemon and starts it again with the narsil program as it is on disk now
 (after an update, say), and gives every open tab a new connection with its session taken up again.

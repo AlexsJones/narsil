@@ -94,6 +94,9 @@ docs_agent = nested([
 ])
 
 retry = [
+    # The issue tracker is an MCP server (tracker-mcp.sh): its tools arrive as mcp__tracker__*.
+    tool("mcp__tracker__search_issues", query="feed busy connection"),
+    tool("mcp__tracker__get_issue", issue="TL-42"),
     tool("work_plan", directory=".", root="Retry with backoff", items=[
         {"title": "Add backoff to the client"},
         {"title": "Cover the retry with tests", "blocked_by": ["Add backoff to the client"]},
@@ -112,11 +115,12 @@ retry = [
         {"name": "docs", "work": "Say how it behaves in the README", "task": docs_agent},
     ]),
     "!bash python3 -m unittest -q 2>&1 | tail -3",
+    tool("mcp__tracker__comment", issue="TL-42", text="fetch now retries twice, waiting 0.5s then 1s; covered by tests/test_backoff.py."),
     "!say `fetch` now tries three times, waiting half a second and then a second, before it gives up with the feed's own error.\n\n"
     "- `tideline/backoff.py` holds the retry, apart from the client, so it is tested without a network.\n"
     "- `tests/test_backoff.py` covers it: one call when it works, the doubling wait, and giving up.\n"
     "- The README says how it behaves.\n\n"
-    "All four tests pass.",
+    "All four tests pass, and TL-42 has a comment saying what changed.",
 ]
 
 down = [
