@@ -3,6 +3,7 @@
 
 mod complete;
 mod files;
+mod help;
 mod input;
 mod keys;
 mod mcp;
@@ -53,116 +54,6 @@ pub struct Opts {
     pub cwd: String,
 }
 
-/// The help text, with every rebindable key shown as it is bound now (see `[keys]`).
-fn help_text(keys: &KeyMap) -> String {
-    let k = |a: Action| keys.label(a);
-    format!(
-        "\
-Keys (f1 or /keys lists all of them as they are bound now; [keys] in config.toml rebinds them)
-  enter            send                    alt+enter / ctrl+j   new line
-  {interrupt:<16} interrupt the agent     ctrl+c               clear input; again to interrupt; again to quit
-  {scroll_up} / {scroll_down:<12} scroll                  up / down            input history
-  {expand_tools:<16} expand tool output      {thinking:<20} show or hide thinking
-  {voice:<16} voice input             {quit:<20} quit (work continues)
-  {files:<16} complete a command being typed; otherwise pop the file explorer in and out. In it,
-                   up/down moves, enter opens a folder, or a file as a window on what narsil has done
-                   to it; with a vault connected the lower half lists its notes (shift+up/down moves
-                   between the halves, / then typing searches them, enter opens a note); {interrupt} leaves it shown
-  {panel:<16} pop the goal and work panel in and out. In it, up/down jumps the conversation to
-                   where each work item, subagent or milestone was last touched; enter opens a subagent;
-                   {interrupt} returns to the end
-
-Tabs (each tab is a session of its own; they all keep working at once)
-  {new_tab:<16} new tab                 {close_tab:<20} close this tab
-  {next_tab:<16} next tab                 {prev_tab:<20} previous tab
-  {goto_tab:<16} then 1 … 9: go to that tab   then ←/→ (or n/p), t new, w close also work, for
-                   terminals that keep the alt keys for themselves
-  A tab shows a spinner while it works, ! when it wants an approval, and • when it has finished
-  since you last looked.",
-        interrupt = k(Action::Interrupt),
-        scroll_up = k(Action::ScrollUp),
-        scroll_down = k(Action::ScrollDown),
-        expand_tools = k(Action::ExpandTools),
-        thinking = k(Action::Thinking),
-        voice = k(Action::Voice),
-        quit = k(Action::Quit),
-        panel = k(Action::Panel),
-        files = k(Action::Files),
-        new_tab = k(Action::NewTab),
-        close_tab = k(Action::CloseTab),
-        next_tab = k(Action::NextTab),
-        prev_tab = k(Action::PrevTab),
-        goto_tab = k(Action::GotoTab),
-    )
-}
-
-const HELP_REST: &str = "
-Sessions
-  /new             start a fresh session   /sessions            pick a session to resume
-  /resume <id>     open a session by id    /title <text>        rename this session
-  /theme [name]    choose a colour theme (gruvbox, solarized, dracula, nord, tokyo-night, catppuccin,
-                   monokai, one-dark, amber, phosphor, or your terminal's own); it is kept
-  /logs [errors]   the daemon log in a window: this session's lines, following as they are written.
-                   e errors, w warnings, i info, a all; s this session or all; / find text;
-                   l wraps long lines or cuts them off
-  /daemonrestart   stop and start the daemon (after an update, say) and reconnect every tab
-  /files           the file explorer on the left ({files}): the folder this session works in, with what
-                   narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey. With a
-                   vault connected, the lower half lists its notes: shift+up/down switches halves,
-                   / then typing searches them, enter opens a note
-  /cleargoal       clear the side panel: drop what is unfinished in this directory's plan (and
-                   cancel this session's goal); what was done stays on record
-  /cd <directory>  move this session to another directory (tab completes folder names): its commands, project memory and
-                   work plan are then that directory's
-  /continue        pick up an interrupted or paused session where it stopped
-  /compact         summarize the conversation and start a fresh context
-
-Goals (the agent keeps working until done, with or without this window)
-  /goal <text>     start a goal here       /goals               list goals
-  /pause           pause this goal         /continue            resume it
-
-Work (the plan: items that depend on each other, kept as notes you can edit)
-  The side panel shows it: ✓ done  ▶ in progress  ○ ready  · blocked  ? waiting on you.
-  It survives compaction, restarts and new sessions; narsil work prints it outside the TUI.
-
-Subagents (the agent spawns them for independent pieces of work)
-  They appear live in the conversation and in the side panel, under the work item each holds.
-  /agents          list them; enter opens one    /back or esc         return from a subagent
-  /pause           while viewing a subagent, stops just that one
-
-Obsidian (when a vault is set under [obsidian] in config.toml)
-  ◈ in purple marks everything that touches your vault: a search or read of your notes, a file
-  tool or command that reaches into it, and the notes narsil names when you ask for something.
-  The status line shows ◈ vault, how many parts of it you have closed, and when it is away.
-  /vault           how the vault is reached and why it is away, look again, and change its settings
-
-MCP servers (Notion, or any other: their tools are offered to every session)
-  /mcp             the servers and how each stands: add one, sign in, switch on and off, refresh
-
-Memory (a folder of linked Markdown notes; edit them in any editor, or in Obsidian)
-  /memory [query]  list or search          /remember <text>     save a global memory
-  /forget <id>     delete a memory and its note
-
-Models
-  /model           pick a model from every configured provider: type to filter, enter selects,
-                   tab switches between this session, new sessions and subagents
-  /model <text>    the same, already filtered; a full provider/model-id switches at once
-  /provider [name] list the providers, or one provider's models (add providers: narsil setup)
-
-Seeing what it did
-  /trace           the tree that was walked: each decision the model made, the tools it then
-                   ran and what came back, subagents under the call that started them, timings
-  /stats           where the time and tokens went, per model and per tool
-                   (outside the TUI: narsil trace [id] --flamegraph out.svg, narsil stats)
-
-Settings
-  /auto  /ask      permission mode         /reload              re-read config.toml
-  /quit
-
-Typing while the agent works queues your message; it is delivered at the next step.
-Commands complete as you type: the rest of the best match shows dimmed, tab or right takes it,
-and more tabs walk through the others.";
-
 enum Overlay {
     None,
     Sessions { list: Vec<Session>, sel: usize },
@@ -182,6 +73,8 @@ enum Overlay {
     Vault(vault::VaultView),
     /// The MCP servers, as the daemon sees them.
     Mcp(mcp::McpView),
+    /// The manual, searchable.
+    Help(help::Help),
 }
 
 /// What can be given to a goal with no finish line: what is shown, and the action that gives it.
@@ -2891,8 +2784,7 @@ impl App {
         };
         match cmd {
             "/help" | "/?" => {
-                let text = help_text(&self.keys) + &HELP_REST.replace("{files}", &self.keys.label(Action::Files));
-                self.overlay = Overlay::Text { title: "help".into(), lines: text.lines().map(str::to_string).collect(), scroll: 0 }
+                self.overlay = Overlay::Help(help::Help::new());
             }
             "/quit" | "/exit" | "/q" => self.quit = true,
             "/budget" => match &self.goal {
@@ -3481,6 +3373,48 @@ impl App {
             theme::set(names[*sel]);
             return;
         }
+        if let Overlay::Help(view) = &mut self.overlay {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            let mut close = false;
+            if view.typing {
+                match code {
+                    KeyCode::Enter => view.typing = false,
+                    KeyCode::Esc => {
+                        view.typing = false;
+                        if view.find.is_empty() {
+                            close = true;
+                        } else {
+                            view.find.clear();
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        view.find.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => view.find.push(c),
+                    KeyCode::Char('c') if ctrl => close = true,
+                    _ => {}
+                }
+                view.scroll = 0;
+            } else {
+                let page = self.view_h.saturating_sub(4).max(1);
+                match code {
+                    KeyCode::Char('/') => view.typing = true,
+                    KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => view.scroll = view.scroll.saturating_add(1),
+                    KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(page),
+                    KeyCode::PageDown | KeyCode::Char(' ') => view.scroll = view.scroll.saturating_add(page),
+                    KeyCode::Esc | KeyCode::Char('q') => close = true,
+                    KeyCode::Char('c') if ctrl => close = true,
+                    _ => {}
+                }
+            }
+            if close {
+                self.overlay = Overlay::None;
+            }
+            self.dirty = true;
+            return;
+        }
         let ctrl_c = code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         if self.showing_logs() && !ctrl_c && self.log_key(code) {
             return;
@@ -3575,8 +3509,8 @@ impl App {
                 KeyCode::Enter => goal_action = Some((goal.clone(), BUDGETS[*sel].1)),
                 _ => {}
             },
-            // The themes and the trace have their keys taken above.
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace => {}
+            // The themes, the trace and the help have their keys taken above.
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) => {}
         }
         if let Some(id) = open {
             self.back_to = None;
@@ -4505,6 +4439,31 @@ impl App {
         f.render_widget(Paragraph::new(Line::from(line)).block(UiBlock::bordered().border_style(dim).title(" where the time went ")), strip);
     }
 
+    fn draw_help(&self, f: &mut Frame, area: Rect, view: &help::Help) {
+        let w = area.width.saturating_sub(6).clamp(20, 110).min(area.width);
+        let h = area.height.saturating_sub(4).max(5).min(area.height);
+        let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+        let hint = match (view.typing, view.find.is_empty()) {
+            (true, _) => format!(" find: {}▏ · enter done · esc clear ", view.find),
+            (false, false) => format!(" find: {} · / new search · ↑↓ scroll · esc close ", view.find),
+            (false, true) => " / search · ↑↓ scroll · esc close ".to_string(),
+        };
+        let block = UiBlock::bordered()
+            .border_style(Style::new().fg(Color::LightBlue))
+            .title(" help ")
+            .title_bottom(format!(" {hint} "))
+            .padding(ratatui::widgets::Padding::new(1, 1, 1, 1));
+        let inner = block.inner(rect);
+        let content_w = inner.width.saturating_sub(1) as usize;
+        let rendered = help::render(&self.keys, &view.find, content_w);
+        let total = rendered.len();
+        let room = inner.height as usize;
+        let offset = view.scroll.min(total.saturating_sub(room));
+        let shown: Vec<Line> = rendered.into_iter().skip(offset).take(room).collect();
+        f.render_widget(Clear, rect);
+        f.render_widget(Paragraph::new(shown).block(block), rect);
+    }
+
     fn draw_overlay(&self, f: &mut Frame, area: Rect) {
         if let Overlay::Themes { sel, before } = &self.overlay {
             return self.draw_themes(f, area, *sel, before);
@@ -4512,8 +4471,11 @@ impl App {
         if matches!(self.overlay, Overlay::Trace) {
             return self.draw_trace(f, area);
         }
+        if let Overlay::Help(view) = &self.overlay {
+            return self.draw_help(f, area, view);
+        }
         let (title, lines, sel, hint): (String, Vec<String>, Option<usize>, &str) = match &self.overlay {
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace => return,
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) => return,
             Overlay::Budget { sel, .. } => (
                 "this goal has no finish line: how long may it work?".into(),
                 BUDGETS.iter().map(|(shown, _)| shown.to_string()).collect(),
