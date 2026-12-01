@@ -47,6 +47,18 @@ pub enum Command {
     Compact { session: String },
     GoalAdd { objective: String, cwd: String, model: Option<String> },
     GoalAction { id: String, action: String },
+    /// Every configured MCP server and where it stands (`[mcp::ServerInfo]`).
+    McpServers,
+    /// Model and tool calls by channel over the last `span_ms`, in `buckets`
+    /// buckets: an `activity::Snapshot`, for the activity visualiser.
+    Activity { span_ms: i64, buckets: usize },
+    /// Do something to an MCP server: enable, disable, refresh, login, logout
+    /// or remove. Answers with the servers as they then stand. Refreshing and
+    /// signing in carry on in the background; their progress shows in the
+    /// server's state.
+    McpAction { name: String, action: String },
+    /// Add an MCP server to config.toml and reach it.
+    McpAdd { name: String, server: crate::config::McpServerConfig },
 }
 
 #[derive(Serialize, Deserialize, Debug)]

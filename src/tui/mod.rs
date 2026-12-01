@@ -5,11 +5,13 @@ mod complete;
 mod files;
 mod input;
 mod keys;
+mod mcp;
 mod models;
 mod render;
 mod theme;
 mod trace;
 mod vault;
+mod viz;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -111,6 +113,9 @@ Obsidian (when a vault is set under [obsidian] in config.toml)
   The status line shows ◈ vault, how many parts of it you have closed, and when it is away.
   /vault           how the vault is reached and why it is away, look again, and change its settings
 
+MCP servers (Notion, or any other: their tools are offered to every session)
+  /mcp             the servers and how each stands: add one, sign in, switch on and off, refresh
+
 Memory (a folder of linked Markdown notes; edit them in any editor, or in Obsidian)
   /memory [query]  list or search          /remember <text>     save a global memory
   /forget <id>     delete a memory and its note
@@ -152,6 +157,8 @@ enum Overlay {
     Themes { sel: usize, before: String },
     /// How the Obsidian vault is reached, and its settings.
     Vault(vault::VaultView),
+    /// The MCP servers, as the daemon sees them.
+    Mcp(mcp::McpView),
 }
 
 /// What can be given to a goal with no finish line: what is shown, and the action that gives it.
@@ -289,6 +296,11 @@ enum Bg {
     Models { result: Result<Value, String>, view: PickerView },
     /// The vault at `root` has been looked at: `full` when its drive and server were too, for /vault.
     Vault { root: std::path::PathBuf, link: crate::obsidian::Link, full: bool },
+    /// The daemon's answer about MCP servers, for /mcp: the servers as they now
+    /// stand, and what to say if it was something done to one.
+    Mcp { result: Result<Value, String>, done: Option<String> },
+    /// The daemon's count of calls for the activity visualiser: the live one, or the history.
+    Viz { live: bool, result: Result<Value, String> },
     /// The connected vault's notes, relative to its root, found off the UI thread.
     VaultNotes { root: std::path::PathBuf, notes: Vec<std::path::PathBuf> },
 }
@@ -329,6 +341,8 @@ struct App {
     back_to: Option<String>,
     panel_visible: bool,
     panel_hidden: bool,
+    /// The activity visualiser at the foot of the panel.
+    viz: viz::Viz,
     panel_focus: bool,
     panel_sel: usize,
     /// Scroll the transcript to this message on the next draw.
@@ -724,6 +738,8 @@ impl Tabs {
                     for (_, app) in &mut self.tabs {
                         app.on_tick();
                     }
+                    // The activity visualiser moves in the tab on screen only.
+                    self.app().poll_viz();
                     // "Go to tab" does not wait for ever: its hint is gone after a few seconds.
                     if self.going.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
                         self.going = None;
@@ -915,6 +931,7 @@ impl App {
             back_to: None,
             panel_visible: false,
             panel_hidden: false,
+            viz: viz::Viz::new(),
             panel_focus: false,
             panel_sel: 0,
             jump: None,
@@ -1039,6 +1056,49 @@ impl App {
         }
     }
 
+    fn open_mcp(&mut self) {
+        self.overlay = Overlay::Mcp(mcp::McpView::new());
+        self.poll_mcp();
+    }
+
+    /// Ask the daemon how the MCP servers stand, if /mcp is open and it is time.
+    fn poll_mcp(&mut self) {
+        if let Overlay::Mcp(view) = &mut self.overlay
+            && view.due()
+        {
+            self.ask_mcp(Command::McpServers, None);
+        }
+    }
+
+    /// Move the activity visualiser on a tick, and ask the daemon for counts
+    /// when they are due: only while the panel it is in is on screen (the
+    /// caller ticks only the tab that is).
+    fn poll_viz(&mut self) {
+        if !self.panel_visible {
+            return;
+        }
+        self.viz.step();
+        self.dirty = true;
+        for (live, cmd) in self.viz.due() {
+            let tx = self.bg_tx.clone();
+            let conn = self.conn.clone();
+            tokio::spawn(async move {
+                let result = conn.call(cmd).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Bg::Viz { live, result });
+            });
+        }
+    }
+
+    /// Send the daemon an MCP command off the UI thread; its answer comes back as `Bg::Mcp`.
+    fn ask_mcp(&self, cmd: Command, done: Option<String>) {
+        let tx = self.bg_tx.clone();
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            let result = conn.call(cmd).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Bg::Mcp { result, done });
+        });
+    }
+
     fn open_vault(&mut self) {
         self.overlay = Overlay::Vault(vault::VaultView::new(self.cfg.obsidian.clone(), crate::obsidian::known_vaults()));
         self.look_at_vault(true);
@@ -1081,6 +1141,7 @@ impl App {
         }
         self.refresh_files(false);
         self.refresh_vault_notes();
+        self.poll_mcp();
         if self.flash.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
             self.flash = None;
             self.dirty = true;
@@ -1613,6 +1674,28 @@ impl App {
                 }
             }
             Bg::Vault { root, link, full } => self.vault_seen(root, link, full),
+            Bg::Viz { live, result } => {
+                self.viz.got(live, result);
+                self.dirty = true;
+            }
+            Bg::Mcp { result, done } => {
+                if let Overlay::Mcp(view) = &mut self.overlay {
+                    if done.is_none() {
+                        view.asking = false;
+                    }
+                    match result {
+                        Ok(v) => {
+                            if let Ok(servers) = serde_json::from_value(v) {
+                                view.set(servers);
+                            }
+                            if let Some(done) = done {
+                                view.said = done;
+                            }
+                        }
+                        Err(e) => view.said = e,
+                    }
+                }
+            }
             Bg::VaultNotes { root, notes } => {
                 // Only an answer about the vault still set is kept.
                 if crate::util::expand_tilde(self.cfg.obsidian.vault.trim()) == root {
@@ -1842,7 +1925,14 @@ impl App {
     /// The goal and work panel's key: pop it in and go to it, then pop it out again.
     fn toggle_panel(&mut self) {
         if self.nav().iter().all(|n| n.anchor.is_none()) {
-            self.flash("nothing in the goal and work panel yet: it fills in with goals, work items and subagents");
+            if self.panel_hidden {
+                // Nothing to go to, but the panel (and its visualiser) comes back.
+                self.panel_hidden = false;
+                self.say_if_crowded();
+            } else {
+                self.flash("nothing in the goal and work panel yet: it fills in with goals, work items and subagents");
+            }
+            self.dirty = true;
             return;
         }
         // Out, or in but not held: bring it in and take the keyboard to it.
@@ -2136,15 +2226,14 @@ impl App {
 
     /// The widths of the explorer and of the objectives panel in a window this wide.
     fn sides(&self, total: u16) -> (u16, u16) {
-        let panel = !self.panel_hidden && !self.nav().is_empty();
-        side_widths(total, self.files_visible, panel, self.files_last)
+        // Always there unless put away: the activity visualiser lives at its foot.
+        side_widths(total, self.files_visible, !self.panel_hidden, self.files_last)
     }
 
     /// After one of the two panels is asked for: say so if the window is too narrow for both,
     /// since the other has just given way to it.
     fn say_if_crowded(&mut self) {
-        let panel = !self.panel_hidden && !self.nav().is_empty();
-        if self.files_visible && panel {
+        if self.files_visible && !self.panel_hidden {
             let (files, objectives) = self.sides(self.last_width);
             if files == 0 || objectives == 0 {
                 self.flash("too narrow for both panels: 80 columns shows them side by side");
@@ -2864,6 +2953,7 @@ impl App {
             }
             "/keys" => self.want_keys = true,
             "/vault" => self.open_vault(),
+            "/mcp" => self.open_mcp(),
             "/theme" => {
                 let names = theme::names();
                 if arg.is_empty() {
@@ -3170,6 +3260,32 @@ impl App {
             self.dirty = true;
             return;
         }
+        if let Overlay::Mcp(view) = &mut self.overlay {
+            // Letters are text while a server is typed, so this window has its own keys.
+            match view.key(key) {
+                mcp::Act::Nothing => {}
+                mcp::Act::Close => self.overlay = Overlay::None,
+                mcp::Act::Open(url) => crate::mcp::oauth::open_browser(&url),
+                mcp::Act::Do { name, action } => {
+                    let done = match action {
+                        "enable" => format!("{name} is on: its tools are offered to sessions once it is reached"),
+                        "disable" => format!("{name} is off: its tools are no longer offered"),
+                        "refresh" => format!("reaching {name} again…"),
+                        "login" => format!("signing in to {name}…"),
+                        "logout" => format!("signed out of {name}"),
+                        "remove" => format!("{name} is removed"),
+                        _ => String::new(),
+                    };
+                    self.ask_mcp(Command::McpAction { name, action: action.to_string() }, Some(done));
+                }
+                mcp::Act::Add { name, server } => {
+                    let done = format!("{name} is added{}", if crate::mcp::uses_oauth(&server) { "; l signs in if it asks" } else { "" });
+                    self.ask_mcp(Command::McpAdd { name, server }, Some(done));
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if let Overlay::Models(p) = &mut self.overlay {
             // Letters go to the filter here, so this list has its own keys.
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -3280,7 +3396,7 @@ impl App {
                 KeyCode::Enter => open_provider = data.all.get(*sel).map(|p| p.name.clone()),
                 _ => {}
             },
-            Overlay::Models(_) | Overlay::Vault(_) => {}
+            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) => {}
             Overlay::Sessions { list, sel } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(list.len().saturating_sub(1)),
@@ -3706,6 +3822,8 @@ impl App {
         };
         let title = if self.goal.is_some() || self.objective().is_some() {
             " objectives "
+        } else if rows.is_empty() {
+            " activity "
         } else if self.work.items.is_empty() {
             " agents "
         } else {
@@ -3761,13 +3879,31 @@ impl App {
             }
             index += 1;
         }
-        let room = inner.height as usize;
+        // The activity visualiser at the foot: its strips only when there is room
+        // for them beside what is listed, all of it when nothing is.
+        let total = inner.height as usize;
+        let strips = 1 + 1 + 5;
+        let (rows, with_strips) = if lines.is_empty() {
+            (total.saturating_sub(strips).clamp(2, viz::ROWS_ALONE), total >= strips + 2)
+        } else if total >= lines.len() + strips + viz::ROWS || total >= 26 {
+            (viz::ROWS, true)
+        } else {
+            (viz::ROWS, false)
+        };
+        let viz_h = 1 + rows + 1 + if with_strips { 5 } else { 0 };
+        // In a very short panel, what is listed comes first.
+        let viz_h = if total >= viz_h + 3 || lines.is_empty() { viz_h.min(total) } else { 0 };
+        let room = total - viz_h;
         let offset = match keep {
             Some((first, end)) if end > room => (end - room).min(first),
             _ => 0,
         };
         let shown: Vec<Line<'static>> = lines.into_iter().skip(offset).take(room).collect();
         f.render_widget(Paragraph::new(shown).block(block), area);
+        if viz_h > 0 {
+            let at = Rect { x: inner.x, y: inner.y + room as u16, width: inner.width, height: viz_h as u16 };
+            f.render_widget(Paragraph::new(self.viz.lines(inner.width as usize, rows, with_strips)), at);
+        }
     }
 
     // ---- drawing ----------------------------------------------------------
@@ -4299,6 +4435,7 @@ impl App {
                 (p.title(), lines, sel, "type to filter · enter select · tab session/new sessions/subagents · esc")
             }
             Overlay::Vault(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
+            Overlay::Mcp(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
             Overlay::Providers { data, sel } => (
                 "providers".into(),
                 data.provider_lines(),

@@ -504,6 +504,8 @@ pub fn specs(session: &Session, cfg: &Config) -> Vec<ToolSpec> {
             &["reason", "dead_ends"],
         ));
     }
+    // Tools from MCP servers come last, so narsil's own keep their place in the prefix.
+    v.extend(crate::mcp::specs(cfg));
     v
 }
 
@@ -525,6 +527,7 @@ pub fn needs_approval(name: &str, input: &Value, cfg: &Config) -> bool {
     match name {
         "bash" => !is_allowlisted(input.get("command").and_then(Value::as_str).unwrap_or(""), cfg),
         "write_file" | "edit_file" | "vault_write" => true,
+        n if n.starts_with("mcp__") => crate::mcp::needs_approval(cfg, n),
         _ => false,
     }
 }
@@ -606,6 +609,9 @@ pub fn describe_call(name: &str, input: &Value) -> String {
             truncate_middle(s("old_string"), 800),
             truncate_middle(s("new_string"), 800)
         ),
+        n if n.starts_with("mcp__") => {
+            format!("{n} (an MCP server's tool)\n{}", truncate_middle(&serde_json::to_string_pretty(input).unwrap_or_default(), 1600))
+        }
         _ => summarize_call(name, input),
     }
 }
@@ -640,6 +646,7 @@ pub async fn execute(ctx: &ToolCtx<'_>) -> ToolOutput {
         "work_done" => work::work_done(ctx),
         "work_update" => work::work_update(ctx),
         "goal_define" | "goal_update" | "goal_complete" | "goal_blocked" => misc::goal_tool(ctx),
+        n if n.starts_with("mcp__") => mcp_call(ctx).await,
         other => Ok(ToolOutput::err(format!("unknown tool: {other}"))),
     };
     let mut out = result.unwrap_or_else(|e| ToolOutput::err(format!("{e:#}")));
@@ -648,6 +655,17 @@ pub async fn execute(ctx: &ToolCtx<'_>) -> ToolOutput {
         out.content = "(no output)".to_string();
     }
     out
+}
+
+/// A call to an MCP server's tool.
+async fn mcp_call(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
+    let name = ctx.call.name.as_str();
+    let Some((server, tool)) = crate::mcp::lookup(ctx.cfg, name) else {
+        return Ok(ToolOutput::err(format!("unknown tool: {name} (its MCP server is not configured, is disabled, or no longer offers it)")));
+    };
+    let args = if ctx.call.input.is_object() { ctx.call.input.clone() } else { json!({}) };
+    let r = crate::mcp::call(&ctx.engine.paths, ctx.cfg, &server, &tool.name, args, ctx.cancel).await?;
+    Ok(ToolOutput { content: r.text, is_error: r.is_error })
 }
 
 #[cfg(test)]

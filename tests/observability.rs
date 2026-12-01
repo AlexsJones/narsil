@@ -85,3 +85,34 @@ fn what_is_in_flight_is_named_as_it_is_in_the_log() {
     assert!(status.contains(&format!("now:      [{session} goal:{goal}] tool call bash sleep 3; echo slow")), "{status}");
     assert_eq!(narsil.goal_reaches(&goal, &["completed", "blocked", "paused"]), "completed");
 }
+
+#[test]
+fn the_activity_visualiser_is_told_what_went_to_each_channel() {
+    let narsil = Narsil::with_vault(&[("Work/Plan.md", "The plan.\n")], &[]);
+    let vault = narsil.vault();
+    let dir = narsil.dir("x");
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    let in_vault = format!(r#"!tool read_file {{"path":"{}/Work/Plan.md"}}"#, vault.display());
+    narsil.ask(
+        &dir,
+        &script(&[r#"!tool read_file {"path":"a.txt"}"#, "!bash echo hi", &in_vault, r#"!tool vault_search {"query":"plan"}"#, "!say Done."]),
+    );
+
+    // The last hour in minutes, by channel: provider, files, shell, vault, mcp.
+    let starts = |snap: &serde_json::Value| -> Vec<u64> {
+        snap["lanes"].as_array().unwrap().iter().map(|l| l["starts"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).sum()).collect()
+    };
+    let ask = || narsil.request(serde_json::json!({ "op": "activity", "span_ms": 3_600_000, "buckets": 60 })).unwrap();
+    // Spans are written from a thread of their own, a moment after the calls.
+    narsil.wait("the calls to be recorded", || starts(&ask())[3] == 2);
+    let snap = ask();
+    let names: Vec<&str> = snap["lanes"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["provider", "files", "shell", "vault", "mcp"]);
+    let counted = starts(&snap);
+    assert!(counted[0] >= 5, "a model call for each step: {counted:?}");
+    // The file read inside the vault is the vault's, not the file system's.
+    assert_eq!(&counted[1..], &[1, 1, 2, 0], "{counted:?}");
+    assert_eq!(snap["bucket_ms"], 60_000);
+    assert_eq!(snap["lanes"][0]["starts"].as_array().unwrap().len(), 60);
+    assert!(snap["lanes"][0]["busy_ms"][59].as_u64().unwrap() > 0, "the calls took time, just now");
+}

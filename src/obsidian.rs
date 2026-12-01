@@ -106,6 +106,30 @@ impl Closed {
     }
 }
 
+/// Whether a tool call reads or writes the vault at `root` (empty: there is
+/// none): the vault tools, and file tools and commands that reach into it.
+pub fn call_reaches(root: &str, name: &str, input: &serde_json::Value, cwd: &str) -> bool {
+    if name.starts_with("vault_") {
+        return true;
+    }
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    let text = |key: &str| input.get(key).and_then(serde_json::Value::as_str);
+    let inside = |path: &str| {
+        let path = crate::util::expand_tilde(path);
+        let full = if path.is_absolute() { path } else { Path::new(cwd).join(path) };
+        // `../Vault/x` from a folder beside the vault is in the vault.
+        lexical(&full).starts_with(root)
+    };
+    match name {
+        "bash" => text("command").is_some_and(|c| c.contains(root)) || inside(text("cwd").unwrap_or(".")),
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep" => inside(text("path").unwrap_or(".")),
+        _ => false,
+    }
+}
+
 /// A path with `.` and `..` worked out as written, without touching the disk.
 pub fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();

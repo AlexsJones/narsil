@@ -327,7 +327,16 @@ impl Engine {
         let cfg = Config::load(&self.paths)?;
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
         self.providers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.sync_mcp();
         Ok(())
+    }
+
+    /// Reach the configured MCP servers again and bring their tools up to date, in the background.
+    pub fn sync_mcp(&self) {
+        let (paths, cfg) = (self.paths.clone(), self.cfg());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { crate::mcp::sync_all(&paths, &cfg).await });
+        }
     }
 
     fn provider(&self, name: &str) -> Result<Arc<Provider>> {
@@ -511,6 +520,15 @@ impl Engine {
             "subagent" => cfg.model.subagent = model.to_string(),
             other => bail!("unknown model role {other:?} (expected default or subagent)"),
         }
+        cfg.save(&self.paths)?;
+        self.reload_config()
+    }
+
+    /// Change config.toml as it stands on disk (keeping edits made by hand
+    /// since the daemon started), save it, and take it up.
+    pub fn update_config(&self, change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+        let mut cfg = Config::load(&self.paths)?;
+        change(&mut cfg)?;
         cfg.save(&self.paths)?;
         self.reload_config()
     }
@@ -1391,12 +1409,24 @@ impl Engine {
             self.store.tool_call_start(sid, call)?;
             self.emit(&session, Event::ToolStart { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
             let ctx = ToolCtx { engine: self, session: &session, cancel, call, cfg: &cfg };
+            let vault_root = cfg.obsidian.vault.trim();
+            let vault_root = if vault_root.is_empty() { String::new() } else { crate::util::expand_tilde(vault_root).to_string_lossy().into_owned() };
+            // The configured root and its resolved form (on macOS /var is /private/var).
+            let real_root = if vault_root.is_empty() {
+                String::new()
+            } else {
+                std::fs::canonicalize(&vault_root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+            };
+            let reaches_vault = crate::obsidian::call_reaches(&vault_root, &call.name, &call.input, &session.cwd)
+                || (!real_root.is_empty() && real_root != vault_root && crate::obsidian::call_reaches(&real_root, &call.name, &call.input, &session.cwd));
             let span = tracing::info_span!(
                 "tool_call",
                 what = %call.name,
                 call = %call.id,
                 asked_in = mid,
                 summary = %first_line(&tools::summarize_call(&call.name, &call.input), 160),
+                // Whether it reaches into the Obsidian vault, for the activity visualiser.
+                vault = reaches_vault,
                 is_error = Empty,
                 output_bytes = Empty,
                 ok = Empty,

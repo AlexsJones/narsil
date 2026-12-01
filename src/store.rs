@@ -1688,6 +1688,21 @@ impl Store {
         self.spans_where("start_ms >= ?1", &[SqlValue::Integer(start_ms)])
     }
 
+    /// Model and tool calls that started at or after `start_ms`, sorted into
+    /// the activity visualiser's channels.
+    pub fn activity_since(&self, start_ms: i64) -> Result<Vec<crate::activity::Call>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT kind, what, start_ms, dur_ms, COALESCE(json_extract(data, '$.vault'), 0) FROM spans \
+             WHERE start_ms >= ?1 AND kind IN ('model_call', 'tool_call')",
+        )?;
+        let rows = stmt.query_map(params![start_ms], |r| {
+            let (kind, what, start, dur, vault): (String, String, i64, Option<i64>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            Ok(crate::activity::lane_of(&kind, &what, vault != 0).map(|lane| crate::activity::Call { lane, start_ms: start, end_ms: dur.map(|d| start + d) }))
+        })?;
+        Ok(rows.filter_map(|r| r.ok().flatten()).collect())
+    }
+
     /// What is in flight right now.
     pub fn spans_open(&self) -> Result<Vec<SpanRow>> {
         self.spans_where("dur_ms IS NULL", &[])

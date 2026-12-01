@@ -1,11 +1,13 @@
 //! narsil: a persistent, provider-agnostic agent harness.
 
+mod activity;
 mod client;
 mod config;
 mod context;
 mod daemon;
 mod engine;
 mod goals;
+mod mcp;
 mod memory;
 mod obsidian;
 mod secrets;
@@ -107,6 +109,11 @@ enum Cmd {
     Memory {
         #[command(subcommand)]
         cmd: MemoryCmd,
+    },
+    /// MCP servers whose tools sessions can use (Notion, or any other)
+    Mcp {
+        #[command(subcommand)]
+        cmd: Option<McpCmd>,
     },
     /// Show where the configuration lives, print it, or open it in $EDITOR
     Config {
@@ -300,6 +307,46 @@ enum MemoryCmd {
 }
 
 #[derive(Subcommand)]
+enum McpCmd {
+    /// List servers: whether each is connected and signed in, and how many tools it offers
+    List,
+    /// Add a server: `add notion`, `add <name> <url>`, or `add <name> -- <command> [args...]`
+    Add {
+        /// What to call it; its tools reach sessions as mcp__<name>__<tool>
+        name: String,
+        /// A remote server's url (Streamable HTTP). `notion` needs none
+        url: Option<String>,
+        /// A local server's command and its arguments, after `--`
+        #[arg(last = true, value_name = "COMMAND")]
+        command: Vec<String>,
+        /// An environment variable for a local server (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// An HTTP header for a remote server (repeatable)
+        #[arg(long = "header", value_name = "NAME: VALUE")]
+        headers: Vec<String>,
+        /// Environment variable (of the daemon) holding a bearer token, instead of signing in
+        #[arg(long, value_name = "VAR")]
+        bearer_env: Option<String>,
+        /// Offer sessions only this tool of the server's (repeatable; default: all)
+        #[arg(long = "tool", value_name = "TOOL")]
+        tools: Vec<String>,
+    },
+    /// Remove a server, with its sign-in
+    Rm { name: String },
+    /// Offer a server's tools to sessions again
+    Enable { name: String },
+    /// Stop offering a server's tools, keeping its configuration and sign-in
+    Disable { name: String },
+    /// Sign in to a remote server in the browser
+    Login { name: String },
+    /// Forget the sign-in for a server
+    Logout { name: String },
+    /// Connect to a server and list its tools (this also refreshes what sessions are offered)
+    Tools { name: String },
+}
+
+#[derive(Subcommand)]
 enum ConfigCmd {
     /// Print the paths of every file narsil reads
     Path,
@@ -393,6 +440,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Sessions { cmd }) => cmd_sessions(&paths, cmd.unwrap_or(SessionsCmd::List { all: false, limit: 30 })).await,
         Some(Cmd::Goal { cmd }) => cmd_goal(&paths, cmd).await,
         Some(Cmd::Memory { cmd }) => cmd_memory(&paths, cmd),
+        Some(Cmd::Mcp { cmd }) => cmd_mcp(&paths, cmd.unwrap_or(McpCmd::List)).await,
         Some(Cmd::Config { cmd }) => cmd_config(&paths, cmd.unwrap_or(ConfigCmd::Path)),
         Some(Cmd::Doctor) => cmd_doctor(&paths).await,
         Some(Cmd::Trace { id, timeline, flamegraph, chrome, folded, json }) => {
@@ -942,6 +990,179 @@ fn cmd_memory(paths: &Paths, cmd: MemoryCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ---- mcp ------------------------------------------------------------------
+
+async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
+    let mut cfg = Config::load(paths)?;
+    let known = |cfg: &Config, name: &str| -> Result<()> {
+        if cfg.mcp.servers.contains_key(name) {
+            Ok(())
+        } else {
+            bail!("no MCP server `{name}` is configured (see `narsil mcp list`)")
+        }
+    };
+    match cmd {
+        McpCmd::List => {
+            // Whether a server is connected is known only to the daemon.
+            let live = match Conn::connect(paths).await {
+                Ok(conn) => conn.call(Command::McpServers).await.ok().and_then(|v| serde_json::from_value::<Vec<mcp::ServerInfo>>(v).ok()),
+                Err(_) => None,
+            };
+            let running = live.is_some();
+            let servers = live.unwrap_or_else(|| mcp::servers(paths, &cfg));
+            if servers.is_empty() {
+                println!("no MCP servers configured; add Notion with `narsil mcp add notion`, or any server with `narsil mcp add <name> <url>`");
+                return Ok(());
+            }
+            let width = servers.iter().map(|s| s.name.len()).max().unwrap_or(0);
+            for s in &servers {
+                let mut parts = vec![match (&s.state, running) {
+                    (mcp::State::Disabled, _) => "disabled".to_string(),
+                    (_, false) => "daemon not running".to_string(),
+                    (state, true) => state.label(),
+                }];
+                if s.oauth {
+                    parts.push(match &s.signed_in {
+                        Some(account) if !account.is_empty() => format!("signed in ({account})"),
+                        Some(_) => "signed in".to_string(),
+                        None => "not signed in".to_string(),
+                    });
+                }
+                parts.push(format!("{} tool{}", s.tools, if s.tools == 1 { "" } else { "s" }));
+                println!("{:<width$}  {}", s.name, parts.join(", "));
+                println!("{:<width$}  {}", "", s.target);
+            }
+        }
+        McpCmd::Add { name, url, command, env, headers, bearer_env, tools } => {
+            if cfg.mcp.servers.contains_key(&name) {
+                bail!("there is already an MCP server `{name}`; remove it first with `narsil mcp rm {name}`");
+            }
+            let mut server = match (url, command.split_first()) {
+                (Some(_), Some(_)) => bail!("give a url or a command after `--`, not both"),
+                (Some(url), None) => config::McpServerConfig { url, ..Default::default() },
+                (None, Some((program, args))) => config::McpServerConfig { command: program.clone(), args: args.to_vec(), ..Default::default() },
+                (None, None) => mcp::preset(&name)
+                    .ok_or_else(|| anyhow!("give `{name}` a url, or a command after `--` (only `notion` is known without one)"))?,
+            };
+            for pair in env {
+                let (k, v) = pair.split_once('=').ok_or_else(|| anyhow!("--env takes KEY=VALUE, not {pair:?}"))?;
+                server.env.insert(k.trim().to_string(), v.to_string());
+            }
+            for pair in headers {
+                let (k, v) = pair.split_once(':').ok_or_else(|| anyhow!("--header takes \"Name: value\""))?;
+                server.headers.insert(k.trim().to_string(), v.trim().to_string());
+            }
+            server.bearer_env = bearer_env.unwrap_or_default();
+            server.tools = tools;
+            if !server.url.is_empty() && !server.env.is_empty() {
+                bail!("--env is for local servers; a remote one takes --header or --bearer-env");
+            }
+            if !server.command.is_empty() && (!server.headers.is_empty() || !server.bearer_env.is_empty()) {
+                bail!("--header and --bearer-env are for remote servers; a local one takes --env");
+            }
+            mcp::validate(&name, &server)?;
+            let oauth = mcp::uses_oauth(&server);
+            cfg.mcp.servers.insert(name.clone(), server);
+            cfg.save(paths)?;
+            println!("added MCP server `{name}` to {}", paths.config_file().display());
+            if oauth && mcp::oauth::grant(paths, &name).is_none_or(|g| g.access_token.is_empty()) {
+                println!("if it asks for sign-in: narsil mcp login {name}");
+            }
+            reload_daemon(paths).await;
+        }
+        McpCmd::Rm { name } => {
+            known(&cfg, &name)?;
+            cfg.mcp.servers.remove(&name);
+            cfg.save(paths)?;
+            mcp::oauth::remove(paths, &name)?;
+            println!("removed MCP server `{name}`");
+            reload_daemon(paths).await;
+        }
+        McpCmd::Enable { name } | McpCmd::Disable { name } if !cfg.mcp.servers.contains_key(&name) => known(&cfg, &name)?,
+        McpCmd::Enable { name } => {
+            if let Some(s) = cfg.mcp.servers.get_mut(&name) {
+                s.enabled = true;
+            }
+            cfg.save(paths)?;
+            println!("MCP server `{name}` enabled");
+            reload_daemon(paths).await;
+        }
+        McpCmd::Disable { name } => {
+            if let Some(s) = cfg.mcp.servers.get_mut(&name) {
+                s.enabled = false;
+            }
+            cfg.save(paths)?;
+            println!("MCP server `{name}` disabled; its tools are no longer offered");
+            reload_daemon(paths).await;
+        }
+        McpCmd::Login { name } => {
+            known(&cfg, &name)?;
+            let server = &cfg.mcp.servers[&name];
+            if server.url.is_empty() {
+                bail!("`{name}` is a local server; there is nothing to sign in to");
+            }
+            if !mcp::uses_oauth(server) {
+                bail!("`{name}` is given its token by its configuration (bearer_env or an Authorization header), not by signing in");
+            }
+            let grant = mcp::oauth::login(paths, &name, &server.url, |url| {
+                println!("Sign in to {name} in the browser. If it did not open, visit:\n\n  {url}\n\nWaiting (up to 10 minutes)...");
+            })
+            .await?;
+            println!("signed in to {name}{}", if grant.account.is_empty() { String::new() } else { format!(" ({})", grant.account) });
+            if server.enabled {
+                match mcp::refresh(paths, &cfg, &name).await {
+                    Ok(n) => println!("{n} tool{} available", if n == 1 { "" } else { "s" }),
+                    Err(e) => eprintln!("note: signed in, but listing its tools failed: {e:#}"),
+                }
+            }
+            reload_daemon(paths).await;
+        }
+        McpCmd::Logout { name } => {
+            known(&cfg, &name)?;
+            if mcp::oauth::forget(paths, &name)? {
+                println!("signed out of {name}");
+                reload_daemon(paths).await;
+            } else {
+                println!("not signed in to {name}");
+            }
+        }
+        McpCmd::Tools { name } => {
+            known(&cfg, &name)?;
+            if !cfg.mcp.servers[&name].enabled {
+                bail!("`{name}` is disabled; enable it first with `narsil mcp enable {name}`");
+            }
+            mcp::refresh(paths, &cfg, &name).await?;
+            let tools = mcp::tool_names(&cfg, &name);
+            if tools.is_empty() {
+                println!("{name} offers no tools");
+            }
+            let width = tools.iter().map(|(t, ..)| t.len()).max().unwrap_or(0);
+            for (tool, offered, read_only) in &tools {
+                let mut notes = Vec::new();
+                if *read_only {
+                    notes.push("read-only");
+                }
+                if !offered {
+                    notes.push("not offered (not in `tools`)");
+                }
+                println!("{tool:<width$}  {}", notes.join(", "));
+            }
+            reload_daemon(paths).await;
+        }
+    }
+    Ok(())
+}
+
+/// Have a running daemon pick up a change to MCP servers. Without one there
+/// is nothing to tell: it reads everything when it starts.
+async fn reload_daemon(paths: &Paths) {
+    if let Ok(conn) = Conn::connect(paths).await
+        && let Err(e) = conn.call(Command::Reload).await
+    {
+        eprintln!("note: the running daemon did not take the change ({e:#}); run `narsil restart`");
+    }
 }
 
 // ---- config, doctor, logs -------------------------------------------------

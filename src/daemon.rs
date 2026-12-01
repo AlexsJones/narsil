@@ -97,6 +97,9 @@ pub async fn run(paths: Paths) -> Result<()> {
     let shutdown = CancellationToken::new();
     let supervisor = tokio::spawn(goals::supervise(engine.clone(), shutdown.clone()));
     tokio::spawn(watch_memory(engine.clone(), shutdown.clone()));
+    // MCP servers: connect and bring their tool lists up to date. Sessions use the
+    // cached lists meanwhile, so nothing waits on a slow server.
+    engine.sync_mcp();
     // A vault on a network drive takes seconds to read through cold. Do it now,
     // out of the way, so the first request does not wait for it.
     let cfg = engine.cfg();
@@ -302,6 +305,59 @@ async fn handle(
         Command::Reload => {
             engine.reload_config()?;
             Ok(json!({ "model": engine.cfg().model.default }))
+        }
+        Command::McpServers => Ok(json!(crate::mcp::servers(&engine.paths, &engine.cfg()))),
+        Command::Activity { span_ms, buckets } => {
+            let buckets = buckets.clamp(1, 500);
+            let bucket_ms = (span_ms / buckets as i64).max(100);
+            let now = crate::telemetry::now_ms();
+            // A call that began a little before the window still counts for the time it ran into it.
+            let calls = store.activity_since(now - bucket_ms * buckets as i64 - 3_600_000)?;
+            Ok(json!(crate::activity::bucket(&calls, now, bucket_ms, buckets)))
+        }
+        Command::McpAction { name, action } => {
+            if !engine.cfg().mcp.servers.contains_key(&name) {
+                bail!("no MCP server `{name}` is configured");
+            }
+            match action.as_str() {
+                "enable" | "disable" => engine.update_config(|cfg| {
+                    if let Some(s) = cfg.mcp.servers.get_mut(&name) {
+                        s.enabled = action == "enable";
+                    }
+                    Ok(())
+                })?,
+                "remove" => {
+                    crate::mcp::cancel_login(&name);
+                    engine.update_config(|cfg| {
+                        cfg.mcp.servers.remove(&name);
+                        Ok(())
+                    })?;
+                    crate::mcp::oauth::remove(&engine.paths, &name)?;
+                }
+                "refresh" => {
+                    if !engine.cfg().mcp.servers[&name].enabled {
+                        bail!("`{name}` is disabled");
+                    }
+                    crate::mcp::refresh_in_background(&engine.paths, engine.cfg(), &name);
+                }
+                "login" => crate::mcp::begin_login(&engine.paths, engine.cfg(), &name)?,
+                "logout" => {
+                    crate::mcp::logout(&engine.paths, &name).await?;
+                }
+                other => bail!("unknown MCP action {other:?} (expected enable, disable, refresh, login, logout or remove)"),
+            }
+            Ok(json!(crate::mcp::servers(&engine.paths, &engine.cfg())))
+        }
+        Command::McpAdd { name, server } => {
+            if engine.cfg().mcp.servers.contains_key(&name) {
+                bail!("there is already an MCP server `{name}`");
+            }
+            crate::mcp::validate(&name, &server)?;
+            engine.update_config(|cfg| {
+                cfg.mcp.servers.insert(name.clone(), server);
+                Ok(())
+            })?;
+            Ok(json!(crate::mcp::servers(&engine.paths, &engine.cfg())))
         }
         Command::SessionCreate { cwd, title, model } => {
             let session = engine.create_chat_session(&cwd, title, model)?;

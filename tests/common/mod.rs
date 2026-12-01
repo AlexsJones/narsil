@@ -325,6 +325,22 @@ impl Narsil {
 
     /// Run the daemon in the foreground as a child of the test, as a program that stays
     /// open after starting it would have it.
+    /// Send the running daemon one command of its protocol (`{"op": ...}`) and
+    /// return its answer, or the error it gave.
+    pub fn request(&self, cmd: serde_json::Value) -> Result<serde_json::Value, String> {
+        use std::io::{BufRead, BufReader, Write};
+        let mut stream = std::os::unix::net::UnixStream::connect(self.runtime.join("narsil.sock")).expect("the daemon's socket");
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        writeln!(stream, "{}", serde_json::json!({ "id": 1, "cmd": cmd })).unwrap();
+        for line in BufReader::new(stream).lines() {
+            let msg: serde_json::Value = serde_json::from_str(&line.expect("an answer from the daemon")).unwrap();
+            if let Some(reply) = msg.get("reply").filter(|r| r["id"] == 1) {
+                return if reply["ok"] == true { Ok(reply["data"].clone()) } else { Err(reply["error"].as_str().unwrap_or_default().to_string()) };
+            }
+        }
+        panic!("the daemon closed the connection without answering");
+    }
+
     pub fn spawn_daemon(&self) -> std::process::Child {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.base.join("daemon.out")).unwrap();
         self.command(&self.base, &["daemon"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().expect("starting the daemon")

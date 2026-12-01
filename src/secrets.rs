@@ -48,14 +48,14 @@ const FOLDERS: [&str; 4] = [".gnupg/private-keys-v1.d", ".password-store", ".loc
 /// What in `~/.ssh` is not a private key.
 const SSH_OPEN: [&str; 5] = ["config", "known_hosts", "known_hosts.old", "authorized_keys", "environment"];
 
-/// Where narsil keeps its own API keys.
+/// Where narsil keeps its own API keys (MCP sign-ins are kept beside it, in mcp-auth.json).
 fn own_credentials() -> PathBuf {
     crate::config::Paths::resolve().credentials_file()
 }
 
 /// Whether a path, as written, is a credential store.
 fn is_store_as_written(path: &Path) -> bool {
-    if path == own_credentials() {
+    if path == own_credentials() || path == crate::mcp::oauth::file(&crate::config::Paths::resolve()) {
         return true;
     }
     let Ok(rel) = path.strip_prefix(home()) else { return false };
@@ -210,6 +210,7 @@ mod tests {
             assert!(is_store(&h.join(path)), "{path} is a credential store");
         }
         assert!(is_store(&own_credentials()), "narsil's own keys");
+        assert!(is_store(&crate::mcp::oauth::file(&crate::config::Paths::resolve())), "its MCP sign-ins");
         assert!(is_store(&h.join("Code/../.git-credentials")), "however the path is written");
         for path in [".gitconfig", ".ssh/config", ".ssh/known_hosts", ".ssh/id_ed25519.pub", ".ssh", ".aws/config", ".zshrc", "Code/project/.git-credentials-notes.md", "notes/credentials.md"] {
             assert!(!is_store(&h.join(path)), "{path} is not");

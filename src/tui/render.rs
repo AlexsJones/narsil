@@ -14,35 +14,29 @@ use crate::util::{first_line, fmt_duration, now};
 pub const VAULT: Color = Color::Indexed(141);
 pub const VAULT_MARK: &str = "◈";
 
-static VAULT_ROOT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+/// The vault as configured and as resolved on disk (on macOS /var is
+/// /private/var, and the vault may be a link); empty when there is none.
+static VAULT_ROOT: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
 
 /// Tell the renderer where the vault is (empty: there is none), so that file
 /// tools and commands that reach into it are marked like the vault tools.
 pub fn set_vault(root: &str) {
-    *VAULT_ROOT.write().unwrap_or_else(|e| e.into_inner()) = root.trim_end_matches('/').to_string();
+    let root = root.trim_end_matches('/').to_string();
+    let real = if root.is_empty() {
+        String::new()
+    } else {
+        std::fs::canonicalize(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+    };
+    let real = if real == root { String::new() } else { real };
+    *VAULT_ROOT.write().unwrap_or_else(|e| e.into_inner()) = (root, real);
 }
 
-/// Whether a tool call reads or writes the user's Obsidian vault.
+/// Whether a tool call reads or writes the user's Obsidian vault, by either
+/// form of its path.
 fn touches_vault(name: &str, input: &Value, cwd: &str) -> bool {
-    if name.starts_with("vault_") {
-        return true;
-    }
-    let root = VAULT_ROOT.read().unwrap_or_else(|e| e.into_inner());
-    if root.is_empty() {
-        return false;
-    }
-    let text = |key: &str| input.get(key).and_then(Value::as_str);
-    let inside = |path: &str| {
-        let path = crate::util::expand_tilde(path);
-        let full = if path.is_absolute() { path } else { std::path::Path::new(cwd).join(path) };
-        // `../Vault/x` from a folder beside the vault is in the vault.
-        crate::obsidian::lexical(&full).starts_with(root.as_str())
-    };
-    match name {
-        "bash" => text("command").is_some_and(|c| c.contains(root.as_str())) || inside(text("cwd").unwrap_or(".")),
-        "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep" => inside(text("path").unwrap_or(".")),
-        _ => false,
-    }
+    let roots = VAULT_ROOT.read().unwrap_or_else(|e| e.into_inner());
+    crate::obsidian::call_reaches(&roots.0, name, input, cwd)
+        || (!roots.1.is_empty() && crate::obsidian::call_reaches(&roots.1, name, input, cwd))
 }
 
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -563,6 +557,19 @@ mod tests {
         assert!(!tool("read_file", json!({ "path": "/home/me/Vault2/Me.md" })).1, "a folder that only starts the same is not the vault");
         assert!(!tool("read_file", json!({ "path": "src/main.rs" })).1);
         assert!(!tool("memory_save", json!({ "title": "t", "body": "b" })).1, "narsil's own memory is not the user's notes");
+
+        // A vault reached by a link is the vault by either name (on macOS
+        // /var/folders is /private/var/folders, and tools see the latter).
+        let base = std::env::temp_dir().join(format!("narsil-vault-link-test-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        let link = base.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(base.join("real"), &link).unwrap();
+        set_vault(&link.to_string_lossy());
+        let real = std::fs::canonicalize(base.join("real")).unwrap().join("Me.md");
+        assert!(tool("read_file", json!({ "path": real.to_string_lossy() })).1, "the resolved path is the vault too");
+        assert!(tool("read_file", json!({ "path": link.join("Me.md").to_string_lossy() })).1);
+        let _ = std::fs::remove_dir_all(&base);
         set_vault("");
 
         let mut note = Entry::new(Item::Note { text: "Obsidian: notes of the user's that may bear on this: Me.md".into() });

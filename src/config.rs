@@ -116,6 +116,51 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     pub keys: KeysConfig,
     pub llmfit: LlmfitConfig,
+    pub mcp: McpConfig,
+}
+
+/// MCP (Model Context Protocol) servers whose tools are offered to sessions.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// One MCP server: remote (`url`, Streamable HTTP) or local (`command`, stdio).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub enabled: bool,
+    /// Streamable HTTP endpoint, e.g. https://mcp.notion.com/mcp.
+    pub url: String,
+    /// Program to start for a stdio server, with its arguments and environment.
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Extra HTTP headers for a remote server.
+    pub headers: BTreeMap<String, String>,
+    /// Environment variable holding a bearer token. Empty: OAuth (`narsil mcp login`) when the server asks for it.
+    pub bearer_env: String,
+    /// Offer only these of the server's tools. Empty: all of them.
+    pub tools: Vec<String>,
+    /// Seconds to wait for a tool call. 0: 300.
+    pub timeout_secs: u64,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        McpServerConfig {
+            enabled: true,
+            url: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            bearer_env: String::new(),
+            tools: Vec::new(),
+            timeout_secs: 0,
+        }
+    }
 }
 
 /// llmfit (https://github.com/AlexsJones/llmfit) knows which local models
@@ -830,6 +875,33 @@ pub fn render_config(c: &Config) -> String {
     s.push_str("# Empty: whichever of them are installed.\n");
     s.push_str(&format!("runtimes = [{}]\n\n", c.llmfit.runtimes.iter().map(|r| q(r)).collect::<Vec<_>>().join(", ")));
 
+    s.push_str("# MCP servers: their tools are offered to every session as mcp__<server>__<tool>.\n");
+    s.push_str("# A remote server has a `url` (Streamable HTTP); one that needs OAuth is signed in to with\n");
+    s.push_str("# `narsil mcp login <name>`. A local server has a `command` (stdio). `narsil mcp add notion`\n");
+    s.push_str("# adds Notion's hosted server. See docs/mcp.md.\n");
+    for (name, m) in &c.mcp.servers {
+        s.push_str(&format!("[mcp.servers.{}]\n", toml_key(name)));
+        s.push_str(&format!("enabled = {}\n", m.enabled));
+        if !m.url.is_empty() || m.command.is_empty() {
+            s.push_str(&format!("url = {}\n", q(&m.url)));
+            s.push_str("# Environment variable with a bearer token. Empty: OAuth when the server asks for it.\n");
+            s.push_str(&format!("bearer_env = {}\n", q(&m.bearer_env)));
+            s.push_str(&format!("headers = {}\n", qmap(&m.headers)));
+        }
+        if !m.command.is_empty() {
+            s.push_str(&format!("command = {}\n", q(&m.command)));
+            s.push_str(&format!("args = {}\n", qlist(&m.args)));
+            s.push_str(&format!("env = {}\n", qmap(&m.env)));
+        }
+        s.push_str("# Offer only these of its tools (their names as the server gives them). Empty: all.\n");
+        s.push_str(&format!("tools = {}\n", qlist(&m.tools)));
+        s.push_str("# Seconds to wait for a tool call. 0: 300.\n");
+        s.push_str(&format!("timeout_secs = {}\n\n", m.timeout_secs));
+    }
+    if c.mcp.servers.is_empty() {
+        s.push('\n');
+    }
+
     s.push_str("[keys]\n");
     s.push_str("# Key bindings in the TUI. A binding is modifiers (ctrl, alt, shift) and a key joined by +,\n");
     s.push_str("# such as \"ctrl+t\", \"alt+right\" or \"f1\"; several for one action are separated by spaces.\n");
@@ -932,6 +1004,11 @@ mod tests {
         c.providers.insert("claude".into(), ProviderConfig { kind: "anthropic".into(), ..Default::default() });
         c.shell.env.insert("FOO".into(), "bar baz".into());
         c.goals.max_hours = 7.5;
+        c.mcp.servers.insert("notion".into(), McpServerConfig { url: "https://mcp.notion.com/mcp".into(), ..Default::default() });
+        c.mcp.servers.insert(
+            "files".into(),
+            McpServerConfig { command: "npx".into(), args: vec!["-y".into(), "server".into()], tools: vec!["read".into()], ..Default::default() },
+        );
 
         let text = render_config(&c);
         let back: Config = toml::from_str(&text).expect("rendered config parses");
@@ -941,6 +1018,7 @@ mod tests {
         assert_eq!(back.shell.env["FOO"], "bar baz");
         assert_eq!(back.goals.max_hours, 7.5);
         assert_eq!(back.permissions.allow, c.permissions.allow);
+        assert_eq!(back.mcp.servers, c.mcp.servers);
     }
 
     #[test]

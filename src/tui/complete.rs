@@ -49,6 +49,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/logs", "[errors]", "the log, filtered, in a window"),
     cmd("/keys", "", "the key bindings in force"),
     cmd("/vault", "", "the Obsidian vault: its connection and settings"),
+    cmd("/mcp", "", "MCP servers: add, sign in, switch on and off"),
     cmd("/help", "", "keys and commands"),
     cmd("/quit", "", "leave; work continues"),
 ];

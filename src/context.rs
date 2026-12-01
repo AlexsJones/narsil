@@ -216,6 +216,14 @@ pub fn build_system_prompt(cfg: &Config, paths: &Paths, store: &Store, session: 
         s.push('\n');
     }
 
+    let servers = crate::mcp::instructions(cfg);
+    if !servers.is_empty() {
+        s.push_str("\n# MCP servers\nWhat these servers said about using their tools (named `mcp__<server>__<tool>`):\n");
+        for (server, text) in &servers {
+            s.push_str(&format!("\n## {server}\n{}\n", text.trim()));
+        }
+    }
+
     // Durable memory: newest first, bodies until the budget is spent, then titles.
     // Read from the notes first, so an edit made a moment ago in an editor counts.
     memory::refresh(store, cfg, paths);
