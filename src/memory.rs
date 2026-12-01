@@ -473,11 +473,11 @@ pub fn save_learned(store: &Store, cfg: &Config, paths: &Paths, project: &str, f
 }
 
 /// Words too common to say what a request is about.
-const COMMON: [&str; 48] = [
-    "about", "after", "again", "also", "because", "before", "being", "build", "could", "create", "does", "done", "each", "from",
-    "have", "here", "into", "just", "know", "like", "local", "make", "more", "much", "need", "only", "other", "over", "please",
-    "should", "show", "some", "such", "than", "that", "their", "them", "then", "there", "these", "they", "this", "what", "when",
-    "where", "which", "with", "would",
+const COMMON: [&str; 58] = [
+    "about", "after", "again", "also", "because", "been", "before", "being", "build", "change", "could", "create", "does", "done", "each",
+    "examples", "from", "have", "having", "here", "into", "just", "know", "less", "like", "local", "make", "more", "much", "need", "only",
+    "other", "over", "overs", "please", "should", "show", "some", "such", "term", "than", "that", "their", "them", "then", "there", "these",
+    "they", "this", "time", "what", "when", "where", "which", "with", "work", "worth", "would",
 ];
 
 /// The words of a piece of text that say what it is about: lower case, four

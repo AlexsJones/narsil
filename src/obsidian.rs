@@ -636,9 +636,10 @@ impl Vault {
 
     /// The user's notes that bear on a piece of text, best first, by path: for
     /// naming to the agent when a request arrives. A word counts for more the
-    /// fewer notes have it, and for more in a note's name than in its text;
-    /// a note is named when it shares something with the request that most
-    /// of the vault does not.
+    /// fewer notes have it — in fact as the square of its rarity, so one truly
+    /// rare word outranks several that are only mildly so — and for more in a
+    /// note's name than in its text; a note is named when it shares something
+    /// with the request that most of the vault does not.
     pub fn lookup(&self, text: &str, limit: usize) -> Vec<String> {
         let terms = crate::memory::subject_terms(text);
         if terms.is_empty() {
@@ -663,11 +664,16 @@ impl Vault {
                 if with == 0 { 0.0 } else { (total / with as f64).ln() }
             })
             .collect();
-        let enough = 0.85 * total.ln();
+        // A note is scored on the squares of its matched rarities: one truly
+        // distinctive word then outranks several that are only mildly rare, so
+        // a note full of near-common words cannot top one that shares a few
+        // rare ones. Squaring the threshold too keeps the bar "a single
+        // distinctive word names the note" exactly where it was.
+        let enough = (0.85 * total.ln()).powi(2);
         let mut found: Vec<(f64, std::time::SystemTime, String)> = seen
             .into_iter()
             .filter_map(|(path, modified, has)| {
-                let score: f64 = has.iter().zip(&rarity).map(|((name, body), r)| if *name { 3.0 * r } else if *body { *r } else { 0.0 }).sum();
+                let score: f64 = has.iter().zip(&rarity).map(|((name, body), r)| if *name { 3.0 * r * r } else if *body { *r * *r } else { 0.0 }).sum();
                 (score >= enough).then_some((score, modified, path))
             })
             .collect();
@@ -1209,6 +1215,23 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         v.write("Recipes/Soup.md", "Leeks, potatoes and a pinch of saffron.\n");
         assert_eq!(vault.lookup("where did I use saffron", 5), vec!["Recipes/Soup.md"]);
+    }
+
+    #[test]
+    fn a_note_full_of_near_common_words_does_not_beat_one_sharing_rare_ones() {
+        // The false positive this guards against: a meeting note dense with
+        // near-common words ("focus", "flexible", "changes", "travel") once
+        // outranked the note that actually shared the request's rare words
+        // ("handovers", "kids", "school"). The near-common words are planted in
+        // several notes so they score low, and the distinctive note must win.
+        let v = TempVault::new("falsepositive");
+        v.write("People/Nick Jones.md", "Engineering focus: how to keep people focused. Flexible abstractions that support changes in direction. Lots of work and travel and time.\n");
+        for i in 0..4 {
+            v.write(&format!("Notes/Note {i}.md"), "Generic filler: focus, flexible, changes in direction, work, travel and time.\n");
+        }
+        v.write("Personal/Co-parenting.md", "Handovers of the kids via school.\n");
+        let found = v.0.lookup("flexible changes in work for less travel, handovers of kids via school", 5);
+        assert_eq!(found.first().map(String::as_str), Some("Personal/Co-parenting.md"), "the note sharing the rare words comes first:\n{found:#?}");
     }
 
     #[test]
