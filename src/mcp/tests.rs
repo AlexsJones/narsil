@@ -213,8 +213,8 @@ fn approval_form() -> Value {
             "requestedSchema": { "type": "object", "properties": { "approval_choice": {
                 "type": "string",
                 "title": "Approve this action?",
-                "enum": ["ALLOW_ONCE", "ALLOW_SERVER_ALWAYS", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
-                "enumNames": ["Allow once", "Always allow Gmail", "Always allow sending", "Deny"]
+                "enum": ["ALLOW_ONCE", "ALLOW_AUDIENCE_ALWAYS", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+                "enumNames": ["Allow once", "Always allow for bob@example.com", "Always allow sending", "Deny"]
             }}, "required": ["approval_choice"] }
         }
     })
@@ -322,7 +322,7 @@ async fn a_stopped_run_ends_the_call_as_interrupted() {
 fn approval_answers_map_onto_the_forms_choices() {
     let form = Form::parse(&approval_form()["params"]).expect("Google's form is understood");
     assert!(form.is_approval());
-    assert_eq!(form.choices[1], Choice { value: "ALLOW_SERVER_ALWAYS".into(), label: "Always allow Gmail".into() });
+    assert_eq!(form.choices[1], Choice { value: "ALLOW_AUDIENCE_ALWAYS".into(), label: "Always allow for bob@example.com".into() });
     use crate::engine::Decision::*;
     assert_eq!(answer(&form, Allow), Reply::Allow("ALLOW_ONCE".into()));
     assert_eq!(answer(&form, Always), Reply::Allow("ALLOW_TOOL_ALWAYS".into()));
@@ -551,6 +551,16 @@ fn tool_specs_come_from_the_catalog_and_follow_the_allowlist() {
     assert_eq!(mine[0].schema["type"], "object", "a schema without a type is given one");
     assert!(!needs_approval(&cfg, "mcp__zz-test-catalog__b"), "read-only tools run without asking");
     assert!(needs_approval(&cfg, "mcp__zz-test-catalog__a"), "a tool not offered is not trusted");
+    // A tool that changes things is asked about, unless the server asks itself.
+    cfg.mcp.servers.get_mut("zz-test-catalog").unwrap().tools = vec!["b".into(), "w".into()];
+    with_catalog(|c| c.get_mut("zz-test-catalog").unwrap().tools.push(tool("w", false)));
+    assert!(needs_approval(&cfg, "mcp__zz-test-catalog__w"));
+    cfg.mcp.servers.get_mut("zz-test-catalog").unwrap().server_approves = true;
+    assert!(!needs_approval(&cfg, "mcp__zz-test-catalog__w"), "the server asks; narsil does not ask first");
+    assert!(needs_approval(&cfg, "mcp__zz-test-catalog__a"), "a tool not offered is still not trusted");
+    cfg.mcp.servers.get_mut("zz-test-catalog").unwrap().server_approves = false;
+    assert!(preset("gmail").unwrap().server_approves && !preset("notion").unwrap().server_approves);
+    cfg.mcp.servers.get_mut("zz-test-catalog").unwrap().tools = vec!["b".into()];
     assert!(instructions(&cfg).contains(&("zz-test-catalog".to_string(), "Search first.".to_string())));
 
     // A changed url makes the cache stale.

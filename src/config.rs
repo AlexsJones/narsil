@@ -147,6 +147,10 @@ pub struct McpServerConfig {
     pub tools: Vec<String>,
     /// Seconds to wait for a tool call. 0: 300.
     pub timeout_secs: u64,
+    /// The server asks the user itself before anything it judges needs it
+    /// (as Google's Workspace servers do), so in `ask` mode narsil does not
+    /// ask first as well.
+    pub server_approves: bool,
 }
 
 impl Default for McpServerConfig {
@@ -162,6 +166,7 @@ impl Default for McpServerConfig {
             scopes: Vec::new(),
             tools: Vec::new(),
             timeout_secs: 0,
+            server_approves: false,
         }
     }
 }
@@ -896,6 +901,10 @@ pub fn render_config(c: &Config) -> String {
                 s.push_str("# OAuth scopes asked for when signing in. Empty: what the server asks for.\n");
                 s.push_str(&format!("scopes = {}\n", qlist(&m.scopes)));
             }
+            if m.server_approves {
+                s.push_str("# The server asks you itself before anything risky, so narsil does not ask first in `ask` mode.\n");
+                s.push_str("server_approves = true\n");
+            }
         }
         if !m.command.is_empty() {
             s.push_str(&format!("command = {}\n", q(&m.command)));
@@ -1016,7 +1025,12 @@ mod tests {
         c.mcp.servers.insert("notion".into(), McpServerConfig { url: "https://mcp.notion.com/mcp".into(), ..Default::default() });
         c.mcp.servers.insert(
             "gmail".into(),
-            McpServerConfig { url: "https://gmailmcp.googleapis.com/mcp/v1".into(), scopes: vec!["a".into(), "b c".into()], ..Default::default() },
+            McpServerConfig {
+                url: "https://gmailmcp.googleapis.com/mcp/v1".into(),
+                scopes: vec!["a".into(), "b c".into()],
+                server_approves: true,
+                ..Default::default()
+            },
         );
         c.mcp.servers.insert(
             "files".into(),

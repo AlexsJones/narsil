@@ -660,7 +660,7 @@ async fn cmd_run(paths: &Paths, a: RunArgs) -> Result<()> {
                     eprintln!("{who}  {} {}{more}", if is_error { "!" } else { "=" }, first_line(&output, 160));
                 }
             }
-            Event::Approval { id, tool, summary } => {
+            Event::Approval { id, tool, summary, asked_by } => {
                 let decision = if std::io::stdin().is_terminal() {
                     if pretty {
                         before_step!();
@@ -685,7 +685,13 @@ async fn cmd_run(paths: &Paths, a: RunArgs) -> Result<()> {
                         _ => "deny",
                     }
                 } else {
-                    eprintln!("{who}{tool} needs approval and there is no terminal to ask on; denied (use --auto)");
+                    match asked_by {
+                        // --auto only waives narsil's own checks; a server's question is the user's to answer.
+                        Some(server) => eprintln!(
+                            "{who}{server} asks for your approval of {tool} and there is no terminal to ask on; refused (--auto does not answer a server's own questions)"
+                        ),
+                        None => eprintln!("{who}{tool} needs approval and there is no terminal to ask on; denied (use --auto)"),
+                    }
                     "deny"
                 };
                 let _ = conn.call(Command::Approve { id, decision: decision.into() }).await;

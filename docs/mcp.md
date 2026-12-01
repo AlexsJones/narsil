@@ -60,8 +60,11 @@ ordinary approval: what Google says it is about to do, then `y` to allow it once
 tool through from now on (Google remembers this, not narsil), and `n` to refuse. A refusal tells the
 agent not to find another way round. These questions are asked whatever the permission mode,
 `--auto` included, because they are Google's and not narsil's; with no terminal to ask on, the
-answer is no. In `ask` mode a tool that changes something is approved twice, once by narsil's own
-prompt and once by Google's.
+answer is no. `narsil mcp add gmail` sets `server_approves`, so in `ask` mode narsil does not ask
+first as well: Google decides what needs your say, as its guide to these servers recommends. Its
+own judgement lets your drafts, labels and the like through unasked; trashing is asked every time.
+Set `server_approves = false` to have narsil ask about every call that is not read-only too. The
+`/mcp/v1self` endpoint asks nothing, so do not set it for that one.
 
 ## Managing servers
 
@@ -151,6 +154,7 @@ timeout_secs = 60
 | `tools` | offer only these of its tools, by the names the server gives them; empty means all |
 | `timeout_secs` | how long to wait for one tool call; `0` means 300 |
 | `scopes` | the OAuth scopes to ask for when signing in; empty means what the server publishes |
+| `server_approves` | the server asks you itself before anything that needs it, so narsil does not ask first in `ask` mode (default `false`; `true` for `mcp add gmail`) |
 
 A server has a `url` or a `command`, not both.
 
@@ -185,7 +189,8 @@ told to treat what it holds as a secret ([Credentials](configuration.md#credenti
   loses what was kept until it is reached again.
 - **Approval follows the server's own hints.** In `ask` mode, a tool the server marks read-only
   (`readOnlyHint`) runs without asking, like `read_file`; every other call waits for `y`, `a` or
-  `n`, with its arguments shown. Goals use `goal_mode`, as for every tool.
+  `n`, with its arguments shown, unless the server is set to `server_approves`. Goals use
+  `goal_mode`, as for every tool.
 - **Results as text.** Text comes through as it is, an embedded text resource as its text, a link
   as its name and uri, and structured content as JSON when there is no text. Images and other
   binary parts are named and left out. A result is cut to `[context] tool_output_limit` like any

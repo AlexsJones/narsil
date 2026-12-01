@@ -195,6 +195,8 @@ fn a_servers_approval_is_asked_even_in_auto_mode_and_no_means_stop() {
     let send = &s.calls_to("mcp__mail__send")[0];
     assert!(send.failed, "{send:?}");
     assert!(send.result.contains("Action canceled") && send.result.contains("Do not try to do it another way"), "{send:?}");
+    // The refusal names the server and does not send the user to --auto, which is already on.
+    assert!(s.said.contains("mail asks for your approval of mcp__mail__send") && s.said.contains("--auto does not answer"), "{}", s.said);
 
     let asked = std::fs::read_to_string(narsil.home().parent().unwrap().join("mcp/approving.log")).unwrap();
     let calls: Vec<&str> = asked.lines().filter(|l| l.contains(r#""method":"tools/call""#)).collect();

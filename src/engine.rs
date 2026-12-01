@@ -1029,18 +1029,19 @@ impl Engine {
     }
 
     async fn ask_approval(&self, session: &Session, call: &ToolCall, cancel: &CancellationToken) -> Option<Decision> {
-        self.ask(session, call, tools::describe_call(&call.name, &call.input), cancel).await
+        self.ask(session, call, tools::describe_call(&call.name, &call.input), None, cancel).await
     }
 
     /// Put a question about a call that is already running to the user, as
     /// an approval with this summary. It is asked whatever the permission
     /// mode, because it is not narsil's to waive: an MCP server wants the
-    /// user's say before it acts. None when the run is stopped first.
-    pub async fn ask_during(&self, session: &Session, call: &ToolCall, summary: String, cancel: &CancellationToken) -> Option<Decision> {
-        self.ask(session, call, summary, cancel).await
+    /// user's say before it acts. `server` is the one asking. None when the
+    /// run is stopped first.
+    pub async fn ask_during(&self, session: &Session, call: &ToolCall, server: &str, summary: String, cancel: &CancellationToken) -> Option<Decision> {
+        self.ask(session, call, summary, Some(server.to_string()), cancel).await
     }
 
-    async fn ask(&self, session: &Session, call: &ToolCall, summary: String, cancel: &CancellationToken) -> Option<Decision> {
+    async fn ask(&self, session: &Session, call: &ToolCall, summary: String, asked_by: Option<String>, cancel: &CancellationToken) -> Option<Decision> {
         let id = new_id();
         let (tx, rx) = oneshot::channel();
         let info = ApprovalInfo {
@@ -1049,12 +1050,13 @@ impl Engine {
             agent: session.agent_name.clone(),
             tool: call.name.clone(),
             summary,
+            asked_by,
         };
         self.approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id.clone(),
             PendingApproval { info: info.clone(), root: session.root_id.clone(), tx },
         );
-        self.emit(session, Event::Approval { id: id.clone(), tool: info.tool, summary: info.summary });
+        self.emit(session, Event::Approval { id: id.clone(), tool: info.tool, summary: info.summary, asked_by: info.asked_by });
         // Time spent waiting for a person is its own span, so it is not mistaken for slow work.
         let waiting = tracing::info_span!("approval_wait", what = %call.name, asked_in = call.message_id, decision = Empty);
         let decision = tokio::select! {

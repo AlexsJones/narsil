@@ -73,6 +73,7 @@ impl McpView {
             (Some(_), _) => "enter add · esc leave it",
             (None, None) => "↑↓ · enter add a server · esc close",
             (None, Some(s)) if matches!(s.state, State::SigningIn(_)) => "enter open the sign-in page again · s cancel · ↑↓ · esc close",
+            (None, Some(s)) if wants_sign_in(s) => "enter sign in · space on/off · r refresh · s sign out · x remove · a add · esc",
             (None, Some(s)) if s.oauth => "enter connect · space on/off · r refresh · l sign in · s sign out · x remove · a add · esc",
             (None, Some(_)) => "enter connect · space on/off · r refresh · x remove · a add · esc close",
         }
@@ -189,6 +190,7 @@ impl McpView {
                     State::SigningIn(_) => Act::Nothing,
                     State::Disabled => act("enable"),
                     State::NeedsLogin if server.oauth => act("login"),
+                    _ if wants_sign_in(&server) => act("login"),
                     _ => act("refresh"),
                 };
             }
@@ -202,6 +204,12 @@ impl McpView {
         self.typing = Some(String::new());
         self.said.clear();
     }
+}
+
+/// Whether the obvious next step for a server that answers is signing in:
+/// Google's list their tools to anyone, so they look connected before it.
+fn wants_sign_in(s: &ServerInfo) -> bool {
+    s.oauth && s.signed_in.is_none() && crate::mcp::wants_own_client(&McpServerConfig { url: s.target.clone(), ..Default::default() })
 }
 
 /// How a server stands, in a few words: its state, its sign-in, its tools.
@@ -302,6 +310,23 @@ mod tests {
         press(&mut v, KeyCode::Down);
         assert_eq!(press(&mut v, KeyCode::Char('x')), Act::Nothing, "another key in between starts over");
         assert_eq!(press(&mut v, KeyCode::Esc), Act::Close);
+    }
+
+    #[test]
+    fn enter_signs_in_a_google_server_that_answers_but_is_not_signed_in() {
+        let mut v = McpView::new();
+        // Google lists its tools to anyone, so it is connected before it is signed in.
+        let mut g = server("gmail", State::Ready, true);
+        g.target = "https://gmailmcp.googleapis.com/mcp/v1".into();
+        v.set(vec![g]);
+        assert!(v.hint().contains("enter sign in"), "{:?}", v.hint());
+        assert_eq!(press(&mut v, KeyCode::Enter), Act::Do { name: "gmail".into(), action: "login" });
+        // The same server, signed in, connects instead of signing in again.
+        let mut g = server("gmail", State::Ready, true);
+        g.target = "https://gmailmcp.googleapis.com/mcp/v1".into();
+        g.signed_in = Some("you@gmail.com".into());
+        v.set(vec![g]);
+        assert_eq!(press(&mut v, KeyCode::Enter), Act::Do { name: "gmail".into(), action: "refresh" });
     }
 
     #[test]

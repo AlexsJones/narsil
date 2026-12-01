@@ -98,7 +98,15 @@ pub enum Event {
     ToolEnd { id: String, is_error: bool, output: String },
     RunState { state: String },
     Usage { context_tokens: i64, input_tokens: i64, output_tokens: i64 },
-    Approval { id: String, tool: String, summary: String },
+    Approval {
+        id: String,
+        tool: String,
+        summary: String,
+        /// The MCP server asking, when the question is a server's own and
+        /// not narsil's permission check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<String>,
+    },
     ApprovalDone { id: String },
     Notice { level: String, text: String },
     Goal { goal: Goal },
@@ -128,6 +136,9 @@ pub struct ApprovalInfo {
     pub agent: Option<String>,
     pub tool: String,
     pub summary: String,
+    /// The MCP server asking, when the question is a server's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<String>,
 }
 
 #[cfg(test)]

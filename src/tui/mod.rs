@@ -1611,8 +1611,8 @@ impl App {
                 }
                 self.refresh_meter();
             }
-            Event::Approval { id, tool, summary } => {
-                self.approvals.push_back(ApprovalInfo { id, session: env.session, agent: env.agent, tool, summary });
+            Event::Approval { id, tool, summary, asked_by } => {
+                self.approvals.push_back(ApprovalInfo { id, session: env.session, agent: env.agent, tool, summary, asked_by });
             }
             Event::ApprovalDone { id } => self.approvals.retain(|a| a.id != id),
             // Work is announced to everyone, not per session; see the top of this function.
@@ -1673,13 +1673,13 @@ impl App {
                     false
                 })
             }
-            Event::Approval { id, tool, summary } => {
+            Event::Approval { id, tool, summary, asked_by } => {
                 let waiting = format!("waiting for your approval: {tool}");
                 self.agent_touch(&from, |a| {
                     a.activity = waiting;
                     true
                 });
-                self.approvals.push_back(ApprovalInfo { id, session: env.session, agent: env.agent, tool, summary });
+                self.approvals.push_back(ApprovalInfo { id, session: env.session, agent: env.agent, tool, summary, asked_by });
             }
             Event::ApprovalDone { id } => self.approvals.retain(|a| a.id != id),
             Event::Notice { level, text } => {

@@ -669,7 +669,7 @@ async fn mcp_call(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
     let ask = |form: crate::mcp::Form| -> futures_util::future::BoxFuture<'_, Option<crate::mcp::Reply>> {
         let server = &server;
         Box::pin(async move {
-            let decision = ctx.engine.ask_during(ctx.session, ctx.call, crate::mcp::question(server, &form), ctx.cancel).await?;
+            let decision = ctx.engine.ask_during(ctx.session, ctx.call, server, crate::mcp::question(server, &form), ctx.cancel).await?;
             Some(crate::mcp::answer(&form, decision))
         })
     };

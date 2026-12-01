@@ -245,9 +245,10 @@ pub fn lookup(cfg: &Config, name: &str) -> Option<(String, Tool)> {
 }
 
 /// Whether a call needs approval in `ask` mode: anything the server does not
-/// mark read-only.
+/// mark read-only, unless the server is one that asks the user itself
+/// (`server_approves`).
 pub fn needs_approval(cfg: &Config, name: &str) -> bool {
-    lookup(cfg, name).is_none_or(|(_, t)| !t.read_only())
+    lookup(cfg, name).is_none_or(|(server, t)| !t.read_only() && !cfg.mcp.servers.get(&server).is_some_and(|s| s.server_approves))
 }
 
 /// Whether a server is signed in to with OAuth: a remote server given no
@@ -297,7 +298,14 @@ pub fn validate(name: &str, cfg: &McpServerConfig) -> Result<()> {
 pub fn preset(name: &str) -> Option<McpServerConfig> {
     match name {
         "notion" => Some(McpServerConfig { url: NOTION_URL.into(), ..Default::default() }),
-        "gmail" => Some(McpServerConfig { url: GMAIL_URL.into(), scopes: GMAIL_SCOPES.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
+        "gmail" => Some(McpServerConfig {
+            url: GMAIL_URL.into(),
+            scopes: GMAIL_SCOPES.iter().map(|s| s.to_string()).collect(),
+            // Google asks before sending, trashing and the like, and its
+            // guide says to leave that to the server rather than ask twice.
+            server_approves: true,
+            ..Default::default()
+        }),
         _ => None,
     }
 }
@@ -481,6 +489,13 @@ pub fn begin_login(paths: &Paths, cfg: Arc<Config>, server: &str) -> Result<()> 
     if !uses_oauth(scfg) {
         bail!("`{server}` is given its token by its configuration (bearer_env or an Authorization header), not by signing in");
     }
+    // Said here, before any browser: without a client of the user's own the sign-in can only fail.
+    if wants_own_client(scfg) && !oauth::grant(paths, server).is_some_and(|g| g.own_client && !g.client_id.is_empty()) {
+        bail!(
+            "Google registers no one, so `{server}` is first signed in to from a shell, with a Desktop app OAuth client you make \
+             in Google Cloud: narsil mcp login {server} --client-file <file> (see docs/mcp.md, \"Gmail\")"
+        );
+    }
     set_state(server, State::SigningIn(String::new()));
     let (paths, name, url, scopes, enabled) = (paths.clone(), server.to_string(), scfg.url.clone(), scfg.scopes.clone(), scfg.enabled);
     let id = NEXT_LOGIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -606,9 +621,11 @@ pub fn question(server: &str, form: &Form) -> String {
     out
 }
 
-/// The choice that matches the user's answer: once for yes, the narrowest
-/// standing permission for always (one tool rather than the whole server),
-/// and the form's own no, or declining when it has none.
+/// The choice that matches the user's answer: once for yes; for always, the
+/// standing permission for this tool when the server offers one, as that is
+/// what narsil's own `a` means (Google also offers narrower ones, for one
+/// recipient or owner, which narsil does not choose); and the form's own no,
+/// or declining when it has none.
 pub fn answer(form: &Form, decision: Decision) -> Reply {
     use client::{says_no, says_yes};
     let upper = |c: &Choice| c.value.to_ascii_uppercase();
