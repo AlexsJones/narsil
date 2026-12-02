@@ -9,6 +9,7 @@ mod keys;
 mod mcp;
 mod models;
 mod render;
+mod settings;
 mod theme;
 mod trace;
 mod vault;
@@ -75,6 +76,8 @@ enum Overlay {
     Mcp(mcp::McpView),
     /// The manual, searchable.
     Help(help::Help),
+    /// Every setting in config.toml, to change, put back to its default, and save.
+    Config(settings::ConfigView),
 }
 
 /// What can be given to a goal with no finish line: what is shown, and the action that gives it.
@@ -1063,6 +1066,44 @@ impl App {
     fn open_vault(&mut self) {
         self.overlay = Overlay::Vault(vault::VaultView::new(self.cfg.obsidian.clone(), crate::obsidian::known_vaults()));
         self.look_at_vault(true);
+    }
+
+    fn open_config(&mut self) {
+        // What is in the file now, not what this window read when it started.
+        if let Ok(cfg) = Config::load(&self.paths) {
+            self.cfg = cfg;
+        }
+        self.overlay = Overlay::Config(settings::ConfigView::new(&self.cfg));
+    }
+
+    /// Save what /config changed: in config.toml as it stands now, here, and in the daemon.
+    async fn keep_config(&mut self, changes: Vec<(Vec<String>, toml::Value)>) {
+        let made = Config::load(&self.paths)
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|cfg| settings::apply(&cfg, &changes))
+            .and_then(|cfg| cfg.save(&self.paths).map(|()| cfg).map_err(|e| format!("{e:#}")));
+        let cfg = match made {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                if let Overlay::Config(view) = &mut self.overlay {
+                    view.said = format!("not saved: {e}");
+                }
+                return;
+            }
+        };
+        crate::obsidian::set_wait(cfg.obsidian.timeout_secs);
+        theme::set(&cfg.tui.theme);
+        self.cfg = cfg;
+        self.vault_inside_said = false;
+        let reloaded = self.conn.call(Command::Reload).await;
+        if let Overlay::Config(view) = &mut self.overlay {
+            view.saved();
+            if let Err(e) = reloaded {
+                view.said = format!("saved to config.toml, but the daemon has not read it (/reload asks again): {e:#}");
+            }
+        }
+        self.check_vault();
+        self.dirty = true;
     }
 
     /// Keep the vault's settings as /vault left them: in config.toml, here, and in the daemon.
@@ -3012,6 +3053,7 @@ impl App {
             }
             "/keys" => self.want_keys = true,
             "/vault" => self.open_vault(),
+            "/config" => self.open_config(),
             "/mcp" => self.open_mcp(),
             "/theme" => {
                 let names = theme::names();
@@ -3320,6 +3362,16 @@ impl App {
 
     async fn overlay_key(&mut self, key: KeyEvent) {
         let code = key.code;
+        if let Overlay::Config(view) = &mut self.overlay {
+            // Letters are text while a setting is typed, so this window has its own keys.
+            match view.key(key) {
+                settings::Act::Nothing => {}
+                settings::Act::Close => self.overlay = Overlay::None,
+                settings::Act::Save(changes) => self.keep_config(changes).await,
+            }
+            self.dirty = true;
+            return;
+        }
         if let Overlay::Vault(view) = &mut self.overlay {
             // Letters are text while a setting is typed, so this window has its own keys.
             match view.key(key) {
@@ -3509,7 +3561,7 @@ impl App {
                 KeyCode::Enter => open_provider = data.all.get(*sel).map(|p| p.name.clone()),
                 _ => {}
             },
-            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) => {}
+            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) | Overlay::Config(_) => {}
             Overlay::Sessions { list, sel } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(list.len().saturating_sub(1)),
@@ -4768,6 +4820,67 @@ impl App {
         f.render_widget(Paragraph::new(shown).block(block), rect);
     }
 
+    /// The settings scroll above, and what is known of the one selected stays below them.
+    fn draw_config(&self, f: &mut Frame, area: Rect, view: &settings::ConfigView) {
+        let w = area.width.saturating_sub(6).clamp(20, 110).min(area.width);
+        let h = area.height.saturating_sub(4).max(5).min(area.height);
+        let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+        let block = UiBlock::bordered()
+            .border_style(Style::new().fg(Color::LightBlue))
+            .title(format!(" {} ", view.title()))
+            .title_bottom(format!(" {} ", view.hint()))
+            .padding(ratatui::widgets::Padding::new(1, 1, 1, 1));
+        let inner = block.inner(rect);
+        let width = inner.width as usize;
+        let clip = |text: &str, room: usize| -> String {
+            if text.chars().count() > room {
+                format!("{}…", text.chars().take(room.saturating_sub(1)).collect::<String>())
+            } else {
+                text.to_string()
+            }
+        };
+        let rows = view.lines();
+        let about = view.about();
+        // The rows keep at least a few lines; what is said about the selected one gets the rest.
+        let total = inner.height as usize;
+        let about_room = about.len().min(total.saturating_sub(4));
+        let room = total.saturating_sub(about_room + 1).max(1);
+        let offset = view.sel.saturating_sub(room.saturating_sub(1));
+        let mut shown: Vec<Line> = rows
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(room)
+            .map(|(i, l)| {
+                let text = clip(l, width.saturating_sub(1));
+                if i == view.sel {
+                    Line::styled(format!("{text:<width$}"), Style::new().bg(Color::LightBlue).fg(Color::Black))
+                } else if l.starts_with('*') {
+                    Line::styled(text, Style::new().fg(Color::Yellow))
+                } else {
+                    Line::raw(text)
+                }
+            })
+            .collect();
+        if rows.is_empty() {
+            shown.push(Line::styled("no setting matches", Style::new().fg(Color::DarkGray)));
+        }
+        while shown.len() < room {
+            shown.push(Line::raw(""));
+        }
+        shown.push(Line::raw(""));
+        for (n, line) in about.iter().take(about_room).enumerate() {
+            let text = clip(line, width);
+            shown.push(if n == 0 {
+                Line::styled(text, Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD))
+            } else {
+                Line::styled(text, Style::new().fg(Color::DarkGray))
+            });
+        }
+        f.render_widget(Clear, rect);
+        f.render_widget(Paragraph::new(shown).block(block), rect);
+    }
+
     fn draw_overlay(&self, f: &mut Frame, area: Rect) {
         if let Overlay::Themes { sel, before } = &self.overlay {
             return self.draw_themes(f, area, *sel, before);
@@ -4778,8 +4891,11 @@ impl App {
         if let Overlay::Help(view) = &self.overlay {
             return self.draw_help(f, area, view);
         }
+        if let Overlay::Config(view) = &self.overlay {
+            return self.draw_config(f, area, view);
+        }
         let (title, lines, sel, hint): (String, Vec<String>, Option<usize>, &str) = match &self.overlay {
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) => return,
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) => return,
             Overlay::Budget { sel, .. } => (
                 "this goal has no finish line: how long may it work?".into(),
                 BUDGETS.iter().map(|(shown, _)| shown.to_string()).collect(),

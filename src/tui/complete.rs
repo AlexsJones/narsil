@@ -42,6 +42,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/resume", "<session id>", "open a session by id"),
     cmd("/remember", "<text>", "save a global memory"),
     cmd("/reload", "", "re-read config.toml"),
+    cmd("/config", "", "edit config.toml: change, reset to defaults, save"),
     cmd("/files", "", "show or hide the file explorer"),
     cmd("/daemonrestart", "", "stop and start the daemon, and reconnect"),
     cmd("/forget", "<id>", "delete a memory"),

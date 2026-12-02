@@ -179,8 +179,19 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal <objective>` `/goals`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/vault` `/mcp` `/auto` `/ask` `/reload` `/daemonrestart`
-`/title <text>` `/help`.
+`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/auto` `/ask` `/reload`
+`/daemonrestart` `/title <text>` `/help`.
+
+`/config` lists every setting in `config.toml`, in the file's order, with the comment that says what
+it is for. Enter switches a true/false setting or starts typing a new value (a list as words and
+commas, or as TOML); what cannot be a setting is refused as it is typed. `d` puts the selected
+setting back to its default and `D`, pressed twice, puts them all back except the model and the
+providers and MCP servers you added. `u` and `U` undo changes not yet saved, `/` narrows the list,
+and `s` saves: the changes are written to `config.toml` as it stands then, and the daemon reads it
+at once. A `*` marks a change not yet saved, and esc with changes not saved asks again before it
+closes. Saving writes the file afresh, as `narsil setup` does, so comments of your own in it are
+not kept. The key bindings, `mouse` and `show_thinking` are read when the TUI starts, so they take
+effect in the next one.
 
 `/vault` shows how the Obsidian vault is reached and why it is away when it is, looks for it again,
 and changes its settings: see [Obsidian](obsidian.md#a-vault-on-a-network-drive).

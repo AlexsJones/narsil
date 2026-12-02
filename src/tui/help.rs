@@ -82,6 +82,7 @@ pub fn sections(keys: &KeyMap) -> Vec<Section> {
                 Row::new("/title <text>", "rename this session"),
                 Row::new("/theme [name]", "choose a colour theme (gruvbox, solarized, dracula, nord, tokyo-night, catppuccin, monokai, one-dark, amber, phosphor, or your terminal's own); it is kept"),
                 Row::new("/logs [errors]", "the daemon log in a window: e errors, w warnings, i info, a all; s this session or all; / find text; l wraps long lines or cuts them off"),
+                Row::new("/config", "every setting in config.toml with what it is for: enter changes one, d puts it back to its default, D all of them, u undoes, / finds, s saves and has the daemon read it"),
                 Row::new("/daemonrestart", "stop and start the daemon (after an update, say) and reconnect every tab"),
                 Row::new("/files", format!("the file explorer on the left ({}): the folder this session works in, with what narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey. With a vault connected, the lower half lists its notes: shift+up/down switches halves, / then typing searches them, enter opens a note", k(Action::Files))),
                 Row::new("/cleargoal", "clear the side panel: drop what is unfinished in this directory's plan (and cancel this session's goal); what was done stays on record"),
