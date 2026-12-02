@@ -261,7 +261,7 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
         Some("none") | Some("off") | Some("") => cfg.obsidian.vault.clear(),
         Some(path) => {
             let dir = crate::util::expand_tilde(path);
-            if !dir.is_dir() {
+            if !crate::obsidian::Vault::present(&dir) {
                 println!("note: {} is not there right now; saved anyway, and used once it appears", dir.display());
             }
             cfg.obsidian.vault = path.to_string();
@@ -342,9 +342,14 @@ fn passwordless_sudo() -> bool {
         .unwrap_or(false)
 }
 
-/// Sudo for the agent. Being in `wheel` lets the account use sudo at all; a
-/// passwordless rule is what lets an unattended run use it, since the agent
-/// has no terminal and nobody is there to type a password.
+/// One vault as the menu shows it. Asked through `Vault::present`, which gives
+/// a drive `[obsidian] timeout_secs` to answer: a vault on a mounted but out of
+/// reach NFS share would otherwise hold the menu on `is_dir` for ever.
+fn vault_choice(path: &std::path::Path) -> String {
+    let away = if crate::obsidian::Vault::present(path) { "" } else { "  (not reachable right now)" };
+    format!("{}{away}", path.display())
+}
+
 /// Offer the vaults Obsidian knows about. With one chosen, the agent can use
 /// the user's notes and narsil's memory notes live inside the vault.
 fn setup_obsidian(cfg: &mut Config) -> Result<()> {
@@ -354,10 +359,7 @@ fn setup_obsidian(cfg: &mut Config) -> Result<()> {
         vaults.insert(0, std::path::PathBuf::from(&current));
     }
     let mut items = vec!["No Obsidian integration (memory notes stay in narsil's own folder)".to_string()];
-    items.extend(vaults.iter().map(|v| {
-        let away = if v.is_dir() { "" } else { "  (not reachable right now)" };
-        format!("{}{away}", v.display())
-    }));
+    items.extend(vaults.iter().map(|v| vault_choice(v)));
     items.push("Another folder…".to_string());
     let default = vaults.iter().position(|v| v.to_string_lossy() == current).map(|i| i + 1).unwrap_or(0);
     println!(
@@ -376,6 +378,9 @@ fn setup_obsidian(cfg: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// Sudo for the agent. Being in `wheel` lets the account use sudo at all; a
+/// passwordless rule is what lets an unattended run use it, since the agent
+/// has no terminal and nobody is there to type a password.
 fn setup_privilege(cfg: &mut Config, paths: &Paths) -> Result<()> {
     let user = util::current_user();
     println!();
@@ -445,4 +450,21 @@ fn setup_privilege(cfg: &mut Config, paths: &Paths) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vault_menu_asks_the_drive_with_a_timeout_instead_of_statting_it() {
+        let dir = std::env::temp_dir().join(format!("narsil-setup-vaults-{}-{}", std::process::id(), util::new_id()));
+        let there = dir.join("there");
+        let away = dir.join("away");
+        std::fs::create_dir_all(there.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        assert_eq!(vault_choice(&there), there.display().to_string());
+        assert_eq!(vault_choice(&away), format!("{}  (not reachable right now)", away.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

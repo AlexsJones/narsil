@@ -132,8 +132,19 @@ pub struct HiddenObjective {
 /// The file a project's hidden-from-the-panel objectives are kept in, beside its notes.
 const HIDDEN_FILE: &str = ".narsil-hidden.json";
 
+/// Whether the folder can be touched right now. A vault's drive may be out of
+/// reach, and reading or writing a path on a hard NFS mount whose server is
+/// gone waits until it returns, which may be never.
+fn reachable(root: &Root) -> bool {
+    root.vault.as_ref().is_none_or(|v| Vault::present(v))
+}
+
 /// The objectives a project has hidden from the panel, surviving restarts.
 pub fn hidden_ids(root: &Root, project: &str) -> Vec<HiddenObjective> {
+    // Asked before the file, as `refresh` does: a drive out of reach is away, not empty.
+    if !reachable(root) {
+        return Vec::new();
+    }
     let path = root.dir.join(project_folder(project)).join(HIDDEN_FILE);
     std::fs::read_to_string(&path)
         .ok()
@@ -143,6 +154,9 @@ pub fn hidden_ids(root: &Root, project: &str) -> Vec<HiddenObjective> {
 
 /// Persist the objectives a project has hidden from the panel.
 pub fn save_hidden(root: &Root, project: &str, hidden: &[HiddenObjective]) -> Result<()> {
+    if !reachable(root) {
+        bail!("the work notes are on a drive that cannot be reached right now; nothing was written");
+    }
     let folder = root.dir.join(project_folder(project));
     std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
     let path = folder.join(HIDDEN_FILE);
@@ -1385,5 +1399,29 @@ mod tests {
         // And an empty list is written out and read back as empty.
         save_hidden(&r, PROJECT, &[]).unwrap();
         assert!(hidden_ids(&r, PROJECT).is_empty());
+    }
+
+    #[test]
+    fn hidden_work_is_not_read_or_written_while_the_vault_is_away() {
+        let mut s = Sandbox::new("hidden-away");
+        let mount = s.dir.join("mount");
+        let vault = mount.join("vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        s.cfg.obsidian.vault = vault.to_string_lossy().into_owned();
+        s.cfg.obsidian.memory_in_vault = true;
+        let r = root(&s.cfg, &s.paths);
+        save_hidden(&r, PROJECT, &[HiddenObjective { id: "w1".into(), goal: "g1".into() }]).unwrap();
+        assert_eq!(hidden_ids(&r, PROJECT).len(), 1, "read while the vault is there");
+        // The drive goes away and leaves an empty mount point, as an unmounted drive does.
+        let away = s.dir.join("vault-away");
+        std::fs::rename(&vault, &away).unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
+        assert!(hidden_ids(&r, PROJECT).is_empty(), "nothing is read from a drive out of reach");
+        assert!(save_hidden(&r, PROJECT, &[]).is_err(), "nothing is written into the mount point");
+        assert!(std::fs::read_dir(&vault).unwrap().next().is_none(), "the mount point is left alone");
+        // It returns: the hidden set is there again.
+        std::fs::remove_dir(&vault).unwrap();
+        std::fs::rename(&away, &vault).unwrap();
+        assert_eq!(hidden_ids(&r, PROJECT).len(), 1);
     }
 }
