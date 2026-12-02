@@ -1,6 +1,8 @@
 <h1 align="center">narsil</h1>
 
-<p align="center">Just enough harness. A daemon that runs your agents, and a terminal UI that attaches to it.</p>
+<p align="center"><b>Break it. It reforges.</b></p>
+
+<p align="center">A daemon that keeps your agents working through crashes, reboots and closed terminals, on any model, with every step on record.</p>
 
 ```sh
 brew install AlexsJones/narsil/narsil && narsil setup
@@ -23,8 +25,11 @@ brew install AlexsJones/narsil/narsil && narsil setup
   every request: calls, tokens, how much was cached. Checked against what five providers report.
 - **Any model, hosted or local.** Switch mid-task, including between providers. It will tell you
   which local model your machine can run an agent on.
-- **Just enough harness.** About 7,000 tokens of instructions and tools per call. On a first
-  [benchmark](docs/benchmark.md) it matched Claude Code for accuracy and speed with fewer tokens.
+- **More harness, less weight.** Pi leaves out subagents and plans; narsil ships both, with MCP
+  sign-in and unattended goals. Hermes runs on a Python stack; narsil is one Rust binary with
+  nothing else to install. Claude Code carries 25 to 30 thousand tokens on every call; narsil
+  carries about 7 thousand, and on a first [benchmark](docs/benchmark.md) it matched Claude Code
+  for accuracy and speed.
 
 A model on its own forgets what it was doing when it stops, loses the thread when its context fills,
 and cannot show you what it did. narsil supplies those three things and otherwise stays out of the
@@ -116,4 +121,6 @@ Early software, built and tested on Linux. macOS builds are released but have ha
 
 <p align="center">
   <img src="assets/logo.png" alt="narsil" width="36">
+  <br>
+  <sub>Narsil: the sword that was broken, and reforged.</sub>
 </p>

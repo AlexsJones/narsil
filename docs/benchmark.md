@@ -1,7 +1,7 @@
 # narsil against Claude Code, on one task
 
 A first measurement, not a verdict: one small task, a handful of runs. It is here so that the claim
-"just enough harness" has a number behind it, and so that the number can be checked and beaten.
+that narsil carries less on every call has a number behind it, and so that the number can be checked and beaten.
 
 ## The task
 
