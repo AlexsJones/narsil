@@ -22,15 +22,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use futures_util::StreamExt;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block as UiBlock, Clear, Paragraph};
+use ratatui::widgets::{Block as UiBlock, Clear, Paragraph, Wrap};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -426,6 +426,126 @@ struct Tabs {
     push_tx: mpsc::UnboundedSender<Tagged<Option<Envelope>>>,
     bg_tx: mpsc::UnboundedSender<Tagged<Bg>>,
     dirty: bool,
+    /// Where the tab bar was last drawn: its row, and the columns a click there acts on.
+    bar: Option<(u16, Vec<BarRegion>)>,
+    /// Mouse buttons held down on a tab: left and right together ask to close it.
+    chord: Chord,
+    /// The window that asks whether to close a tab, when it is open.
+    closing: Option<Closing>,
+}
+
+/// Left and right pressed together on one tab. Each button's press is kept, with the tab it was
+/// on, until that button is let go; a press that long ago no longer counts, in case the terminal
+/// never said it was let go.
+#[derive(Default)]
+struct Chord {
+    left: Option<(u64, Instant)>,
+    right: Option<(u64, Instant)>,
+}
+
+impl Chord {
+    const WITHIN: Duration = Duration::from_secs(1);
+
+    /// `button` went down on the tab with id `tab` (None: not on a tab). Returns that tab when
+    /// the other button is held on it too.
+    fn press(&mut self, button: MouseButton, tab: Option<u64>, now: Instant) -> Option<u64> {
+        let (mine, other) = match button {
+            MouseButton::Left => (&mut self.left, self.right),
+            MouseButton::Right => (&mut self.right, self.left),
+            MouseButton::Middle => return None,
+        };
+        *mine = tab.map(|t| (t, now));
+        let (held, at) = other?;
+        if Some(held) == tab && now.duration_since(at) <= Self::WITHIN {
+            *self = Chord::default();
+            return Some(held);
+        }
+        None
+    }
+
+    fn release(&mut self, button: MouseButton) {
+        match button {
+            MouseButton::Left => self.left = None,
+            MouseButton::Right => self.right = None,
+            MouseButton::Middle => {}
+        }
+    }
+}
+
+/// The window asking whether to close a tab: which tab (by id, so it stays the same tab if others
+/// close meanwhile), and where it and its buttons were last drawn.
+struct Closing {
+    id: u64,
+    window: Rect,
+    close: Rect,
+    keep: Rect,
+}
+
+/// Where the close-a-tab window goes in `area`, for `text` lines that wrap at its width: the
+/// window, its "close" button and its "keep" button.
+fn lay_closing(area: Rect, text: &[String]) -> (Rect, Rect, Rect) {
+    let w = area.width.saturating_sub(4).clamp(24, 64).min(area.width);
+    let inner = w.saturating_sub(4).max(1) as usize;
+    // Rows the text takes once wrapped, with one to spare for words pushed to the next line.
+    let rows: usize = text.iter().map(|l| Line::raw(l.as_str()).width().div_ceil(inner).max(1)).sum();
+    let spare = usize::from(rows > text.len());
+    let h = ((rows + spare) as u16 + 4).min(area.height);
+    let window = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+    let (close_w, keep_w, gap) = (CLOSE_BUTTON.len() as u16, KEEP_BUTTON.len() as u16, 3);
+    let left = window.x + (w.saturating_sub(close_w + gap + keep_w)) / 2;
+    let y = window.y + h.saturating_sub(2);
+    let close = Rect { x: left, y, width: close_w, height: 1 }.intersection(window);
+    let keep = Rect { x: left + close_w + gap, y, width: keep_w, height: 1 }.intersection(window);
+    (window, close, keep)
+}
+
+const CLOSE_BUTTON: &str = "[ close ]";
+const KEEP_BUTTON: &str = "[ keep ]";
+
+/// What a click on the tab bar does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BarHit {
+    Tab(usize),
+    New,
+}
+
+/// Columns of the tab bar, from `.0` up to but not including `.1`, and what a click there does.
+type BarRegion = (u16, u16, BarHit);
+
+/// The tab bar's spans, laid out from column `x`, and the regions a click acts on: one per tab
+/// label and, with `plus`, a "+" after the last tab that opens a new one. Regions are clipped to
+/// `width` columns; what starts beyond them cannot be clicked.
+fn lay_bar(labels: Vec<(String, Style)>, plus: bool, hint: String, x: u16, width: u16) -> (Vec<Span<'static>>, Vec<BarRegion>) {
+    let end = x.saturating_add(width);
+    let mut spans = Vec::new();
+    let mut regions = Vec::new();
+    let mut at = x;
+    let sep = || Span::styled("│", Style::new().fg(Color::DarkGray));
+    let mut push = |span: Span<'static>, hit: Option<BarHit>, spans: &mut Vec<Span<'static>>, at: &mut u16| {
+        let w = span.width() as u16;
+        if let Some(hit) = hit
+            && *at < end
+        {
+            regions.push((*at, at.saturating_add(w).min(end), hit));
+        }
+        *at = at.saturating_add(w);
+        spans.push(span);
+    };
+    for (i, (label, style)) in labels.into_iter().enumerate() {
+        push(Span::styled(label, style), Some(BarHit::Tab(i)), &mut spans, &mut at);
+        push(sep(), None, &mut spans, &mut at);
+    }
+    if plus {
+        push(Span::styled(" + ", Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD)), Some(BarHit::New), &mut spans, &mut at);
+        push(sep(), None, &mut spans, &mut at);
+    }
+    push(Span::styled(hint, Style::new().fg(Color::DarkGray)), None, &mut spans, &mut at);
+    (spans, regions)
+}
+
+/// What a click at `column` of the tab bar acts on, if anything.
+fn bar_hit(regions: &[BarRegion], column: u16) -> Option<BarHit> {
+    regions.iter().find(|(from, to, _)| (*from..*to).contains(&column)).map(|r| r.2)
 }
 
 impl Tabs {
@@ -545,23 +665,51 @@ impl Tabs {
     }
 
     fn close_tab(&mut self) {
-        if !self.close() {
-            let quit = self.keys.label(Action::Quit);
-            self.app().flash(format!("this is the only tab; {quit} leaves narsil"));
+        if !self.close(self.active) {
+            self.only_tab();
         }
     }
 
-    /// Close the tab in front. Whatever its session is doing carries on in the
-    /// daemon. Returns false when it was the last one.
-    fn close(&mut self) -> bool {
+    fn only_tab(&mut self) {
+        let quit = self.keys.label(Action::Quit);
+        self.app().flash(format!("this is the only tab; {quit} leaves narsil"));
+    }
+
+    /// Open the window that asks whether to close the tab with id `id`.
+    fn ask_close(&mut self, id: u64) {
         if self.tabs.len() <= 1 {
+            return self.only_tab();
+        }
+        self.closing = Some(Closing { id, window: Rect::default(), close: Rect::default(), keep: Rect::default() });
+        self.dirty = true;
+    }
+
+    /// Answer the close-a-tab window: close the tab, or keep it.
+    fn answer_close(&mut self, close: bool) {
+        self.dirty = true;
+        if let Some(closing) = self.closing.take()
+            && close
+            && let Some(index) = self.tabs.iter().position(|(id, _)| *id == closing.id)
+            && !self.close(index)
+        {
+            self.only_tab();
+        }
+    }
+
+    /// Close the tab at `index`. Whatever its session is doing carries on in the
+    /// daemon. Returns false when it was the last one.
+    fn close(&mut self, index: usize) -> bool {
+        if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return false;
         }
-        let (_, closed) = self.tabs.remove(self.active);
+        let (_, closed) = self.tabs.remove(index);
         let left = closed.session.as_ref().map(|s| {
             let working = if closed.run_state == "running" { ", still working" } else { "" };
             format!("closed {}{working}: /resume {} reopens it", first_line(&s.title, 30), s.id)
         });
+        if index < self.active {
+            self.active -= 1;
+        }
         self.active = self.active.min(self.tabs.len() - 1);
         self.go_to(self.active);
         if let Some(text) = left {
@@ -571,11 +719,60 @@ impl Tabs {
     }
 
     async fn on_term(&mut self, ev: TermEvent) {
+        if let TermEvent::Mouse(m) = &ev {
+            if let MouseEventKind::Up(button) = m.kind {
+                self.chord.release(button);
+            }
+            // The close-a-tab window takes every click while it is open: its buttons answer it,
+            // a click outside it keeps the tab.
+            if let Some(closing) = &self.closing {
+                if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                    let at = Position { x: m.column, y: m.row };
+                    if closing.close.contains(at) {
+                        self.answer_close(true);
+                    } else if closing.keep.contains(at) || !closing.window.contains(at) {
+                        self.answer_close(false);
+                    }
+                }
+                return;
+            }
+            // A click on the tab bar: a tab goes to it, the "+" opens one, and left and right
+            // together on a tab ask to close it. The bar is the window's, so a tab never sees
+            // clicks on it.
+            if self.keys_window.is_none()
+                && let Some((row, regions)) = &self.bar
+                && m.row == *row
+            {
+                if let MouseEventKind::Down(button) = m.kind {
+                    let hit = bar_hit(regions, m.column);
+                    let tab = match hit {
+                        Some(BarHit::Tab(i)) => self.tabs.get(i).map(|(id, _)| *id),
+                        _ => None,
+                    };
+                    let both = self.chord.press(button, tab, Instant::now());
+                    if button == MouseButton::Left {
+                        match hit {
+                            Some(BarHit::Tab(i)) => self.go_to(i),
+                            Some(BarHit::New) => self.new_tab().await,
+                            None => {}
+                        }
+                    }
+                    if let Some(id) = both {
+                        self.ask_close(id);
+                    }
+                }
+                return;
+            }
+        }
         if let TermEvent::Key(key) = &ev {
             if key.kind == KeyEventKind::Release {
                 return;
             }
             self.dirty = true;
+            if self.closing.is_some() {
+                self.answer_close(matches!(key.code, KeyCode::Char('y') | KeyCode::Enter));
+                return;
+            }
             if let Some(scroll) = &mut self.keys_window {
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
@@ -706,7 +903,7 @@ impl Tabs {
                         app.dirty = true;
                     }
                     // A spinner in the tab bar, for work going on behind the tab in front.
-                    if self.tabs.len() > 1 && self.tabs.iter().any(|(_, a)| a.run_state == "running") {
+                    if self.bar.is_some() && self.tabs.iter().any(|(_, a)| a.run_state == "running") {
                         self.dirty = true;
                     }
                 }
@@ -720,15 +917,18 @@ impl Tabs {
 
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
-        let below = if self.tabs.len() > 1 {
+        // With the mouse on, the bar is always there: its "+" is how a click opens the second tab.
+        let below = if self.tabs.len() > 1 || self.cfg.tui.mouse {
             let [bar, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(4)]).areas(area);
             self.draw_bar(f, bar);
             rest
         } else {
+            self.bar = None;
             area
         };
         self.app().draw(f, below);
         self.draw_keys(f, area);
+        self.draw_closing(f, area);
         // Last of all, the theme is laid over what has been drawn: every part of the
         // interface follows it without knowing there is one.
         theme::paint(f.buffer_mut());
@@ -760,11 +960,44 @@ impl Tabs {
         }
     }
 
+    /// The window asking whether to close a tab, when it is open.
+    fn draw_closing(&mut self, f: &mut Frame, area: Rect) {
+        let Some(id) = self.closing.as_ref().map(|c| c.id) else { return };
+        let Some(index) = self.tabs.iter().position(|(t, _)| *t == id) else {
+            // The tab went some other way meanwhile.
+            self.closing = None;
+            return;
+        };
+        let app = &self.tabs[index].1;
+        let mut text = vec![match &app.session {
+            Some(s) if !s.title.is_empty() => format!("Close tab {}, {}?", index + 1, first_line(&s.title, 40)),
+            _ => format!("Close tab {}?", index + 1),
+        }];
+        if let Some(s) = &app.session {
+            let working = if app.run_state == "running" { " and goes on working" } else { "" };
+            text.push(format!("Its session stays in the daemon{working}: /resume {} reopens it.", s.id));
+        }
+        let (window, close, keep) = lay_closing(area, &text);
+        let block = UiBlock::bordered()
+            .border_style(Style::new().fg(Color::LightBlue))
+            .title(" close tab ")
+            .title_bottom(" y or enter closes · any other key keeps it ");
+        let inner = block.inner(window);
+        f.render_widget(Clear, window);
+        f.render_widget(block, window);
+        let text_area = Rect { height: inner.height.saturating_sub(2), ..inner };
+        let lines: Vec<Line> = text.into_iter().map(Line::raw).collect();
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), text_area.inner(Margin { horizontal: 1, vertical: 0 }));
+        f.render_widget(Paragraph::new(CLOSE_BUTTON).style(Style::new().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD)), close);
+        f.render_widget(Paragraph::new(KEEP_BUTTON).style(Style::new().fg(Color::Black).bg(Color::Gray)), keep);
+        self.closing = Some(Closing { id, window, close, keep });
+    }
+
     /// One line of tabs: number, title, and a mark for what needs knowing
     /// about a tab that is not in front.
-    fn draw_bar(&self, f: &mut Frame, area: Rect) {
-        let mut spans = Vec::new();
+    fn draw_bar(&mut self, f: &mut Frame, area: Rect) {
         let each = (area.width as usize / self.tabs.len().max(1)).clamp(10, 28);
+        let mut labels = Vec::new();
         for (i, (_, app)) in self.tabs.iter().enumerate() {
             let title = match &app.session {
                 Some(s) if !s.title.is_empty() => s.title.clone(),
@@ -788,18 +1021,16 @@ impl Tabs {
             } else {
                 Style::new().fg(Color::DarkGray)
             };
-            spans.push(Span::styled(label, style));
-            spans.push(Span::styled("│", Style::new().fg(Color::DarkGray)));
+            labels.push((label, style));
         }
-        spans.push(Span::styled(
-            format!(
-                " {} then 1–9 · {} new · {} keys",
-                self.keys.label(Action::GotoTab),
-                self.keys.label(Action::NewTab),
-                self.keys.label(Action::Keys)
-            ),
-            Style::new().fg(Color::DarkGray),
-        ));
+        let hint = format!(
+            " {} then 1–9 · {} new · {} keys",
+            self.keys.label(Action::GotoTab),
+            self.keys.label(Action::NewTab),
+            self.keys.label(Action::Keys)
+        );
+        let (spans, regions) = lay_bar(labels, self.cfg.tui.mouse, hint, area.x, area.width);
+        self.bar = Some((area.y, regions));
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 }
@@ -823,6 +1054,9 @@ pub async fn run(paths: Paths, cfg: Config, opts: Opts) -> Result<()> {
         push_tx,
         bg_tx,
         dirty: true,
+        bar: None,
+        chord: Chord::default(),
+        closing: None,
     };
     tabs.open(opts.cwd.clone()).await?;
     let app = tabs.app();
@@ -5062,6 +5296,89 @@ mod tests {
     use super::*;
     use crate::config::KeysConfig;
     use crate::work::HiddenObjective;
+
+    fn labels(names: &[&str]) -> Vec<(String, Style)> {
+        names.iter().map(|n| (n.to_string(), Style::new())).collect()
+    }
+
+    #[test]
+    fn tab_bar_clicks_land_on_tabs_and_the_plus() {
+        // " 1 a " is 5 columns, then "│"; " 2 bb " is 6, then "│"; then " + ".
+        let (spans, regions) = lay_bar(labels(&[" 1 a ", " 2 bb "]), true, " hint".into(), 0, 80);
+        assert_eq!(regions, vec![(0, 5, BarHit::Tab(0)), (6, 12, BarHit::Tab(1)), (13, 16, BarHit::New)]);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, " 1 a │ 2 bb │ + │ hint");
+        assert_eq!(bar_hit(&regions, 0), Some(BarHit::Tab(0)));
+        assert_eq!(bar_hit(&regions, 4), Some(BarHit::Tab(0)));
+        assert_eq!(bar_hit(&regions, 5), None, "the separator does nothing");
+        assert_eq!(bar_hit(&regions, 11), Some(BarHit::Tab(1)));
+        assert_eq!(bar_hit(&regions, 14), Some(BarHit::New));
+        assert_eq!(bar_hit(&regions, 20), None, "the hint does nothing");
+    }
+
+    #[test]
+    fn left_and_right_together_on_one_tab_make_a_chord() {
+        let now = Instant::now();
+        let later = |ms| now + Duration::from_millis(ms);
+        // Left then right, on the same tab.
+        let mut c = Chord::default();
+        assert_eq!(c.press(MouseButton::Left, Some(7), now), None);
+        assert_eq!(c.press(MouseButton::Right, Some(7), later(80)), Some(7));
+        // Once answered, the same presses do not ask again.
+        assert_eq!(c.press(MouseButton::Right, Some(7), later(90)), None);
+        // Right then left works as well.
+        let mut c = Chord::default();
+        assert_eq!(c.press(MouseButton::Right, Some(3), now), None);
+        assert_eq!(c.press(MouseButton::Left, Some(3), later(50)), Some(3));
+        // On different tabs, no.
+        let mut c = Chord::default();
+        c.press(MouseButton::Left, Some(1), now);
+        assert_eq!(c.press(MouseButton::Right, Some(2), later(50)), None);
+        // A button let go first does not count.
+        let mut c = Chord::default();
+        c.press(MouseButton::Left, Some(1), now);
+        c.release(MouseButton::Left);
+        assert_eq!(c.press(MouseButton::Right, Some(1), later(50)), None);
+        // Nor does one pressed too long ago (its release may have been lost).
+        let mut c = Chord::default();
+        c.press(MouseButton::Left, Some(1), now);
+        assert_eq!(c.press(MouseButton::Right, Some(1), later(1500)), None);
+        // A press off the tabs forgets the earlier one of that button.
+        let mut c = Chord::default();
+        c.press(MouseButton::Left, Some(1), now);
+        c.press(MouseButton::Left, None, later(10));
+        assert_eq!(c.press(MouseButton::Right, Some(1), later(20)), None);
+    }
+
+    #[test]
+    fn the_close_window_has_its_buttons_inside_it() {
+        let area = Rect { x: 0, y: 0, width: 100, height: 30 };
+        let text = vec!["Close tab 2, some work?".to_string(), "Its session stays in the daemon: /resume abc reopens it.".to_string()];
+        let (window, close, keep) = lay_closing(area, &text);
+        assert!(window.width <= 64 && window.x > 0 && window.y > 0, "{window:?}");
+        // Two lines of text, borders, a blank row and the buttons.
+        assert_eq!(window.height, 6);
+        assert_eq!((close.y, keep.y), (window.y + 4, window.y + 4), "the buttons sit on the last row inside the border");
+        assert_eq!((close.width, keep.width), (CLOSE_BUTTON.len() as u16, KEEP_BUTTON.len() as u16));
+        assert!(close.right() < keep.x, "close comes before keep, with room between");
+        assert!(window.contains(Position { x: close.x, y: close.y }) && window.contains(Position { x: keep.right() - 1, y: keep.y }));
+        // A window narrower than the box still keeps it on screen.
+        let small = Rect { x: 0, y: 0, width: 20, height: 5 };
+        let (window, close, keep) = lay_closing(small, &text);
+        assert!(window.right() <= 20 && window.bottom() <= 5, "{window:?}");
+        assert!(close.right() <= window.right() && keep.right() <= window.right());
+    }
+
+    #[test]
+    fn tab_bar_regions_are_clipped_to_the_window() {
+        // Starting at column 2 of a 10-column bar: the first tab is cut at 12, the "+" is off screen.
+        let (_, regions) = lay_bar(labels(&[" 1 abcdefgh "]), true, String::new(), 2, 10);
+        assert_eq!(regions, vec![(2, 12, BarHit::Tab(0))]);
+        // Without the mouse there is no "+".
+        let (spans, regions) = lay_bar(labels(&[" 1 a "]), false, String::new(), 0, 80);
+        assert_eq!(regions, vec![(0, 5, BarHit::Tab(0))]);
+        assert!(!spans.iter().any(|s| s.content.contains('+')));
+    }
 
     /// A goal as the panel names a work tree by.
     fn goal(id: &str, objective: &str) -> Goal {
