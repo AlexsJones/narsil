@@ -83,7 +83,8 @@ Each counts from when the goal was started or last resumed, so resuming a goal t
 it the same again. A paused goal keeps everything: its plan, its journal, its session.
 
 For work that should continue after you log out, run `narsil service install` and then
-`loginctl enable-linger $USER`.
+`loginctl enable-linger $USER`. On macOS the service is a launchd job, which stops when you log
+out and starts again when you log in.
 
 ## Sessions
 

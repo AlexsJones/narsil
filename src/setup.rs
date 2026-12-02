@@ -112,7 +112,7 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
         if let Some(value) = from_env {
             println!("Found {} in your environment.", p.api_key_env);
             let store = Confirm::with_theme(&theme())
-                .with_prompt("Also keep a copy in credentials.toml (mode 0600)? The daemon needs it when started by systemd rather than from your shell")
+                .with_prompt("Also keep a copy in credentials.toml (mode 0600)? The daemon needs it when started as a service rather than from your shell")
                 .default(true)
                 .interact()?;
             if store {

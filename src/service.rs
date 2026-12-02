@@ -1,4 +1,4 @@
-//! Starting and stopping the daemon, and running it under systemd.
+//! Starting and stopping the daemon, and running it under systemd or, on macOS, launchd.
 
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -13,8 +13,20 @@ use crate::proto::Command;
 use crate::util;
 
 const UNIT: &str = "narsil.service";
+/// The name of the launchd job, on macOS, where there is no systemd.
+const LABEL: &str = "dev.narsil.daemon";
+const MAC: bool = cfg!(target_os = "macos");
 
+/// What keeps the daemon running on this system.
+pub fn manager() -> &'static str {
+    if MAC { "launchd" } else { "systemd" }
+}
+
+/// The file that tells the manager about the daemon: a systemd unit, or a launchd job.
 pub fn unit_path() -> PathBuf {
+    if MAC {
+        return util::home().join("Library/LaunchAgents").join(format!("{LABEL}.plist"));
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -23,22 +35,29 @@ pub fn unit_path() -> PathBuf {
         .join(UNIT)
 }
 
-/// The systemd unit only manages the default instance, not a NARSIL_HOME one.
-fn managed_by_systemd() -> bool {
+/// The unit only manages the default instance, not a NARSIL_HOME one.
+fn managed() -> bool {
     std::env::var_os("NARSIL_HOME").is_none() && unit_path().exists()
 }
 
 /// Whether the running daemon is the unit's own. One started before the unit was installed, or
-/// by hand, is not, and asking systemd to stop it does nothing.
-fn running_under_systemd() -> bool {
-    managed_by_systemd() && systemctl(&["is-active", "--quiet", UNIT]).unwrap_or(false)
+/// by hand, is not, and asking the manager to stop it does nothing.
+fn running_managed() -> bool {
+    if !managed() {
+        return false;
+    }
+    if MAC {
+        let job = std::process::Command::new("launchctl").args(["print", &job()]).output();
+        return job.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("state = running"));
+    }
+    systemctl(&["is-active", "--quiet", UNIT]).unwrap_or(false)
 }
 
 /// The program the unit runs, when it is not the one running now: `narsil restart` from a new
 /// build then starts the old one, since the unit names its program in full.
 fn unit_runs_another() -> Option<PathBuf> {
     let unit = std::fs::read_to_string(unit_path()).ok()?;
-    let theirs = PathBuf::from(unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?.strip_suffix(" daemon")?);
+    let theirs = if MAC { plist_program(&unit)? } else { PathBuf::from(unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?.strip_suffix(" daemon")?) };
     let ours = std::env::current_exe().ok()?;
     let same = |a: &PathBuf, b: &PathBuf| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
     (!same(&theirs, &ours)).then_some(theirs)
@@ -47,6 +66,51 @@ fn unit_runs_another() -> Option<PathBuf> {
 fn systemctl(args: &[&str]) -> Result<bool> {
     let status = std::process::Command::new("systemctl").arg("--user").args(args).status().context("running systemctl")?;
     Ok(status.success())
+}
+
+fn launchctl(args: &[&str]) -> Result<bool> {
+    let status = std::process::Command::new("launchctl").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().context("running launchctl")?;
+    Ok(status.success())
+}
+
+/// Where launchd keeps this user's jobs, and the daemon's own among them.
+fn domain() -> String {
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+fn job() -> String {
+    format!("{}/{LABEL}", domain())
+}
+
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The launchd job. Like the systemd unit: started at login, and again if it fails, but not
+/// after it was asked to stop. launchd gives a job almost no PATH, so it is given this one.
+fn plist(exe: &std::path::Path, log: &std::path::Path, path: &str) -> String {
+    let (exe, log, path) = (xml(&exe.to_string_lossy()), xml(&log.to_string_lossy()), xml(path));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         <key>Label</key>\n<string>{LABEL}</string>\n\
+         <key>ProgramArguments</key>\n<array>\n<string>{exe}</string>\n<string>daemon</string>\n</array>\n\
+         <key>RunAtLoad</key>\n<true/>\n\
+         <key>KeepAlive</key>\n<dict>\n<key>SuccessfulExit</key>\n<false/>\n</dict>\n\
+         <key>ThrottleInterval</key>\n<integer>3</integer>\n\
+         <key>EnvironmentVariables</key>\n<dict>\n<key>PATH</key>\n<string>{path}</string>\n</dict>\n\
+         <key>StandardOutPath</key>\n<string>{log}</string>\n\
+         <key>StandardErrorPath</key>\n<string>{log}</string>\n\
+         </dict>\n</plist>\n"
+    )
+}
+
+/// The program a launchd job written by `plist` runs.
+fn plist_program(plist: &str) -> Option<PathBuf> {
+    let mut lines = plist.lines().skip_while(|l| !l.contains("<key>ProgramArguments</key>")).skip(2);
+    let program = lines.next()?.strip_prefix("<string>")?.strip_suffix("</string>")?;
+    Some(PathBuf::from(program.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")))
 }
 
 pub async fn ping(paths: &Paths) -> Option<serde_json::Value> {
@@ -112,12 +176,19 @@ pub async fn start(paths: &Paths, quiet: bool) -> Result<()> {
         }
         return Ok(());
     }
-    if managed_by_systemd() {
-        if !systemctl(&["start", UNIT])? {
+    if managed() {
+        if MAC {
+            // launchd loads the job at login; one installed or stopped since then is not loaded,
+            // and loading one that already is fails, which is no matter.
+            let _ = launchctl(&["bootstrap", &domain(), &unit_path().to_string_lossy()]);
+            if !launchctl(&["kickstart", &job()])? {
+                bail!("launchctl kickstart {} failed; check {}", job(), paths.log_file().display());
+            }
+        } else if !systemctl(&["start", UNIT])? {
             bail!("systemctl --user start {UNIT} failed; see `journalctl --user -u narsil`");
         }
         if let Some(theirs) = unit_runs_another().filter(|_| !quiet) {
-            println!("note: the systemd unit runs {}, not this program; `narsil service install` points it here", theirs.display());
+            println!("note: the {} unit runs {}, not this program; `narsil service install` points it here", manager(), theirs.display());
         }
     } else {
         let exe = std::env::current_exe().context("locating the narsil binary")?;
@@ -163,8 +234,9 @@ pub async fn stop(paths: &Paths) -> Result<()> {
         println!("narsil is not running");
         return Ok(());
     }
-    if running_under_systemd() {
-        systemctl(&["stop", UNIT])?;
+    if running_managed() {
+        // launchd unloads the job as it stops it, so the next start reads the job afresh.
+        if MAC { launchctl(&["bootout", &job()])? } else { systemctl(&["stop", UNIT])? };
     } else if let Ok(conn) = Conn::connect(paths).await {
         let _ = conn.call(Command::Shutdown).await;
     } else if let Some(pid) = pid {
@@ -199,7 +271,7 @@ pub async fn status(paths: &Paths) -> Result<()> {
         st["pid"],
         up / 3600,
         (up % 3600) / 60,
-        if running_under_systemd() { ", managed by systemd" } else { "" }
+        if running_managed() { format!(", managed by {}", manager()) } else { String::new() }
     );
     if let Some(warning) = outdated(&st) {
         println!("  ! {warning}");
@@ -233,10 +305,33 @@ pub async fn status(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// Install a systemd user unit so the daemon restarts after a crash and
-/// starts at login.
+/// Install a systemd user unit, or on macOS a launchd job, so the daemon
+/// restarts after a crash and starts at login.
 pub fn install(paths: &Paths) -> Result<()> {
     let exe = std::env::current_exe().context("locating the narsil binary")?;
+    if MAC {
+        let path = unit_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        paths.ensure()?;
+        // A job loaded from an older file and not running would be started as the old one.
+        if !running_managed() {
+            let _ = launchctl(&["bootout", &job()]);
+        }
+        std::fs::write(&path, plist(&exe, &paths.log_file(), &std::env::var("PATH").unwrap_or_default()))?;
+        println!("wrote {}", path.display());
+        println!("enabled: narsil now starts at login and restarts if it crashes");
+        println!();
+        println!("Two things to know:");
+        println!("  - A service does not see your shell's environment, beyond the PATH it was");
+        println!("    installed with. API keys must be in {}", paths.credentials_file().display());
+        println!("    (narsil setup offers to store them).");
+        println!("  - The service stops when you log out, and starts again when you log in.");
+        println!();
+        println!("Start it now with: narsil start");
+        return Ok(());
+    }
     let unit = format!(
         "[Unit]\nDescription=narsil agent harness\nAfter=network-online.target\n\n\
          [Service]\nExecStart={} daemon\nRestart=on-failure\nRestartSec=3\n\
@@ -270,7 +365,13 @@ pub fn install(paths: &Paths) -> Result<()> {
 pub fn uninstall() -> Result<()> {
     let path = unit_path();
     if !path.exists() {
-        println!("no systemd unit is installed");
+        println!("no {} unit is installed", manager());
+        return Ok(());
+    }
+    if MAC {
+        let _ = launchctl(&["bootout", &job()]);
+        std::fs::remove_file(&path)?;
+        println!("removed {}", path.display());
         return Ok(());
     }
     let _ = systemctl(&["disable", "--now", UNIT]);
@@ -278,4 +379,17 @@ pub fn uninstall() -> Result<()> {
     let _ = systemctl(&["daemon-reload"]);
     println!("removed {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_launchd_job_names_its_program() {
+        let exe = PathBuf::from("/Users/a & b/.cargo/bin/narsil");
+        let job = plist(&exe, std::path::Path::new("/tmp/narsil.log"), "/opt/homebrew/bin:/usr/bin");
+        assert_eq!(plist_program(&job), Some(exe));
+        assert!(job.contains("<string>/Users/a &amp; b/.cargo/bin/narsil</string>\n<string>daemon</string>"));
+    }
 }

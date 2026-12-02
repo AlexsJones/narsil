@@ -81,7 +81,7 @@ enum Cmd {
         #[arg(long)]
         no_restart: bool,
     },
-    /// Run the daemon in the foreground (used by `start` and systemd)
+    /// Run the daemon in the foreground (used by `start` and the service)
     #[command(hide = true)]
     Daemon,
     /// Open the TUI (the default when no command is given)
@@ -174,7 +174,7 @@ enum Cmd {
         #[arg(short, long, value_name = "ID")]
         session: Option<String>,
     },
-    /// Run the daemon under systemd: restart after crashes, start at login
+    /// Run the daemon under systemd (launchd on macOS): restart after crashes, start at login
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
@@ -1332,7 +1332,7 @@ async fn cmd_doctor(paths: &Paths) -> Result<()> {
         ),
         None => println!("daemon      not running (starts on demand, or `narsil start`)"),
     }
-    println!("service     {}", if service::unit_path().exists() { "systemd unit installed" } else { "not installed (`narsil service install`)" });
+    println!("service     {}", if service::unit_path().exists() { format!("{} unit installed", service::manager()) } else { "not installed (`narsil service install`)".to_string() });
     let groups = std::process::Command::new("id").arg("-nG").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     let in_admin = groups.split_whitespace().any(|g| g == "wheel" || g == "sudo");
     let nopasswd = std::process::Command::new("sudo")

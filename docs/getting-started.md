@@ -66,7 +66,7 @@ narsil doctor                              # config, backend reachability, daemo
 narsil trace [id]                          # the tree of what a session or goal did, with timings
 narsil stats --since 24h                   # time and tokens per model, time and failures per tool
 narsil usage [id]                          # tokens a session used: in, cached, out, by request
-narsil service install                     # systemd user unit: restart on crash, start at login
+narsil service install                     # systemd user unit (launchd on macOS): restart on crash, start at login
 ```
 
 Next: [configuration](configuration.md), [the terminal UI](tui.md).
