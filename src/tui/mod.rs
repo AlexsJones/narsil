@@ -428,48 +428,8 @@ struct Tabs {
     dirty: bool,
     /// Where the tab bar was last drawn: its row, and the columns a click there acts on.
     bar: Option<(u16, Vec<BarRegion>)>,
-    /// Mouse buttons held down on a tab: left and right together ask to close it.
-    chord: Chord,
     /// The window that asks whether to close a tab, when it is open.
     closing: Option<Closing>,
-}
-
-/// Left and right pressed together on one tab. Each button's press is kept, with the tab it was
-/// on, until that button is let go; a press that long ago no longer counts, in case the terminal
-/// never said it was let go.
-#[derive(Default)]
-struct Chord {
-    left: Option<(u64, Instant)>,
-    right: Option<(u64, Instant)>,
-}
-
-impl Chord {
-    const WITHIN: Duration = Duration::from_secs(1);
-
-    /// `button` went down on the tab with id `tab` (None: not on a tab). Returns that tab when
-    /// the other button is held on it too.
-    fn press(&mut self, button: MouseButton, tab: Option<u64>, now: Instant) -> Option<u64> {
-        let (mine, other) = match button {
-            MouseButton::Left => (&mut self.left, self.right),
-            MouseButton::Right => (&mut self.right, self.left),
-            MouseButton::Middle => return None,
-        };
-        *mine = tab.map(|t| (t, now));
-        let (held, at) = other?;
-        if Some(held) == tab && now.duration_since(at) <= Self::WITHIN {
-            *self = Chord::default();
-            return Some(held);
-        }
-        None
-    }
-
-    fn release(&mut self, button: MouseButton) {
-        match button {
-            MouseButton::Left => self.left = None,
-            MouseButton::Right => self.right = None,
-            MouseButton::Middle => {}
-        }
-    }
 }
 
 /// The window asking whether to close a tab: which tab (by id, so it stays the same tab if others
@@ -546,6 +506,28 @@ fn lay_bar(labels: Vec<(String, Style)>, plus: bool, hint: String, x: u16, width
 /// What a click at `column` of the tab bar acts on, if anything.
 fn bar_hit(regions: &[BarRegion], column: u16) -> Option<BarHit> {
     regions.iter().find(|(from, to, _)| (*from..*to).contains(&column)).map(|r| r.2)
+}
+
+/// What a mouse button pressed on the tab bar does there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BarPress {
+    /// Go to the tab.
+    Go(usize),
+    /// Open a new tab.
+    New,
+    /// Ask whether to close the tab.
+    Close(usize),
+}
+
+/// The action a `button` pressed on `hit` does: left goes to a tab or opens the "+", right asks
+/// to close the tab under it.
+fn bar_press(hit: BarHit, button: MouseButton) -> Option<BarPress> {
+    match (hit, button) {
+        (BarHit::Tab(i), MouseButton::Left) => Some(BarPress::Go(i)),
+        (BarHit::Tab(i), MouseButton::Right) => Some(BarPress::Close(i)),
+        (BarHit::New, MouseButton::Left) => Some(BarPress::New),
+        _ => None,
+    }
 }
 
 impl Tabs {
@@ -720,9 +702,6 @@ impl Tabs {
 
     async fn on_term(&mut self, ev: TermEvent) {
         if let TermEvent::Mouse(m) = &ev {
-            if let MouseEventKind::Up(button) = m.kind {
-                self.chord.release(button);
-            }
             // The close-a-tab window takes every click while it is open: its buttons answer it,
             // a click outside it keeps the tab.
             if let Some(closing) = &self.closing {
@@ -736,29 +715,25 @@ impl Tabs {
                 }
                 return;
             }
-            // A click on the tab bar: a tab goes to it, the "+" opens one, and left and right
-            // together on a tab ask to close it. The bar is the window's, so a tab never sees
-            // clicks on it.
+            // A click on the tab bar: a tab goes to it, the "+" opens one, and a right click on a
+            // tab asks to close it. The bar is the window's, so a tab never sees clicks on it.
             if self.keys_window.is_none()
                 && let Some((row, regions)) = &self.bar
                 && m.row == *row
             {
-                if let MouseEventKind::Down(button) = m.kind {
-                    let hit = bar_hit(regions, m.column);
-                    let tab = match hit {
-                        Some(BarHit::Tab(i)) => self.tabs.get(i).map(|(id, _)| *id),
-                        _ => None,
-                    };
-                    let both = self.chord.press(button, tab, Instant::now());
-                    if button == MouseButton::Left {
-                        match hit {
-                            Some(BarHit::Tab(i)) => self.go_to(i),
-                            Some(BarHit::New) => self.new_tab().await,
-                            None => {}
+                if let MouseEventKind::Down(button) = m.kind
+                    && let Some(hit) = bar_hit(regions, m.column)
+                {
+                    match bar_press(hit, button) {
+                        Some(BarPress::Go(i)) => self.go_to(i),
+                        Some(BarPress::New) => self.new_tab().await,
+                        Some(BarPress::Close(i)) => {
+                            if let Some((id, _)) = self.tabs.get(i) {
+                                let id = *id;
+                                self.ask_close(id);
+                            }
                         }
-                    }
-                    if let Some(id) = both {
-                        self.ask_close(id);
+                        None => {}
                     }
                 }
                 return;
@@ -1055,7 +1030,6 @@ pub async fn run(paths: Paths, cfg: Config, opts: Opts) -> Result<()> {
         bg_tx,
         dirty: true,
         bar: None,
-        chord: Chord::default(),
         closing: None,
     };
     tabs.open(opts.cwd.clone()).await?;
@@ -5317,37 +5291,12 @@ mod tests {
     }
 
     #[test]
-    fn left_and_right_together_on_one_tab_make_a_chord() {
-        let now = Instant::now();
-        let later = |ms| now + Duration::from_millis(ms);
-        // Left then right, on the same tab.
-        let mut c = Chord::default();
-        assert_eq!(c.press(MouseButton::Left, Some(7), now), None);
-        assert_eq!(c.press(MouseButton::Right, Some(7), later(80)), Some(7));
-        // Once answered, the same presses do not ask again.
-        assert_eq!(c.press(MouseButton::Right, Some(7), later(90)), None);
-        // Right then left works as well.
-        let mut c = Chord::default();
-        assert_eq!(c.press(MouseButton::Right, Some(3), now), None);
-        assert_eq!(c.press(MouseButton::Left, Some(3), later(50)), Some(3));
-        // On different tabs, no.
-        let mut c = Chord::default();
-        c.press(MouseButton::Left, Some(1), now);
-        assert_eq!(c.press(MouseButton::Right, Some(2), later(50)), None);
-        // A button let go first does not count.
-        let mut c = Chord::default();
-        c.press(MouseButton::Left, Some(1), now);
-        c.release(MouseButton::Left);
-        assert_eq!(c.press(MouseButton::Right, Some(1), later(50)), None);
-        // Nor does one pressed too long ago (its release may have been lost).
-        let mut c = Chord::default();
-        c.press(MouseButton::Left, Some(1), now);
-        assert_eq!(c.press(MouseButton::Right, Some(1), later(1500)), None);
-        // A press off the tabs forgets the earlier one of that button.
-        let mut c = Chord::default();
-        c.press(MouseButton::Left, Some(1), now);
-        c.press(MouseButton::Left, None, later(10));
-        assert_eq!(c.press(MouseButton::Right, Some(1), later(20)), None);
+    fn right_click_on_a_tab_asks_to_close_it_and_left_click_goes_to_it() {
+        assert_eq!(bar_press(BarHit::Tab(2), MouseButton::Left), Some(BarPress::Go(2)));
+        assert_eq!(bar_press(BarHit::Tab(2), MouseButton::Right), Some(BarPress::Close(2)));
+        assert_eq!(bar_press(BarHit::New, MouseButton::Left), Some(BarPress::New));
+        assert_eq!(bar_press(BarHit::New, MouseButton::Right), None, "the + only opens a tab");
+        assert_eq!(bar_press(BarHit::Tab(0), MouseButton::Middle), None);
     }
 
     #[test]

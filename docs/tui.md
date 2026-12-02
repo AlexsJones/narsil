@@ -65,9 +65,9 @@ taking more as the window widens. In a narrower window the one you asked for las
 
 Each tab is a session of its own with its own connection to the daemon, and they all work at once.
 The tab bar is always at the top while the mouse is on (`mouse` under `[tui]`, the default): click a
-tab to go to it, or the `+` after the last one to open a new tab. Press the left and right buttons
-together on a tab to close it: a window asks first (`y`, enter or its close button closes; any other
-key, its keep button or a click outside keeps the tab). With the mouse off the bar appears with
+tab to go to it, or the `+` after the last one to open a new tab. Right-click a tab to close it: a
+window asks first (`y`, enter or its close button closes; any other key, its keep button or a click
+outside keeps the tab). With the mouse off the bar appears with
 the second tab. A tab shows a spinner while it works, `!` when it is waiting
 for an approval, and `•` when it has finished since you last looked. Plain `narsil` opens a new
 session; `narsil resume <id>` (printed for every tab when you leave) reopens one with its history.
