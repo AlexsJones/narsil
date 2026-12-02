@@ -55,39 +55,64 @@ pub async fn bash(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
     // it running behind the agent's back.
     let marker = format!("{}:{}:{}", ctx.session.id, ctx.call.message_id, ctx.call.seq);
     let journal = |pgid: i32| {
-        let state = serde_json::json!({ "pgid": pgid, "marker": marker });
+        let state = orphan_state(pgid, &marker);
         let _ = ctx.engine.store.tool_call_set_state(&ctx.session.id, ctx.call, &state);
     };
     run_command(&cfg.shell, command, &cwd, Duration::from_secs(timeout), ctx.cancel, &marker, &journal).await
 }
 
+/// What the journal keeps about a running command so that recovery can find
+/// it again: its process group, the marker in its environment, and when the
+/// group leader started (where the environment cannot be read, as on macOS).
+pub fn orphan_state(pgid: i32, marker: &str) -> serde_json::Value {
+    let mut state = serde_json::json!({ "pgid": pgid, "marker": marker });
+    if let Some(started) = start_time(pgid as i64) {
+        state["started"] = started.into();
+    }
+    state
+}
+
 /// Stop a command left running by a crashed harness. The process is only
-/// killed if it still carries the marker it was started with, so a recycled
-/// process id is never touched. Returns whether something was killed.
+/// killed if it is still the one that was started, so a recycled process id is
+/// never touched. Returns whether something was killed.
 pub fn kill_orphan(state: &serde_json::Value) -> bool {
     let (Some(pgid), Some(marker)) = (state["pgid"].as_i64(), state["marker"].as_str()) else {
         return false;
     };
-    let needle = format!("NARSIL_CALL={marker}");
-    if !started_with(pgid, &needle) {
+    if !same_process(pgid, &format!("NARSIL_CALL={marker}"), state["started"].as_str()) {
         return false;
     }
     unsafe { libc::killpg(pgid as i32, libc::SIGKILL) };
     true
 }
 
-/// Whether a process was started with this `NAME=value` in its environment.
-fn started_with(pid: i64, variable: &str) -> bool {
+/// Whether this process is the one that was started with `NAME=value` in its
+/// environment (or, failing a readable environment, at time `started`).
+fn same_process(pid: i64, variable: &str, started: Option<&str>) -> bool {
     // Linux says so directly.
     if let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) {
         return environ.split(|b| *b == 0).any(|kv| kv == variable.as_bytes());
     }
-    // Elsewhere (macOS has no /proc), `ps` prints a process's environment after
-    // its command line, for processes of the same user.
-    let Ok(out) = std::process::Command::new("ps").args(["eww", "-o", "command=", "-p", &pid.to_string()]).output() else {
-        return false;
+    // macOS has no /proc and does not show another process's environment,
+    // not even through `ps e` for the same user, so fall back to the start
+    // time: a recycled process id has a later one.
+    started.is_some_and(|s| start_time(pid).as_deref() == Some(s))
+}
+
+/// When a process started, to the microsecond, where the system says so cheaply.
+#[cfg(target_os = "macos")]
+fn start_time(pid: i64) -> Option<String> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
     };
-    String::from_utf8_lossy(&out.stdout).split_whitespace().any(|word| word == variable)
+    (got == size).then(|| format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_time(_pid: i64) -> Option<String> {
+    None
 }
 
 fn capture<R: AsyncRead + Unpin + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec<u8>>>) -> tokio::task::JoinHandle<()> {
@@ -323,9 +348,11 @@ mod tests {
         }
         let pgid = pgid.expect("the command started");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        // A marker from some other call does not match: nothing is touched.
-        assert!(!kill_orphan(&serde_json::json!({ "pgid": pgid, "marker": "other:1:0" })));
-        assert!(kill_orphan(&serde_json::json!({ "pgid": pgid, "marker": "sess:7:0" })));
+        // Some other call's process (another marker, another start) does not
+        // match: nothing is touched.
+        let other = serde_json::json!({ "pgid": pgid, "marker": "other:1:0", "started": "1.000000" });
+        assert!(!kill_orphan(&other));
+        assert!(kill_orphan(&orphan_state(pgid, "sess:7:0")));
         let out = tokio::time::timeout(Duration::from_secs(5), task).await.expect("ended promptly").unwrap().unwrap();
         assert!(out.is_error && out.content.contains("killed by a signal"), "{}", out.content);
     }

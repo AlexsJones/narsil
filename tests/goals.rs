@@ -110,6 +110,10 @@ fn what_the_user_gives_an_open_ended_goal_is_what_it_gets() {
     assert_eq!(narsil.text("SELECT status FROM goals WHERE id = ?1", &[&goal]), "active");
 
     // Given two more turns, it has those and then waits to be told how many more.
+    // Its turns take milliseconds now, so it is held still while they are counted:
+    // otherwise more of them pass between reading the count and giving the limit.
+    narsil.ok(&dir, &["goal", "pause", &goal]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let turns: i64 = narsil.text("SELECT iterations FROM goals WHERE id = ?1", &[&goal]).parse().unwrap();
     let said = narsil.ok(&dir, &["goal", "limit", &goal, "2t"]);
     assert!(said.contains("turn"), "{said}");
@@ -117,7 +121,7 @@ fn what_the_user_gives_an_open_ended_goal_is_what_it_gets() {
     let (note, after): (String, i64) =
         (narsil.text("SELECT note FROM goals WHERE id = ?1", &[&goal]), narsil.text("SELECT iterations FROM goals WHERE id = ?1", &[&goal]).parse().unwrap());
     assert!(note.contains("the turns you gave it are used"), "{note}");
-    assert!((turns + 1..=turns + 3).contains(&after), "{turns} then {after}");
+    assert_eq!(after, turns + 2, "{turns} then {after}");
 
     // Giving a paused goal more sets it going again; a limit that cannot be read is refused.
     narsil.ok(&dir, &["goal", "limit", &goal, "30m"]);
