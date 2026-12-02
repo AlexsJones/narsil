@@ -91,10 +91,15 @@ On the right, whenever there is room for it; `tab` (or `/panel`) pops it out and
 
 <p align="center"><img src="img/activity.png" alt="The work panel with two subagents working and the activity meter under it: bars bouncing per channel and a strip of the last minutes for each" width="880"></p>
 
-With the keyboard in it, up and down move through the items and the conversation follows, jumping to
-where each was last touched; enter opens a subagent; esc returns to the end of the conversation. A
-session's panel holds what is unfinished here and what that session itself worked on. `/cleargoal`
-empties it.
+Work is grouped into objective trees, one per top-level item: each is headed by the goal's objective
+it serves, or its own title when it has none, and the focused tree is expanded to show the whole of
+it. The other trees collapse to a one-line summary of their progress. With the keyboard in it, left
+and right move between objectives, and up and down move through the focused tree while the
+conversation follows, jumping to where each item was last touched; enter opens a subagent, or on a
+goal's root row switches to that goal's session; esc returns to the end of the conversation. `x`
+hides the focused objective from the panel without dropping any work, and a `+N hidden · enter
+restores` row at the foot brings them back. A session's panel holds what is unfinished here and what
+that session itself worked on. `/cleargoal` still empties it, dropping the unfinished work.
 
 ## The file explorer
 

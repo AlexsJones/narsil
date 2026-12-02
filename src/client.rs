@@ -104,3 +104,18 @@ impl Conn {
         self.events.take().expect("events already taken")
     }
 }
+
+#[cfg(test)]
+impl Conn {
+    /// An unconnected `Conn` for tests that only exercise display code. `call`
+    /// would fail (the out channel's reader is dropped), so it is not for those.
+    pub(crate) fn dummy() -> Conn {
+        let (out, _rx) = mpsc::unbounded_channel::<String>();
+        Conn {
+            out,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            events: None,
+        }
+    }
+}

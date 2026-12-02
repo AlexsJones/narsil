@@ -119,6 +119,37 @@ pub fn root(cfg: &Config, paths: &Paths) -> Root {
     Root { dir: paths.data_dir.join("work"), vault: None }
 }
 
+/// One objective a project has hidden from the panel: its top-level work tree and
+/// the goal it serves. Recording the goal keeps the objective hidden even if its
+/// work is later re-planned under a new root item.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HiddenObjective {
+    pub id: String,
+    #[serde(default)]
+    pub goal: String,
+}
+
+/// The file a project's hidden-from-the-panel objectives are kept in, beside its notes.
+const HIDDEN_FILE: &str = ".narsil-hidden.json";
+
+/// The objectives a project has hidden from the panel, surviving restarts.
+pub fn hidden_ids(root: &Root, project: &str) -> Vec<HiddenObjective> {
+    let path = root.dir.join(project_folder(project)).join(HIDDEN_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the objectives a project has hidden from the panel.
+pub fn save_hidden(root: &Root, project: &str, hidden: &[HiddenObjective]) -> Result<()> {
+    let folder = root.dir.join(project_folder(project));
+    std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    let path = folder.join(HIDDEN_FILE);
+    let json = serde_json::to_string(hidden).unwrap_or_else(|_| "[]".to_string());
+    std::fs::write(&path, json).with_context(|| format!("writing {}", path.display()))
+}
+
 // ---- the index ---------------------------------------------------------------
 
 const COLS: &str = "id, project, title, status, kind, parent, discovered_from, goal, body, result, log, claimed_by, \
@@ -1336,5 +1367,23 @@ mod tests {
         let r = s.rescan();
         assert!(r.available && r.flushed >= 1, "{r:?}");
         assert!(std::fs::read_to_string(&note).unwrap().contains("status: done"));
+    }
+
+    #[test]
+    fn hidden_work_is_remembered_beside_the_notes_and_comes_back() {
+        let s = Sandbox::new("hidden");
+        let r = root(&s.cfg, &s.paths);
+        assert!(hidden_ids(&r, PROJECT).is_empty(), "nothing hidden yet");
+        let hidden = vec![HiddenObjective { id: "w1".into(), goal: "g1".into() }, HiddenObjective { id: "w2".into(), goal: String::new() }];
+        save_hidden(&r, PROJECT, &hidden).unwrap();
+        // It lives in the project's folder, beside its work notes.
+        let file = r.dir.join("personal-site").join(HIDDEN_FILE);
+        assert!(file.exists(), "{}", file.display());
+        assert_eq!(hidden_ids(&r, PROJECT), hidden);
+        // A different project's folder keeps its own set.
+        assert!(hidden_ids(&r, "/home/me/Code/other").is_empty());
+        // And an empty list is written out and read back as empty.
+        save_hidden(&r, PROJECT, &[]).unwrap();
+        assert!(hidden_ids(&r, PROJECT).is_empty());
     }
 }

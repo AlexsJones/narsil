@@ -49,6 +49,9 @@ Every employer appears on /work with role, dates and one line on what I did.
 - A new session in the same directory is told where the work stands, and finished items record what
   was done and how it was checked; `work_next` with `show` reads any of them. A session is also told
   what was finished in other directories, so it can read how something similar went before.
+- Opening narsil in a directory shows its existing plan in the side panel at once, even in a fresh
+  session with an empty conversation. The plan belongs to the directory, not to any session, so it
+  is there before you send anything; clear it with `narsil work --clear` (or `/cleargoal`).
 - Work is filed by directory. When a task is about a directory other than the one narsil was started
   in, the agent moves the session there first (`change_directory`, or `/cd`), so the plan and the
   project's memory sit with the work.

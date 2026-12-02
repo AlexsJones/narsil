@@ -219,6 +219,20 @@ struct Nav {
     rank: u8,
     /// A subagent session that enter opens.
     open: Option<String>,
+    /// A goal that enter switches the session to.
+    goal: Option<String>,
+    /// Enter restores everything hidden from the panel.
+    restore: bool,
+}
+
+/// One objective in the panel: a top-level work tree and the goal it serves.
+struct Objective {
+    /// The root work item's id.
+    id: String,
+    /// Heading text: the goal's objective, or the item's own title.
+    label: String,
+    /// The goal id, when the tree belongs to a goal.
+    goal: Option<String>,
 }
 
 enum Bg {
@@ -258,6 +272,8 @@ struct App {
     cwd: String,
     session: Option<Session>,
     goal: Option<Goal>,
+    /// Every goal belonging to the project on screen, for naming work trees.
+    goals: Vec<Goal>,
     /// The work items of the project on screen.
     work: Overview,
     /// Where in this session's transcript each item was last touched.
@@ -276,6 +292,9 @@ struct App {
     viz: viz::Viz,
     panel_focus: bool,
     panel_sel: usize,
+    /// Which objective tree the panel is focused on: the one expanded and walked
+    /// by up/down, moved with left/right.
+    panel_objective: usize,
     /// Scroll the transcript to this message on the next draw.
     jump: Option<i64>,
     /// Message currently being turned into entries.
@@ -348,6 +367,9 @@ struct App {
     objective_cleared: Option<i64>,
     /// Work the user cleared from the panel with /cleargoal: top-level items no longer shown here.
     work_cleared: std::collections::HashSet<String>,
+    /// Work the user hid from the panel with the clear key: each objective's root
+    /// item and the goal it serves, kept in a small per-project file across restarts.
+    work_hidden: Vec<crate::work::HiddenObjective>,
     /// The /logs window's filters, while it is open.
     logs: Option<LogView>,
     /// The /trace window, while it is open.
@@ -856,6 +878,7 @@ impl App {
             cwd,
             session: None,
             goal: None,
+            goals: Vec::new(),
             work: Overview { items: Vec::new() },
             work_anchors: Default::default(),
             work_owners: Default::default(),
@@ -867,6 +890,7 @@ impl App {
             viz: viz::Viz::new(),
             panel_focus: false,
             panel_sel: 0,
+            panel_objective: 0,
             jump: None,
             cur_msg: 0,
             entries: Vec::new(),
@@ -914,6 +938,7 @@ impl App {
             vault_search: String::new(),
             objective_cleared: None,
             work_cleared: Default::default(),
+            work_hidden: Default::default(),
             logs: None,
             trace: None,
             budget_asked: Default::default(),
@@ -1240,6 +1265,7 @@ impl App {
         self.milestones.clear();
         self.panel_focus = false;
         self.panel_sel = 0;
+        self.panel_objective = 0;
         let work: Vec<WorkItem> = serde_json::from_value(v["work"].clone()).unwrap_or_default();
         self.agents = serde_json::from_value(v["agents"].clone()).unwrap_or_default();
         self.open_request = 0;
@@ -1394,6 +1420,7 @@ impl App {
         if env.root.is_empty() {
             match env.event {
                 Event::Goal { goal } => {
+                    self.refresh_goals();
                     let mine = self.session.as_ref().is_some_and(|s| s.goal_id.as_deref() == Some(goal.id.as_str()));
                     let line = format!("goal {} is {}{}", goal.id, goal.status, if goal.note.is_empty() { String::new() } else { format!(": {}", first_line(&goal.note, 200)) });
                     if mine {
@@ -3167,11 +3194,25 @@ impl App {
             return;
         }
         if self.panel_focus {
+            if action == Some(Action::ClearObjective) {
+                self.clear_objective();
+                return;
+            }
             if key.code == KeyCode::Enter {
-                let target = self.nav().into_iter().filter(|n| n.anchor.is_some()).nth(self.panel_sel).and_then(|n| n.open);
-                if let Some(id) = target {
-                    self.open_agent(&id).await;
-                    return;
+                let row = self.nav().into_iter().filter(|n| n.anchor.is_some()).nth(self.panel_sel);
+                if let Some(row) = row {
+                    if let Some(id) = row.open {
+                        self.open_agent(&id).await;
+                        return;
+                    }
+                    if let Some(goal_id) = row.goal {
+                        self.switch_goal(&goal_id).await;
+                        return;
+                    }
+                    if row.restore {
+                        self.restore_hidden();
+                        return;
+                    }
                 }
             }
             if self.panel_key(key) {
@@ -3570,6 +3611,8 @@ impl App {
             indent,
             rank: if a.state == "running" { 1 } else { 0 },
             open: Some(a.id.clone()),
+            goal: None,
+            restore: false,
         }
     }
 
@@ -3582,6 +3625,229 @@ impl App {
             None => Default::default(),
         };
         self.work_owners = crate::work::last_sessions(&self.store, &self.project()).unwrap_or_default();
+        self.work_hidden = crate::work::hidden_ids(&crate::work::root(&self.cfg, &self.paths), &self.project());
+        self.refresh_goals();
+    }
+
+    /// The goals of the project on screen, for naming the trees work is grouped into.
+    fn refresh_goals(&mut self) {
+        let project = self.project();
+        self.goals = self
+            .store
+            .goal_list(true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| context::project_dir(&g.cwd) == project)
+            .collect();
+    }
+
+    /// What a work tree is headed by: the objective of the goal it belongs to,
+    /// or its own title when it has none.
+    fn objective_label(&self, item: &WorkItem) -> String {
+        self.goals
+            .iter()
+            .find(|g| g.id == item.goal)
+            .map(|g| g.objective.trim().to_string())
+            .unwrap_or_else(|| item.title.clone())
+    }
+
+    /// The objectives the panel cycles through: each top-level work tree, in the
+    /// order it is shown, with the goal it serves when it has one.
+    fn objectives(&self) -> Vec<Objective> {
+        let mine = |i: &WorkItem| self.work_anchors.contains_key(&i.id) || self.work.descendants(&i.id).iter().any(|d| self.work_anchors.contains_key(&d.id));
+        self.work
+            .items
+            .iter()
+            .filter(|i| i.parent.is_none() && (!i.closed() || mine(i)) && !self.work_cleared.contains(&i.id))
+            .filter(|i| !self.work_hidden.iter().any(|h| h.id == i.id || (!h.goal.is_empty() && h.goal == i.goal)))
+            .map(|i| Objective {
+                id: i.id.clone(),
+                label: self.objective_label(i),
+                goal: (!i.goal.is_empty()).then(|| i.goal.clone()),
+            })
+            .collect()
+    }
+
+    /// How a tree's leaves stand: (done, live).
+    fn tree_progress(&self, id: &str) -> (usize, usize) {
+        let Some(root) = self.work.get(id) else { return (0, 0) };
+        let mut all = self.work.descendants(id);
+        all.push(root);
+        let leaves: Vec<&WorkItem> = all.into_iter().filter(|i| self.work.children(&i.id).is_empty() && i.status != "dropped").collect();
+        (leaves.iter().filter(|i| i.status == "done").count(), leaves.len())
+    }
+
+    /// The WORK section rows and, for each objective in order, the [start, end) of
+    /// its selectable rows *within this section*. The focused objective is expanded
+    /// to its full tree; the others collapse to a one-line summary.
+    fn work_section(&self, agents: &[&AgentInfo]) -> (Vec<Nav>, Vec<(usize, usize)>) {
+        let heading_style = Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD);
+        let dim = Style::new().fg(Color::DarkGray);
+        let heading = |text: String| Nav {
+            text,
+            detail: String::new(),
+            mark: "",
+            mark_style: heading_style,
+            style: heading_style,
+            anchor: None,
+            indent: 0,
+            rank: 0,
+            open: None,
+            goal: None,
+            restore: false,
+        };
+        let mut rows = Vec::new();
+        let mut spans = Vec::new();
+        let objectives = self.objectives();
+        if objectives.is_empty() {
+            if let Some(r) = self.hidden_row() {
+                rows.push(r);
+            }
+            return (rows, spans);
+        }
+        let (done, live) = objectives.iter().fold((0, 0), |(d, l), o| {
+            let (od, ol) = self.tree_progress(&o.id);
+            (d + od, l + ol)
+        });
+        rows.push(heading(format!("WORK · {done}/{live} done")));
+        let anchors = |rows: &[Nav]| rows.iter().filter(|r| r.anchor.is_some()).count();
+        let focused = self.panel_objective.min(objectives.len() - 1);
+        for (i, obj) in objectives.iter().enumerate() {
+            if i == focused {
+                rows.push(heading(format!("◆ {}", obj.label)));
+                let start = anchors(&rows);
+                let root_at = rows.len();
+                if let Some(root) = self.work.get(&obj.id) {
+                    self.work_rows(root, 0, agents, &mut rows);
+                }
+                // Enter on the root row of a goal switches to that goal.
+                if let (Some(g), Some(root_row)) = (&obj.goal, rows.get_mut(root_at)) {
+                    root_row.goal = Some(g.clone());
+                }
+                spans.push((start, anchors(&rows)));
+            } else {
+                let (d, l) = self.tree_progress(&obj.id);
+                let start = anchors(&rows);
+                let anchor = self.work_anchors.get(&obj.id).copied().unwrap_or(i64::MAX);
+                let mut summary = Nav {
+                    text: format!("▸ {} · {}/{}", obj.label, d, l),
+                    detail: String::new(),
+                    mark: "▸",
+                    mark_style: dim,
+                    style: dim,
+                    anchor: Some(anchor),
+                    indent: 0,
+                    rank: 0,
+                    open: None,
+                    goal: obj.goal.clone(),
+                    restore: false,
+                };
+                if let Some(owner) = self
+                    .work_owners
+                    .get(&obj.id)
+                    .filter(|o| Some(o.as_str()) != self.sid().as_deref())
+                    .filter(|_| !self.work_anchors.contains_key(&obj.id))
+                {
+                    summary.detail = format!("from another session: narsil resume {owner}");
+                }
+                rows.push(summary);
+                spans.push((start, start + 1));
+            }
+        }
+        if let Some(r) = self.hidden_row() {
+            rows.push(r);
+            // It sits below the last tree: up/down from that tree can reach it.
+            if let Some(last_span) = spans.last_mut() {
+                last_span.1 += 1;
+            }
+        }
+        (rows, spans)
+    }
+
+    /// The `+N hidden` row at the foot of the work trees, when anything is hidden.
+    fn hidden_row(&self) -> Option<Nav> {
+        let n = self.work_hidden.len();
+        (n > 0).then(|| Nav {
+            text: format!("+{n} hidden · enter restores"),
+            detail: String::new(),
+            mark: "↺",
+            mark_style: Style::new().fg(Color::DarkGray),
+            style: Style::new().fg(Color::DarkGray),
+            anchor: Some(i64::MAX),
+            indent: 0,
+            rank: 0,
+            open: None,
+            goal: None,
+            restore: true,
+        })
+    }
+
+    /// The [start, end) of each objective's selectable rows across the whole panel.
+    fn objective_spans(&self) -> Vec<(usize, usize)> {
+        self.nav_full().1
+    }
+
+    /// Switch this session to the goal named, opening the session it works in.
+    async fn switch_goal(&mut self, goal_id: &str) {
+        let session = self.goals.iter().find(|g| g.id == goal_id).and_then(|g| g.session_id.clone());
+        match session {
+            Some(sid) => {
+                if let Err(e) = self.attach(&sid).await {
+                    self.error(format!("{e:#}"));
+                }
+            }
+            None => self.flash("this goal has not started; it will pick up when it does"),
+        }
+    }
+
+    /// Hide the focused objective from the panel, without dropping any work. It
+    /// stays hidden until the `+N hidden` row restores it, even after a restart.
+    fn clear_objective(&mut self) {
+        let (id, goal) = {
+            let objectives = self.objectives();
+            if objectives.is_empty() {
+                self.flash("nothing to clear");
+                return;
+            }
+            let focused = self.panel_objective.min(objectives.len() - 1);
+            let obj = &objectives[focused];
+            (obj.id.clone(), obj.goal.clone())
+        };
+        self.work_hidden.push(crate::work::HiddenObjective { id, goal: goal.unwrap_or_default() });
+        self.save_hidden();
+        // Focus the next objective along, and keep the selection on a real row.
+        let n = self.objectives().len();
+        self.panel_objective = if n == 0 { 0 } else { self.panel_objective.min(n - 1) };
+        if let Some((start, _)) = self.objective_spans().get(self.panel_objective) {
+            self.panel_sel = *start;
+        } else {
+            self.panel_sel = 0;
+        }
+        self.flash("hidden from the panel; the +N hidden row at the bottom restores it");
+    }
+
+    /// Put back everything hidden from the panel.
+    fn restore_hidden(&mut self) {
+        if self.work_hidden.is_empty() {
+            return;
+        }
+        self.work_hidden.clear();
+        self.save_hidden();
+        self.panel_objective = 0;
+        if let Some((start, _)) = self.objective_spans().first() {
+            self.panel_sel = *start;
+        } else {
+            self.panel_sel = 0;
+        }
+        self.flash("restored");
+    }
+
+    /// Persist the hidden set beside the project's work notes.
+    fn save_hidden(&mut self) {
+        let root = crate::work::root(&self.cfg, &self.paths);
+        if let Err(e) = crate::work::save_hidden(&root, &self.project(), &self.work_hidden) {
+            self.flash(format!("could not save hidden work: {e:#}"));
+        }
     }
 
     /// The project the screen is about: the open session's, or this directory's.
@@ -3649,6 +3915,8 @@ impl App {
                 _ => 0,
             },
             open: None,
+            goal: None,
+            restore: false,
         };
         if active {
             nav.mark = SPINNER[self.spin % SPINNER.len()];
@@ -3705,6 +3973,12 @@ impl App {
     }
 
     fn nav(&self) -> Vec<Nav> {
+        self.nav_full().0
+    }
+
+    /// The panel rows, and for each objective the [start, end) of its selectable
+    /// rows among all the rows — so left/right and up/down can keep their place.
+    fn nav_full(&self) -> (Vec<Nav>, Vec<(usize, usize)>) {
         let heading_style = Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD);
         let dim = Style::new().fg(Color::DarkGray);
         let heading = |text: String| Nav {
@@ -3717,6 +3991,8 @@ impl App {
             indent: 0,
             rank: 0,
             open: None,
+            goal: None,
+            restore: false,
         };
         let row = |text: String, mark: &'static str, style: Style, anchor: i64| Nav {
             text,
@@ -3728,6 +4004,8 @@ impl App {
             indent: 0,
             rank: 0,
             open: None,
+            goal: None,
+            restore: false,
         };
         let agents = self.my_agents();
         let mut rows = Vec::new();
@@ -3776,29 +4054,16 @@ impl App {
                 rows.push(objective);
             }
         }
-        // The work graph, top-level items with their parts beneath: what is unfinished in
-        // this directory, and what this session itself worked on. Work finished in earlier
-        // sessions belongs to their history, which `narsil resume` opens; it is not shown
-        // here, where there would be nothing in the conversation to go to.
-        let mine = |i: &WorkItem| self.work_anchors.contains_key(&i.id) || self.work.descendants(&i.id).iter().any(|d| self.work_anchors.contains_key(&d.id));
-        let shown: Vec<&WorkItem> =
-            self.work.items.iter().filter(|i| i.parent.is_none() && (!i.closed() || mine(i)) && !self.work_cleared.contains(&i.id)).collect();
-        if !shown.is_empty() {
-            let leaves: Vec<&WorkItem> = shown
-                .iter()
-                .flat_map(|t| {
-                    let mut all = self.work.descendants(&t.id);
-                    all.push(t);
-                    all
-                })
-                .filter(|i| self.work.children(&i.id).is_empty() && i.status != "dropped")
-                .collect();
-            let done = leaves.iter().filter(|i| i.status == "done").count();
-            rows.push(heading(format!("WORK · {done}/{} done", leaves.len())));
-            for top in shown {
-                self.work_rows(top, 0, &agents, &mut rows);
-            }
-        }
+        // The work graph, one tree per objective: what is unfinished in this directory,
+        // and what this session itself worked on. Work finished in earlier sessions belongs
+        // to their history, which `narsil resume` opens; it is not shown here, where there
+        // would be nothing in the conversation to go to. The focused objective is expanded;
+        // the others collapse to a one-line summary. `base` is where its selectable rows
+        // begin, so the spans returned line up with the whole panel.
+        let base = rows.iter().filter(|r| r.anchor.is_some()).count();
+        let (work_rows, local) = self.work_section(&agents);
+        let spans: Vec<(usize, usize)> = local.into_iter().map(|(s, e)| (base + s, base + e)).collect();
+        rows.extend(work_rows);
         let loose: Vec<&AgentInfo> =
             agents.iter().copied().filter(|a| !self.work.items.iter().any(|i| i.title == a.objective)).collect();
         if !loose.is_empty() {
@@ -3830,7 +4095,7 @@ impl App {
                 rows.push(row(text.clone(), "•", dim, *anchor));
             }
         }
-        rows
+        (rows, spans)
     }
 
     fn nav_anchors(&self) -> Vec<i64> {
@@ -3845,6 +4110,10 @@ impl App {
         }
         let top = rows.iter().map(|n| n.rank).max().unwrap_or(0);
         let start = if top > 0 { rows.iter().position(|n| n.rank == top).unwrap_or(0) } else { rows.len() - 1 };
+        // Focus the objective the row belongs to, so its tree is the one expanded.
+        if let Some((i, _)) = self.objective_spans().into_iter().enumerate().find(|(_, (lo, hi))| start >= *lo && start < *hi) {
+            self.panel_objective = i;
+        }
         self.panel_focus = true;
         self.panel_sel = start;
         self.jump = rows[start].anchor;
@@ -3852,18 +4121,34 @@ impl App {
 
     /// Keys while the panel has focus. Returns false for keys it does not use.
     fn panel_key(&mut self, key: KeyEvent) -> bool {
-        let anchors = self.nav_anchors();
+        let (rows, spans) = self.nav_full();
+        let anchors: Vec<i64> = rows.iter().filter_map(|n| n.anchor).collect();
         if anchors.is_empty() || key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
         let last = anchors.len() - 1;
         let page = self.view_h.saturating_sub(2).max(1) as i64;
         let before = self.panel_sel;
+        // With several objectives, up/down stays inside the focused one; left/right
+        // moves the focus between them. With one or none, the whole panel is one span.
+        let span = if spans.len() > 1 { spans.get(self.panel_objective).copied() } else { None };
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.panel_sel = self.panel_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.panel_sel = (self.panel_sel + 1).min(last),
-            KeyCode::Home | KeyCode::Char('g') => self.panel_sel = 0,
-            KeyCode::End | KeyCode::Char('G') => self.panel_sel = last,
+            KeyCode::Left => {
+                if spans.len() > 1 {
+                    self.panel_objective = (self.panel_objective + spans.len() - 1) % spans.len();
+                    self.panel_sel = spans[self.panel_objective].0;
+                }
+            }
+            KeyCode::Right => {
+                if spans.len() > 1 {
+                    self.panel_objective = (self.panel_objective + 1) % spans.len();
+                    self.panel_sel = spans[self.panel_objective].0;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.panel_sel = self.panel_sel.saturating_sub(1).max(span.map_or(0, |s| s.0)),
+            KeyCode::Down | KeyCode::Char('j') => self.panel_sel = (self.panel_sel + 1).min(span.map_or(last, |s| s.1.saturating_sub(1))),
+            KeyCode::Home | KeyCode::Char('g') => self.panel_sel = span.map_or(0, |s| s.0),
+            KeyCode::End | KeyCode::Char('G') => self.panel_sel = span.map_or(last, |s| s.1.saturating_sub(1)),
             KeyCode::PageUp => self.scroll_by(page),
             KeyCode::PageDown => self.scroll_by(-page),
             KeyCode::Enter => self.panel_focus = false,
@@ -3874,7 +4159,7 @@ impl App {
             _ => return false,
         }
         self.panel_sel = self.panel_sel.min(last);
-        if self.panel_sel != before || matches!(key.code, KeyCode::Home | KeyCode::End | KeyCode::Up | KeyCode::Down) {
+        if self.panel_sel != before || matches!(key.code, KeyCode::Home | KeyCode::End | KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right) {
             self.jump = Some(anchors[self.panel_sel]);
         }
         true
@@ -3887,20 +4172,39 @@ impl App {
         let focus = self.panel_focus;
         let on_agent =
             focus && rows.iter().filter(|n| n.anchor.is_some()).nth(self.panel_sel).is_some_and(|n| n.open.is_some());
-        let (panel, back) = (self.keys.label(Action::Panel), self.keys.label(Action::Interrupt));
-        let hint = match (focus, on_agent) {
-            (false, _) => format!(" {panel} "),
-            (true, true) => format!(" ↑↓ jump · enter open · {back} live "),
-            (true, false) => format!(" ↑↓ jump · {back} live "),
-        };
-        let title = if self.goal.is_some() || self.objective().is_some() {
-            " objectives "
-        } else if rows.is_empty() {
-            " activity "
-        } else if self.work.items.is_empty() {
-            " agents "
+        let (panel, back, clear) = (
+            self.keys.label(Action::Panel),
+            self.keys.label(Action::Interrupt),
+            self.keys.label(Action::ClearObjective),
+        );
+        let n_objectives = self.objectives().len();
+        let hint = if focus {
+            let wide = match on_agent {
+                true => format!(" ↑↓ jump · enter open · {clear} clear · {back} live "),
+                false => format!(" ↑↓ jump · {clear} clear · {back} live "),
+            };
+            // A narrow panel cannot fit the words; fall back to just the keys.
+            if wide.chars().count() + 2 > area.width as usize {
+                match on_agent {
+                    true => format!(" ↑↓ · enter · {clear} clear "),
+                    false => format!(" ↑↓ · {clear} clear "),
+                }
+            } else {
+                wide
+            }
         } else {
-            " work "
+            format!(" {panel} ")
+        };
+        let title: String = if self.goal.is_some() || self.objective().is_some() {
+            " objectives ".into()
+        } else if rows.is_empty() {
+            " activity ".into()
+        } else if self.work.items.is_empty() {
+            " agents ".into()
+        } else if n_objectives > 1 {
+            format!(" work {}/{} ", self.panel_objective.min(n_objectives - 1) + 1, n_objectives)
+        } else {
+            " work ".into()
         };
         let block = UiBlock::bordered()
             .border_style(Style::new().fg(if focus { Color::LightBlue } else { Color::DarkGray }))
@@ -4639,7 +4943,136 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{side_widths, vault_notes_matching};
+    use super::*;
+    use crate::config::KeysConfig;
+    use crate::work::HiddenObjective;
+
+    /// A goal as the panel names a work tree by.
+    fn goal(id: &str, objective: &str) -> Goal {
+        Goal {
+            id: id.into(),
+            objective: objective.into(),
+            cwd: String::new(),
+            model: String::new(),
+            status: String::new(),
+            note: String::new(),
+            session_id: None,
+            iterations: 0,
+            created_at: 0,
+            updated_at: 0,
+            done_when: String::new(),
+            resumed_at: 0,
+            limit_until: 0,
+            limit_turn: 0,
+        }
+    }
+
+    /// A work item with just the fields the tree tests care about.
+    fn item(id: &str, title: &str, status: &str) -> WorkItem {
+        WorkItem { id: id.into(), title: title.into(), status: status.into(), ..Default::default() }
+    }
+
+    /// An `App` holding `work` and `goals`, isolated in a temp dir, with an unconnected
+    /// `Conn` — enough for the pure-display methods these tests exercise.
+    fn app(work: Vec<WorkItem>, goals: Vec<Goal>) -> App {
+        let dir = std::env::temp_dir().join(format!("narsil-tui-{}-{}", std::process::id(), crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { config_dir: dir.join("config"), data_dir: dir.join("data"), state_dir: dir.join("state"), runtime_dir: dir.join("run") };
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            paths,
+            Config::default(),
+            Store::open_memory().unwrap(),
+            "/home/me/Code/personal-site".into(),
+            Conn::dummy(),
+            bg_tx,
+            Arc::new(KeyMap::from_config(&KeysConfig::default())),
+        );
+        app.work = Overview { items: work };
+        app.goals = goals;
+        app
+    }
+
+    #[test]
+    fn objectives_group_work_into_trees_and_label_them() {
+        let mut a = item("a", "Fix the roof", "open");
+        a.goal = "g1".into();
+        let b = item("b", "Paint the shed", "open");
+        let c = item("c", "Old done tree", "done");
+        let mut d = item("d", "Closed but anchored", "done");
+        d.goal = "g3".into();
+        let mut e = item("e", "A part, not a tree", "open");
+        e.parent = Some("a".into());
+        let mut f = item("f", "Hidden by its goal", "open");
+        f.goal = "g4".into();
+        let h = item("h", "Hidden by its id", "open");
+
+        let goals = vec![
+            goal("g1", "Repair the roof"),
+            goal("g2", "Finished tree"),
+            goal("g3", "Kept goal"),
+            goal("g4", "Secret"),
+        ];
+        let mut app = app(vec![a, b, c, d, e, f, h], goals);
+        // A closed tree stays only while this session has touched it; h and f are hidden.
+        app.work_anchors.insert("d".into(), 1);
+        app.work_hidden = vec![HiddenObjective { id: "h".into(), goal: String::new() }, HiddenObjective { id: String::new(), goal: "g4".into() }];
+
+        let objectives = app.objectives();
+        let ids: Vec<&str> = objectives.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "d"]);
+        // The goal's objective names the tree; a tree without a goal falls back to its title.
+        assert_eq!(objectives[0].label, "Repair the roof");
+        assert_eq!(objectives[0].goal, Some("g1".to_string()));
+        assert_eq!(objectives[1].label, "Paint the shed");
+        assert_eq!(objectives[1].goal, None);
+        assert_eq!(objectives[2].label, "Kept goal");
+        assert_eq!(objectives[2].goal, Some("g3".to_string()));
+    }
+
+    #[test]
+    fn work_section_expands_the_focused_tree_and_collapses_the_rest() {
+        let mut a = item("a", "Alpha", "open");
+        a.goal = "g1".into();
+        let mut a1 = item("a1", "Alpha step", "done");
+        a1.parent = Some("a".into());
+        let b = item("b", "Beta", "open");
+
+        let mut app = app(vec![a, a1, b], vec![goal("g1", "Launch the alpha")]);
+        app.panel_objective = 0; // focus on Alpha
+        app.work_hidden = vec![HiddenObjective { id: "gone".into(), goal: String::new() }];
+
+        let (rows, spans) = app.work_section(&[]);
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts[0], "WORK · 1/2 done");
+        assert_eq!(texts[1], "◆ Launch the alpha");
+        assert!(texts[2].starts_with("Alpha"), "{texts:?}");
+        assert_eq!(texts[3], "Alpha step");
+        assert_eq!(texts[4], "▸ Beta · 0/1");
+        assert_eq!(texts[5], "+1 hidden · enter restores");
+        // The focused tree's root row carries the goal so enter switches to it; the
+        // collapsed tree carries its own (here none). The hidden row asks to restore.
+        assert_eq!(rows[2].goal, Some("g1".to_string()));
+        assert_eq!(rows[4].goal, None);
+        assert!(rows[5].restore);
+        // The focused tree spans its own rows; the collapsed tree and the hidden row
+        // together form the second span, so up/down from a tree can reach the restore row.
+        assert_eq!(spans, vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn work_section_shows_the_hidden_row_when_everything_is_hidden() {
+        let mut a = item("a", "Alpha", "open");
+        a.goal = "g1".into();
+        let mut app = app(vec![a], vec![goal("g1", "Launch the alpha")]);
+        app.work_hidden = vec![HiddenObjective { id: "a".into(), goal: "g1".into() }];
+
+        let (rows, spans) = app.work_section(&[]);
+        assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+        assert_eq!(rows[0].text, "+1 hidden · enter restores");
+        assert!(rows[0].restore);
+        assert!(spans.is_empty());
+    }
 
     #[test]
     fn vault_notes_filter_by_path_and_ignore_case() {

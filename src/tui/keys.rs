@@ -22,6 +22,7 @@ pub enum Action {
     ScrollUp,
     ScrollDown,
     Files,
+    ClearObjective,
 }
 
 /// One key with its modifiers.
@@ -133,7 +134,7 @@ pub struct KeyMap {
 }
 
 /// Every rebindable action: its name in `[keys]`, what it does, and the group it is listed under.
-const ACTIONS: [(Action, &str, &str, &str); 15] = [
+const ACTIONS: [(Action, &str, &str, &str); 16] = [
     (Action::NewTab, "new_tab", "open a new tab with a fresh session", "Tabs"),
     (Action::CloseTab, "close_tab", "close this tab (its work carries on)", "Tabs"),
     (Action::NextTab, "next_tab", "next tab", "Tabs"),
@@ -148,6 +149,7 @@ const ACTIONS: [(Action, &str, &str, &str); 15] = [
     (Action::ScrollUp, "scroll_up", "scroll the conversation up", "Session"),
     (Action::ScrollDown, "scroll_down", "scroll the conversation down", "Session"),
     (Action::Files, "files", "complete a command; else pop the file explorer in and out", "Session"),
+    (Action::ClearObjective, "clear_objective", "hide the focused objective from the panel (non-destructive)", "Session"),
     (Action::Quit, "quit", "leave narsil (work carries on)", "Session"),
 ];
 
@@ -244,7 +246,7 @@ impl KeyMap {
             out.push(format!("  {keys:<26} {does}"));
         }
         out.push(String::new());
-        out.push("In the side panel: up/down move, enter opens a subagent, esc returns to the latest messages.".to_string());
+        out.push("In the side panel: up/down move, left/right switch objective, enter opens or switches, x hides it.".to_string());
         out.push("When asked to approve: y allow, a always allow that tool, n deny.".to_string());
         out.push(String::new());
         out.push("The right-hand column is the name to use under [keys] in config.toml to rebind an action,".to_string());
@@ -290,6 +292,8 @@ mod tests {
         assert_eq!(map.action(&key(KeyCode::BackTab, KeyModifiers::SHIFT)), Some(Action::Panel), "shift+tab, as a terminal reports it");
         assert_eq!(map.label(Action::Files), "tab");
         assert_eq!(map.label(Action::Panel), "shift+tab");
+        assert_eq!(map.action(&key(KeyCode::Char('x'), KeyModifiers::NONE)), Some(Action::ClearObjective));
+        assert_eq!(map.label(Action::ClearObjective), "x");
         assert_eq!(map.action(&key(KeyCode::Esc, KeyModifiers::NONE)), Some(Action::Interrupt));
         assert_eq!(map.action(&key(KeyCode::Char('t'), KeyModifiers::NONE)), None, "plain typing is never an action");
         assert_eq!(map.action(&key(KeyCode::Char('g'), KeyModifiers::CONTROL)), Some(Action::GotoTab));
@@ -298,7 +302,7 @@ mod tests {
         assert_eq!(map.label(Action::Keys), "f1 / alt+k");
         let listing = map.listing().join("\n");
         assert!(!listing.contains("alt+1"), "a key the terminal may keep is not listed unless it was asked for");
-        for expected in ["ctrl+t", "new_tab", "ctrl+g", "then 1 … 9", "Typing (fixed)"] {
+        for expected in ["ctrl+t", "new_tab", "ctrl+g", "then 1 … 9", "Typing (fixed)", "clear_objective", "left/right switch objective"] {
             assert!(listing.contains(expected), "{expected}");
         }
     }

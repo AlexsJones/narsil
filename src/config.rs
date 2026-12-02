@@ -214,6 +214,7 @@ pub struct KeysConfig {
     pub scroll_up: String,
     pub scroll_down: String,
     pub files: String,
+    pub clear_objective: String,
     pub quit: String,
 }
 
@@ -237,6 +238,7 @@ impl Default for KeysConfig {
             scroll_up: "pageup".into(),
             scroll_down: "pagedown".into(),
             files: "tab".into(),
+            clear_objective: "x".into(),
             quit: "ctrl+d".into(),
         }
     }
@@ -260,6 +262,7 @@ impl KeysConfig {
             "scroll_up" => &self.scroll_up,
             "scroll_down" => &self.scroll_down,
             "files" => &self.files,
+            "clear_objective" => &self.clear_objective,
             "quit" => &self.quit,
             _ => "",
         }
