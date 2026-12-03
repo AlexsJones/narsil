@@ -1,6 +1,7 @@
 //! The terminal UI: a client of the daemon. Closing it never stops any work;
 //! reopening it shows the session exactly as the daemon has it.
 
+mod clipboard;
 mod complete;
 mod files;
 mod help;
@@ -309,6 +310,8 @@ struct App {
     input: InputBox,
     scroll: usize,
     view_h: usize,
+    /// The `[Copy]` tags on screen at the last draw: (row, first column, end column, text to copy).
+    copy_hits: Vec<(u16, u16, u16, String)>,
     run_state: String,
     overlay: Overlay,
     approvals: VecDeque<ApprovalInfo>,
@@ -1111,6 +1114,7 @@ impl App {
             input: InputBox::new(history),
             scroll: 0,
             view_h: 20,
+            copy_hits: Vec::new(),
             run_state: "idle".into(),
             overlay: Overlay::None,
             approvals: VecDeque::new(),

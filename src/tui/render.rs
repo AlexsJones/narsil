@@ -74,8 +74,8 @@ pub struct Entry {
     pub item: Item,
     /// The transcript message this item came from (0 for local notices).
     pub msg_id: i64,
-    /// Rendered lines, valid for one (width, expanded) combination.
-    cache: Option<(usize, bool, Vec<Line<'static>>)>,
+    /// Rendered lines and their copy boxes, valid for one (width, expanded) combination.
+    cache: Option<(usize, bool, Vec<Line<'static>>, Vec<CopyBox>)>,
 }
 
 impl Entry {
@@ -92,17 +92,34 @@ impl Entry {
         self.cache = None;
     }
 
-    /// `cwd` is the session's working directory; paths under it are shown relative.
-    pub fn lines(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) -> &[Line<'static>] {
+    fn refresh(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) {
         let animated = match &self.item {
             Item::Tool { running, agents, .. } => *running || agents.iter().any(|a| a.state == "running"),
             _ => false,
         };
-        let stale = !matches!(&self.cache, Some((w, e, _)) if *w == width && *e == expanded);
+        let stale = !matches!(&self.cache, Some((w, e, ..)) if *w == width && *e == expanded);
         if stale || animated {
-            self.cache = Some((width, expanded, render(&self.item, width, expanded, spin, cwd)));
+            let (lines, copies) = match &self.item {
+                Item::Assistant { text } => markdown_with_copies(text, width),
+                _ => (render(&self.item, width, expanded, spin, cwd), Vec::new()),
+            };
+            self.cache = Some((width, expanded, lines, copies));
         }
-        &self.cache.as_ref().expect("just rendered").2
+    }
+
+    /// `cwd` is the session's working directory; paths under it are shown relative.
+    /// The transcript draws through [`Entry::rendered`], which also has the copy boxes.
+    #[cfg(test)]
+    pub fn lines(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) -> &[Line<'static>] {
+        self.rendered(width, expanded, spin, cwd).0
+    }
+
+    /// The lines as [`Entry::lines`] gives them, and the `[Copy]` boxes on them (their
+    /// `line` indexes the lines returned here).
+    pub fn rendered(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) -> (&[Line<'static>], &[CopyBox]) {
+        self.refresh(width, expanded, spin, cwd);
+        let (_, _, lines, copies) = self.cache.as_ref().expect("just rendered");
+        (lines, copies)
     }
 }
 
@@ -250,12 +267,40 @@ fn list_indent(line: &str) -> usize {
     if marker == 0 { 0 } else { lead + marker }
 }
 
+/// The visible text of the clickable tag at the top of every fenced code block.
+const COPY_TAG: &str = "[Copy]";
+
+/// A clickable copy affordance on one fenced code block: the line it sits on
+/// (an index into the same lines this came back with), the column span of
+/// the tag itself, and the block's raw, unwrapped text to copy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyBox {
+    pub line: usize,
+    pub col_start: u16,
+    pub col_end: u16,
+    pub text: String,
+}
+
+fn copy_tag_style() -> Style {
+    Style::new().fg(Color::Black).bg(Color::Cyan)
+}
+
 /// A light markdown rendering: headings, fenced code, tables, lists, inline code and bold.
 pub fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
+    markdown_with_copies(text, width).0
+}
+
+/// As [`markdown`], but also reports a `[Copy]` box for every fenced code block,
+/// so a click on it can send the block's exact, unwrapped text to the clipboard.
+pub fn markdown_with_copies(text: &str, width: usize) -> (Vec<Line<'static>>, Vec<CopyBox>) {
     let base = Style::new();
     let mut lines = Vec::new();
+    let mut copies: Vec<CopyBox> = Vec::new();
     let mut fenced = false;
     let mut rows: Vec<Vec<String>> = Vec::new();
+    // While inside a fence: its header's CopyBox (text still being filled in) and the
+    // index copies will live at once it's pushed, so it doesn't duplicate on close.
+    let mut block: Option<CopyBox> = None;
     for raw in text.trim_end().split('\n') {
         let trimmed = raw.trim_start();
         match table_cells(raw).filter(|_| !fenced) {
@@ -268,13 +313,29 @@ pub fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
         }
         if trimmed.starts_with("```") {
             fenced = !fenced;
-            let label = trimmed.trim_start_matches('`').trim();
-            if fenced && !label.is_empty() {
-                lines.push(Line::styled(format!("  {label}"), dim()));
+            if fenced {
+                // Clip a long label so the tag stays on screen, where it can be clicked.
+                let budget = width.saturating_sub(COPY_TAG.width() + 3);
+                let label = trimmed.trim_start_matches('`').trim();
+                let label = if budget == 0 { String::new() } else { clip(label, budget) };
+                let prefix = if label.is_empty() { "  ".to_string() } else { format!("  {label} ") };
+                let col_start = prefix.width() as u16;
+                let tag = Span::styled(COPY_TAG, copy_tag_style());
+                let col_end = col_start + tag.width() as u16;
+                lines.push(Line::from(vec![Span::styled(prefix, dim()), tag]));
+                block = Some(CopyBox { line: lines.len() - 1, col_start, col_end, text: String::new() });
+            } else if let Some(copy) = block.take() {
+                copies.push(copy);
             }
             continue;
         }
         if fenced {
+            if let Some(copy) = &mut block {
+                if !copy.text.is_empty() {
+                    copy.text.push('\n');
+                }
+                copy.text.push_str(raw);
+            }
             for piece in wrap(raw, width.saturating_sub(2)) {
                 lines.push(Line::styled(format!("  {piece}"), Style::new().fg(Color::Cyan)));
             }
@@ -302,7 +363,13 @@ pub fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
     if !rows.is_empty() {
         lines.extend(table(&rows, width));
     }
-    lines
+    // Text ended with an unclosed fence: still offer to copy what was seen.
+    if let Some(copy) = block.take()
+        && !copy.text.is_empty()
+    {
+        copies.push(copy);
+    }
+    (lines, copies)
 }
 
 fn prefixed(text: &str, width: usize, first: &str, rest: &str, style: Style) -> Vec<Line<'static>> {
@@ -592,7 +659,50 @@ mod tests {
     fn markdown_strips_markers_and_keeps_code_verbatim() {
         let md = "# Title\nSome **bold** and `code` text.\n```rust\nlet x = \"**not bold**\";\n```\ndone";
         let lines = text_of(&markdown(md, 60));
-        assert_eq!(lines, vec!["Title", "Some bold and code text.", "  rust", "  let x = \"**not bold**\";", "done"]);
+        assert_eq!(lines, vec!["Title", "Some bold and code text.", "  rust [Copy]", "  let x = \"**not bold**\";", "done"]);
+    }
+
+    #[test]
+    fn code_blocks_get_a_copy_box_with_their_raw_text() {
+        let md = "Run this:\n```sh\ncargo build \\\n  --release\n```\n\n```\n| not | a table |\n```\nafter";
+        let (lines, copies) = markdown_with_copies(md, 60);
+        assert_eq!(
+            text_of(&lines),
+            vec!["Run this:", "  sh [Copy]", "  cargo build \\", "    --release", "", "  [Copy]", "  | not | a table |", "after"]
+        );
+        // The tag sits right after the label, and its span is what a click must land on.
+        let first = &copies[0];
+        assert_eq!((first.line, first.col_start, first.col_end), (1, 5, 11));
+        assert_eq!(first.text, "cargo build \\\n  --release");
+        let second = &copies[1];
+        assert_eq!((second.line, second.col_start, second.col_end), (5, 2, 8));
+        assert_eq!(second.text, "| not | a table |");
+        assert_eq!(copies.len(), 2);
+    }
+
+    #[test]
+    fn unclosed_fence_still_offers_a_copy_box() {
+        let (lines, copies) = markdown_with_copies("```py\nprint(1)", 40);
+        assert_eq!(text_of(&lines), vec!["  py [Copy]", "  print(1)"]);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].text, "print(1)");
+    }
+
+    #[test]
+    fn long_fence_label_is_clipped_so_the_copy_tag_stays_in_the_pane() {
+        let (lines, copies) = markdown_with_copies("```a-very-long-language-label-indeed\nx\n```", 20);
+        assert_eq!(copies.len(), 1);
+        let copy = &copies[0];
+        assert!(copy.col_end <= 20, "tag ends at {} in a 20-wide pane", copy.col_end);
+        assert_eq!(copy.col_end - copy.col_start, 6);
+        let header: String = lines[copy.line].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(header.ends_with("[Copy]"), "header was {header:?}");
+        assert_eq!(header.width() as u16, copy.col_end);
+        // A pane too narrow for any label drops the label and keeps the bare tag (it still
+        // overflows a 3-wide pane; that is the pane's problem, not a panic).
+        let (tiny_lines, tiny) = markdown_with_copies("```rust\nx\n```", 3);
+        assert_eq!(text_of(&tiny_lines)[0], "  [Copy]");
+        assert_eq!((tiny[0].col_start, tiny[0].col_end), (2, 8));
     }
 
     #[test]
@@ -615,8 +725,8 @@ mod tests {
         assert!(lines.iter().all(|l| l.width() <= 30), "{lines:#?}");
         assert!(lines.len() > 3 && lines[2].starts_with("A      │ "), "{lines:#?}");
         assert!(lines[3].starts_with("       │ "), "{lines:#?}");
-        // A pipe inside a code block is not a table.
-        assert_eq!(text_of(&markdown("```\n| not | a table |\n```", 40)), vec!["  | not | a table |"]);
+        // A pipe inside a code block is not a table (and an unlabeled block still gets its tag).
+        assert_eq!(text_of(&markdown("```\n| not | a table |\n```", 40)), vec!["  [Copy]", "  | not | a table |"]);
     }
 
     #[test]

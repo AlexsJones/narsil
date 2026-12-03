@@ -175,6 +175,17 @@ under `[tui]` in `config.toml`, and `/theme gruvbox` sets one directly.
 A theme sets what everything stands on as well as the colours, so it looks the same whatever the
 terminal's own palette is. On a terminal without 24-bit colour the nearest of 256 colours are used.
 
+## Copying code
+
+Each fenced code block in a reply from the model has a `[Copy]` tag at the end of its header line,
+after the language name. Click the tag to copy the block's text to the clipboard exactly as the model
+wrote it, without the wrapping the window applies. The copy is sent through the terminal as an OSC 52
+sequence, so it works the same on macOS and Linux, and over SSH. It needs a terminal that accepts
+OSC 52 clipboard writes, and the mouse on (`mouse` under `[tui]`, the default). The tag is shown only
+on code in the model's replies: tool output, your own messages and thinking have none. Only tags on
+screen can be clicked, and clicks are ignored while a window is open. narsil confirms each copy in the
+status line.
+
 ## Commands
 
 Slash commands complete as you type: the rest of the best match shows dimmed, tab or the right arrow
