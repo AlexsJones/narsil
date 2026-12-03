@@ -277,14 +277,18 @@ Hold `/` down in an empty input and the commands come up as a strip above the in
 the key starts to repeat. Run the mouse left and right: the command under the pointer lights up,
 with what it does on the line below, and a strip too long for the window slides under the pointer
 so that one pass crosses all of them. A click on the bar runs the lit command; one that has to be
-told something (`/goal`, `/cd`) is put in the input for you to finish. The left and right arrows
-and enter work it from the keyboard, and a letter jumps to the commands that start with it: `c`
-goes to `/continue`, `c` again to the next one starting with c, while letters that spell on (`c`,
-`o`, `m`) narrow to `/compact`; a letter no command starts with goes to the nearest that one does.
-Esc, a click elsewhere, or typing anything else puts it away. The
-bar stays up once the key is let go, so there is no need to keep holding it.
+told something (`/goal`, `/cd`) is put in the input for you to finish. Nothing is lit until you
+move the mouse or press a key, so enter cannot run a command you did not choose.
 
-A single `/` is still the start of a command typed by hand; typing `//` is the same as holding it.
+From the keyboard, the left and right arrows move the light and enter runs it, and letters jump:
+`k`, `e` goes to `/keys`, the same first letter again goes to the next command starting with it,
+and a letter no command starts with goes to the nearest that one does. Letters typed more than a
+second apart start a new word. Esc, a click elsewhere, or typing anything else puts the bar away.
+
+The bar stays up once the key is let go, so there is no need to keep holding it; and if the key
+is still down when the bar closes, what it goes on repeating is not typed anywhere. A `/` typed
+once is still the start of a command typed by hand, and `//` typed at the start of a message is
+two slashes: it takes the third, close behind, that only a held key sends.
 
 `/config` lists every setting in `config.toml`, in the file's order, with the comment that says what
 it is for. Enter switches a true/false setting or starts typing a new value (a list as words and

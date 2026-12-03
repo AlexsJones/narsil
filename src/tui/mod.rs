@@ -336,8 +336,8 @@ struct App {
     /// The quick bar of slash commands, while it is up, and where it was last drawn.
     quick: Option<quick::Bar>,
     quick_at: Rect,
-    /// The column the mouse was last seen at, for the bar to open under it.
-    pointer: Option<u16>,
+    /// The slashes as they arrive, to tell the key held down from the key typed.
+    slashes: quick::Slashes,
     /// Set once the cluster read failed because there is no kubeconfig to
     /// infer; the strip then stays away rather than complain, until a read
     /// succeeds (through the /k8snodes window) or narsil restarts.
@@ -652,6 +652,8 @@ impl Tabs {
 
     fn go_to(&mut self, index: usize) {
         if index < self.tabs.len() {
+            // The quick bar does not wait behind in the tab that is left.
+            self.app().close_quick();
             self.active = index;
             let app = self.app();
             app.unseen = false;
@@ -1152,7 +1154,7 @@ impl App {
             k8s_strip_at: None,
             quick: None,
             quick_at: Rect::default(),
-            pointer: None,
+            slashes: quick::Slashes::default(),
             k8s_no_config: false,
             run_state: "idle".into(),
             overlay: Overlay::None,
@@ -3564,18 +3566,19 @@ impl App {
 
     // ---- input ------------------------------------------------------------
 
-    /// Bring up the quick bar, under the pointer if it is known where that is. Not over a
-    /// window or a question that is waiting for its own keys.
-    fn open_quick(&mut self, pointer: Option<u16>) {
+    /// Bring up the quick bar. Not over a window or a question that is waiting for its own keys.
+    fn open_quick(&mut self) {
         if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || self.quick.is_some() {
             return;
         }
-        self.quick = Some(quick::Bar::open(self.last_width as usize, pointer.map(usize::from)));
+        self.quick = Some(quick::Bar::open());
         self.dirty = true;
     }
 
     fn close_quick(&mut self) {
         if self.quick.take().is_some() {
+            // The key may still be down: what it goes on repeating is not typing.
+            self.slashes.closed(Instant::now());
             self.dirty = true;
         }
     }
@@ -3628,7 +3631,7 @@ impl App {
                     KeyCode::Char('/') => return true,
                     // A letter jumps to the commands that start with it.
                     KeyCode::Char(c) if c.is_ascii_alphabetic() && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                        bar.jump(width, c)
+                        bar.jump(width, c, Instant::now())
                     }
                     // Anything else goes on as if the bar had not been there.
                     _ => {
@@ -3648,8 +3651,15 @@ impl App {
     }
 
     async fn on_term(&mut self, ev: TermEvent) {
-        if let TermEvent::Mouse(m) = &ev {
-            self.pointer = Some(m.column);
+        // A slash from a key still held down after the quick bar closed is thrown away, before
+        // it can be typed into the input or into whatever window the bar opened.
+        if let TermEvent::Key(key) = &ev
+            && key.kind != KeyEventKind::Release
+            && key.code == KeyCode::Char('/')
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.slashes.seen(Instant::now())
+        {
+            return;
         }
         if self.quick_event(&ev).await {
             return;
@@ -3880,11 +3890,11 @@ impl App {
                     self.toggle_panel();
                 }
             }
-            // A second slash on the heels of the first is the key held down: the commands come
-            // up in the quick bar, and the slash that started it is taken back.
-            KeyCode::Char('/') if !ctrl && !alt && quick::held(&self.input.text) => {
+            // A third slash on the heels of the second is the key held down: the commands come
+            // up in the quick bar, and the slashes that led to it are taken back.
+            KeyCode::Char('/') if !ctrl && !alt && self.slashes.held(&self.input.text) => {
                 self.input.clear();
-                self.open_quick(self.pointer);
+                self.open_quick();
             }
             KeyCode::Char(c) if !ctrl && !alt => {
                 let mut buf = [0u8; 4];
@@ -4972,12 +4982,17 @@ impl App {
         let width = area.width as usize;
         let lit = Style::new().fg(Color::Black).bg(Color::LightBlue).add_modifier(Modifier::BOLD);
         let strip: Vec<Span> = bar.pieces(width).into_iter().map(|(text, on)| if on { Span::styled(text, lit) } else { Span::raw(text) }).collect();
-        let keys = "click or enter runs · a letter jumps · ←/→ · esc closes ";
-        let about = match bar.about() {
-            Some(about) => format!(" {about}"),
-            None => " move the mouse across".to_string(),
+        // With the mouse off there is nothing to move across it or click.
+        let (keys, idle) = if self.cfg.tui.mouse {
+            ("click or enter runs · a letter jumps · ←/→ · esc closes ", "move the mouse across, or type a letter")
+        } else {
+            ("enter runs · a letter jumps · ←/→ · esc closes ", "type a letter, or ←/→")
         };
-        let about = first_line(&about, width.saturating_sub(keys.chars().count() + 2));
+        let about = bar.about().unwrap_or_else(|| idle.to_string());
+        let about = format!(" {}", first_line(&about, width.saturating_sub(2)));
+        // What the lit command does comes first; the keys are said in what room that leaves.
+        let room = width.saturating_sub(about.chars().count() + 2);
+        let keys = [keys, "esc closes "].into_iter().find(|k| k.chars().count() <= room).unwrap_or("");
         let gap = width.saturating_sub(about.chars().count() + keys.chars().count());
         let under = Line::from(vec![
             Span::styled(about, Style::new().fg(Color::LightBlue)),
@@ -6013,77 +6028,153 @@ mod tests {
         use crossterm::event::MouseEvent;
         let mouse = |kind, column, row| TermEvent::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
         let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let about = |app: &App| app.quick.as_ref().unwrap().about();
         let mut app = app(Vec::new(), Vec::new());
-        app.last_width = 60;
         app.quick_at = Rect::new(0, 10, 60, 2);
 
-        // It opens with the command under the pointer lit, and the mouse moves the light.
-        app.open_quick(Some(0));
-        assert_eq!(app.quick.as_ref().unwrap().about().as_deref(), Some("/goal <what to achieve> · start a goal here"));
+        // It opens with nothing lit, wherever the mouse was left; moving the mouse lights a command.
         app.on_term(mouse(MouseEventKind::Moved, 59, 3)).await;
-        assert!(app.quick.as_ref().unwrap().about().unwrap().starts_with("/quit "), "any row: only left and right count");
+        app.open_quick();
+        assert_eq!(about(&app), None);
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none() && app.input.is_empty(), "enter with nothing lit runs nothing");
+        app.open_quick();
+        app.on_term(mouse(MouseEventKind::Moved, 59, 3)).await;
+        assert!(about(&app).unwrap().starts_with("/quit "), "any row: only left and right count");
         // A click on the bar picks: a command that has to be told something waits in the input.
-        app.on_term(mouse(MouseEventKind::Moved, 0, 10)).await;
         app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), 0, 10)).await;
         assert!(app.quick.is_none());
         assert_eq!(app.input.text, "/goal ");
 
         // A click off the bar, and esc, put it away and do nothing else.
         app.input.clear();
-        app.open_quick(Some(0));
+        app.open_quick();
         app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), 0, 3)).await;
         assert!(app.quick.is_none() && app.input.is_empty());
-        app.open_quick(None);
+        app.open_quick();
         app.on_term(key(KeyCode::Esc)).await;
         assert!(app.quick.is_none());
 
-        // The arrows and enter work it from the keyboard; enter with nothing lit does nothing.
-        app.open_quick(None);
-        app.on_term(key(KeyCode::Enter)).await;
-        assert!(app.quick.is_none(), "enter went on to the input, as any other key does");
-        app.open_quick(None);
+        // The arrows and enter work it from the keyboard.
+        app.open_quick();
         app.on_term(key(KeyCode::Right)).await;
         app.on_term(key(KeyCode::Enter)).await;
         assert_eq!(app.input.text, "/goal ");
 
-        // A letter jumps to the commands that start with it, and enter runs or fills as a click does.
+        // Letters jump to the command they spell, and enter runs or fills as a click does.
         app.input.clear();
-        app.open_quick(Some(0));
+        app.open_quick();
         app.on_term(key(KeyCode::Char('r'))).await;
-        assert!(app.quick.as_ref().unwrap().about().unwrap().starts_with("/resume "));
+        assert!(about(&app).unwrap().starts_with("/resume "));
+        app.on_term(key(KeyCode::Char('e'))).await;
+        app.on_term(key(KeyCode::Char('m'))).await;
+        assert!(about(&app).unwrap().starts_with("/remember "));
         app.on_term(key(KeyCode::Enter)).await;
-        assert_eq!(app.input.text, "/resume ");
+        assert_eq!(app.input.text, "/remember ");
 
         // Other typing puts it away and is typed.
         app.input.clear();
-        app.open_quick(Some(0));
+        app.open_quick();
         app.on_term(key(KeyCode::Char('1'))).await;
         assert!(app.quick.is_none());
         assert_eq!(app.input.text, "1");
 
-        // Holding the slash down brings it up: the key repeats, the second slash opens the
-        // bar under the pointer and takes the first back, and the rest are the key still down.
+        // Not over a window that has the keys.
         app.input.clear();
-        app.on_term(mouse(MouseEventKind::Moved, 0, 3)).await;
-        app.on_term(key(KeyCode::Char('/'))).await;
-        assert!(app.quick.is_none() && app.input.text == "/", "one slash is the start of a command");
-        for _ in 0..5 {
-            app.on_term(key(KeyCode::Char('/'))).await;
+        app.overlay = Overlay::Trace;
+        app.open_quick();
+        assert!(app.quick.is_none());
+    }
+
+    #[tokio::test]
+    async fn holding_the_slash_brings_the_quick_bar_up_and_types_nothing() {
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let slash = || TermEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        let mut app = app(Vec::new(), Vec::new());
+        app.quick_at = Rect::new(0, 10, 60, 2);
+
+        // Two slashes are typing: a message can start with them. (Keys arrive here with no
+        // time between them, as a held key's repeats do.)
+        app.on_term(slash()).await;
+        app.on_term(slash()).await;
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "//");
+        // The third is the key held down: the bar comes up, the slashes are taken back, and
+        // the key repeating on under the open bar types nothing.
+        for _ in 0..6 {
+            app.on_term(slash()).await;
         }
-        assert!(app.input.is_empty());
-        assert!(app.quick.as_ref().unwrap().about().unwrap().starts_with("/goal "));
+        assert!(app.quick.is_some() && app.input.is_empty());
+
+        // Picked with the key still down: its repeats do not land in the input after the command.
+        app.on_term(key(KeyCode::Char('g'))).await;
+        app.on_term(key(KeyCode::Enter)).await;
+        for _ in 0..6 {
+            app.on_term(slash()).await;
+        }
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "/goal ", "no slashes after it");
+
+        // Nor does esc with the key still down bring the bar straight back.
+        app.input.clear();
+        app.slashes = quick::Slashes::default();
+        for _ in 0..4 {
+            app.on_term(slash()).await;
+        }
+        assert!(app.quick.is_some());
         app.on_term(key(KeyCode::Esc)).await;
-        // A slash later in what is being typed is a slash.
-        for c in "a//".chars() {
+        for _ in 0..6 {
+            app.on_term(slash()).await;
+        }
+        assert!(app.quick.is_none() && app.input.is_empty());
+
+        // Once the key has come up (time has passed), a slash is a slash again, and slashes
+        // further on in what is typed never bring the bar up.
+        app.slashes = quick::Slashes::default();
+        for c in "a///".chars() {
             app.on_term(key(KeyCode::Char(c))).await;
         }
         assert!(app.quick.is_none());
-        assert_eq!(app.input.text, "a//");
-        app.input.clear();
+        assert_eq!(app.input.text, "a///");
+    }
 
-        // Not over a window that has the keys.
+    #[test]
+    fn the_quick_bar_is_drawn_on_the_two_lines_above_the_input() {
+        let mut app = app(Vec::new(), Vec::new());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
+        let rows = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
+            let buf = term.backend().buffer();
+            (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
+        };
+        app.open_quick();
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        let input = drawn.iter().position(|r| r.contains("enter send")).unwrap();
+        assert_eq!(app.quick_at, Rect::new(0, input as u16 - 2, 70, 2));
+        assert!(drawn[input - 2].starts_with(" /goal  /goals  /continue "), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 1].starts_with(" move the mouse across, or type a letter"), "{:?}", drawn[input - 1]);
+        assert!(drawn[input - 1].trim_end().ends_with("  esc closes"), "what does not fit of the keys is left out: {:?}", drawn[input - 1]);
+
+        // The lit command is the one drawn lit, and said in full underneath.
+        app.quick.as_mut().unwrap().jump(70, 'k', Instant::now());
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        let at = drawn[input - 2].find("/keys").unwrap() as u16;
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(at, input as u16 - 2)].bg, Color::LightBlue);
+        assert_ne!(buf[(at - 2, input as u16 - 2)].bg, Color::LightBlue);
+        assert!(drawn[input - 1].starts_with(" /keys · the key bindings in force"));
+
+        // With the mouse off it does not speak of one.
+        app.cfg.tui.mouse = false;
+        app.quick = Some(quick::Bar::open());
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert!(!drawn[input - 1].contains("mouse") && !drawn[input - 1].contains("click"), "{:?}", drawn[input - 1]);
+
+        // A window that opens meanwhile has the screen: the bar is gone.
         app.overlay = Overlay::Trace;
-        app.open_quick(Some(0));
+        term.draw(|f| app.draw(f, f.area())).unwrap();
         assert!(app.quick.is_none());
     }
 

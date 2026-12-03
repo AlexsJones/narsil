@@ -2,18 +2,60 @@
 //! when `/` is held down. The mouse runs left and right across it, the
 //! command under the pointer lights up, a click runs it.
 
+use std::time::{Duration, Instant};
+
 use super::complete::{COMMANDS, Cmd};
 
-/// Whether a `/` typed now is the key being held: it follows a `/` that is
-/// all there is in the input. A held key repeats, in every terminal, and no
-/// command starts with two slashes.
-pub fn held(input: &str) -> bool {
-    input == "/"
+/// Slashes closer together than this are a key held down and repeating, not
+/// a key pressed again: keyboards repeat many times faster, fingers do not.
+const REPEAT: Duration = Duration::from_millis(200);
+
+/// Letters further apart than this no longer spell the same word.
+const SPELLING: Duration = Duration::from_secs(1);
+
+/// The slashes as they arrive, to tell `/` held down from `/` typed. No
+/// terminal says when a key comes up, but every one repeats a key held down.
+#[derive(Default)]
+pub struct Slashes {
+    last: Option<Instant>,
+    /// The slash that just arrived came on the heels of another.
+    rapid: bool,
+    /// The bar closed with the key still down: what it goes on repeating is
+    /// nobody's typing.
+    draining: bool,
 }
 
-/// How wide a command is on the strip: its name with a space each side.
+impl Slashes {
+    /// A slash arrived. True when it is to be thrown away: the key is still
+    /// down from a bar that has since closed.
+    pub fn seen(&mut self, now: Instant) -> bool {
+        self.rapid = self.last.is_some_and(|at| now.duration_since(at) < REPEAT);
+        self.last = Some(now);
+        self.draining &= self.rapid;
+        self.draining
+    }
+
+    /// The bar closed. If the key is still repeating, the rest of its run is thrown away.
+    pub fn closed(&mut self, now: Instant) {
+        self.draining = self.last.is_some_and(|at| now.duration_since(at) < REPEAT);
+    }
+
+    /// Whether the slash that just arrived is the key held down: the third
+    /// in a row at the start of the input, on the heels of the second. Two
+    /// are left alone, so that a message can start with `//`.
+    pub fn held(&self, input: &str) -> bool {
+        self.rapid && input == "//"
+    }
+}
+
+/// A command as it stands on the strip: its name with a space each side.
+fn label(c: &Cmd) -> String {
+    format!(" {} ", c.name)
+}
+
+/// How wide a command is on the strip.
 fn label_width(c: &Cmd) -> usize {
-    c.name.len() + 2
+    c.name.chars().count() + 2
 }
 
 /// The whole strip's width, every command side by side.
@@ -45,18 +87,17 @@ fn columns_of(i: usize) -> (usize, usize) {
 pub struct Bar {
     pub sel: Option<usize>,
     offset: usize,
-    /// The letters typed to jump to a command, while they still spell the start of one.
+    /// The letters typed to jump to a command, while they still spell the start of one,
+    /// and when the last of them was typed.
     typed: String,
+    typed_at: Option<Instant>,
 }
 
 impl Bar {
-    /// The bar as it opens `width` columns wide, with the pointer at `col` if it is known.
-    pub fn open(width: usize, col: Option<usize>) -> Bar {
-        let mut bar = Bar { sel: None, offset: 0, typed: String::new() };
-        if let Some(col) = col {
-            bar.point(width, col);
-        }
-        bar
+    /// The bar as it opens: nothing is lit until the mouse moves or a key says what. Where
+    /// the mouse was left lying is not a choice.
+    pub fn open() -> Bar {
+        Bar { sel: None, offset: 0, typed: String::new(), typed_at: None }
     }
 
     /// The pointer is at `col` of a bar `width` wide. A strip too long for
@@ -101,14 +142,16 @@ impl Bar {
 
     /// A letter was typed: jump to the command it means. Letters that go on
     /// spelling the start of a name narrow to it (`c`, `o`, `m` is /compact).
-    /// A letter that does not is a first letter again, and the same first
-    /// letter again walks through the commands that start with it. When none
-    /// starts with it, the nearest letter in the alphabet that one does
-    /// stands in.
-    pub fn jump(&mut self, width: usize, letter: char) {
+    /// A letter that does not, or one typed after a pause, is a first letter
+    /// again, and the same first letter again walks through the commands that
+    /// start with it. When none starts with it, the nearest letter in the
+    /// alphabet that one does stands in.
+    pub fn jump(&mut self, width: usize, letter: char, now: Instant) {
         let letter = letter.to_ascii_lowercase();
+        let spelling = !self.typed.is_empty() && self.typed_at.is_some_and(|at| now.duration_since(at) < SPELLING);
+        self.typed_at = Some(now);
         let longer = format!("/{}{letter}", self.typed);
-        if let Some(i) = COMMANDS.iter().position(|c| c.name.starts_with(&longer)) {
+        if spelling && let Some(i) = COMMANDS.iter().position(|c| c.name.starts_with(&longer)) {
             self.typed.push(letter);
             return self.go(width, i);
         }
@@ -131,9 +174,10 @@ impl Bar {
         for (i, c) in COMMANDS.iter().enumerate() {
             let to = from + label_width(c);
             if to > lo && from < hi {
-                let label = format!(" {} ", c.name);
-                let cut = &label[lo.saturating_sub(from)..label.len() - to.saturating_sub(hi)];
-                out.push((cut.to_string(), self.sel == Some(i)));
+                // By characters, not bytes: a name need not be plain ASCII.
+                let (skip, drop) = (lo.saturating_sub(from), to.saturating_sub(hi));
+                let cut: String = label(c).chars().skip(skip).take(to - from - skip - drop).collect();
+                out.push((cut, self.sel == Some(i)));
             }
             from = to;
         }
@@ -165,17 +209,49 @@ mod tests {
         bar.pieces(width).into_iter().filter(|(_, lit)| *lit).map(|(text, _)| text).collect()
     }
 
+    const MS: Duration = Duration::from_millis(1);
+
     #[test]
-    fn a_slash_after_a_lone_slash_is_the_key_held() {
-        assert!(held("/"));
-        assert!(!held("") && !held("/g") && !held("a/") && !held("see /"), "the first slash, or one in a sentence, is typing");
+    fn a_slash_held_down_is_told_from_slashes_typed() {
+        let t0 = Instant::now();
+        // Held: the first, the keyboard's wait, then the repeats close together.
+        let mut s = Slashes::default();
+        assert!(!s.seen(t0) && !s.held(""), "the first slash is typing");
+        assert!(!s.seen(t0 + 500 * MS) && !s.held("/"), "so is the second: after the wait it could be a second press");
+        assert!(!s.seen(t0 + 530 * MS) && s.held("//"), "the third, right behind it, is the key held down");
+        // Typed: `//` to start a message, even quickly, and a third slash at a finger's pace.
+        let mut s = Slashes::default();
+        s.seen(t0);
+        s.seen(t0 + 120 * MS);
+        assert!(!s.held("/"));
+        s.seen(t0 + 400 * MS);
+        assert!(!s.held("//"));
+        // Only at the start of the input.
+        s.seen(t0 + 410 * MS);
+        assert!(!s.held("a//") && !s.held("see //") && !s.held("/"));
+    }
+
+    #[test]
+    fn a_key_still_down_when_the_bar_closes_types_nothing() {
+        let t0 = Instant::now();
+        let mut s = Slashes::default();
+        s.seen(t0);
+        s.closed(t0 + 20 * MS);
+        assert!(s.seen(t0 + 50 * MS) && s.seen(t0 + 80 * MS), "the repeats are thrown away");
+        assert!(!s.seen(t0 + 600 * MS), "a slash after the key came up is a slash");
+        assert!(!s.seen(t0 + 610 * MS), "and so is what follows it");
+        // Closed with the key long since up: nothing to throw away.
+        let mut s = Slashes::default();
+        s.seen(t0);
+        s.closed(t0 + 2000 * MS);
+        assert!(!s.seen(t0 + 2010 * MS));
     }
 
     #[test]
     fn the_pointer_lights_what_is_under_it_and_slides_a_long_strip() {
         let width = 60;
         assert!(strip_width() > width, "the test is of a strip that does not fit");
-        let mut bar = Bar::open(width, None);
+        let mut bar = Bar::open();
         assert_eq!((bar.sel, lit(&bar, width).len()), (None, 0), "nothing is lit until the pointer or a key says so");
         assert!(shown(&bar, width).starts_with(" /goal  /goals "));
 
@@ -217,7 +293,8 @@ mod tests {
     #[test]
     fn a_strip_that_fits_does_not_slide() {
         let width = strip_width() + 20;
-        let mut bar = Bar::open(width, Some(1));
+        let mut bar = Bar::open();
+        bar.point(width, 1);
         assert_eq!(bar.sel, Some(0));
         bar.point(width, width - 1);
         assert_eq!(bar.sel, Some(COMMANDS.len() - 1), "past the strip's end is its last command");
@@ -230,7 +307,7 @@ mod tests {
     #[test]
     fn the_arrows_walk_the_commands_and_keep_the_lit_one_in_view() {
         let width = 40;
-        let mut bar = Bar::open(width, None);
+        let mut bar = Bar::open();
         bar.step(width, true);
         assert_eq!(bar.sel, Some(0));
         for _ in 0..COMMANDS.len() - 1 {
@@ -243,7 +320,7 @@ mod tests {
         assert_eq!((bar.sel, lit(&bar, width)), (Some(0), vec![" /goal ".to_string()]), "round to the start");
         bar.step(width, false);
         assert_eq!(lit(&bar, width), vec![" /quit "], "and back round to the end");
-        assert_eq!(Bar::open(width, None).about(), None);
+        assert_eq!(Bar::open().about(), None);
         assert_eq!(bar.about().as_deref(), Some("/quit · leave; work continues"));
     }
 
@@ -251,41 +328,56 @@ mod tests {
     fn a_letter_jumps_to_the_commands_that_start_with_it() {
         let width = 40;
         let name = |bar: &Bar| COMMANDS[bar.sel.unwrap()].name;
-        let mut bar = Bar::open(width, None);
-        bar.jump(width, 'c');
+        let now = Instant::now();
+        let mut bar = Bar::open();
+        bar.jump(width, 'c', now);
         assert_eq!((name(&bar), lit(&bar, width)), ("/continue", vec![" /continue ".to_string()]), "the first of them, and in view");
         // The same letter again walks through them and comes back round.
         let mut walked = vec![name(&bar)];
         for _ in 0..5 {
-            bar.jump(width, 'c');
+            bar.jump(width, 'c', now);
             walked.push(name(&bar));
         }
         assert_eq!(walked, vec!["/continue", "/compact", "/cd", "/clear", "/cleargoal", "/config"]);
-        bar.jump(width, 'c');
+        bar.jump(width, 'c', now);
         assert_eq!(name(&bar), "/continue");
         // Letters that spell on narrow to a name.
-        let mut bar = Bar::open(width, None);
+        let mut bar = Bar::open();
         for (letter, lands) in [('c', "/continue"), ('o', "/continue"), ('m', "/compact")] {
-            bar.jump(width, letter);
+            bar.jump(width, letter, now);
             assert_eq!(name(&bar), lands, "after {letter}");
         }
         // One that does not spell on is a first letter again.
-        bar.jump(width, 't');
+        bar.jump(width, 't', now);
         assert_eq!(name(&bar), "/trace");
-        bar.jump(width, 'K');
+        bar.jump(width, 'K', now);
         assert_eq!(name(&bar), "/keys", "capitals count as their letter");
         // No command starts with e or x: the nearest letter that one does stands in.
-        let mut bar = Bar::open(width, None);
-        bar.jump(width, 'e');
+        let mut bar = Bar::open();
+        bar.jump(width, 'e', now);
         assert_eq!(name(&bar), "/daemonrestart", "d and f are as near: the earlier letter");
-        bar.jump(width, 'x');
+        bar.jump(width, 'x', now);
         assert_eq!(name(&bar), "/voice");
         // The mouse or an arrow starts the spelling afresh.
-        let mut bar = Bar::open(width, None);
-        bar.jump(width, 'c');
+        let mut bar = Bar::open();
+        bar.jump(width, 'c', now);
         bar.step(width, true);
-        bar.jump(width, 'o');
+        bar.jump(width, 'o', now);
         assert_ne!(name(&bar), "/continue", "o is no longer the second letter of anything");
+        // After a pause the spelling starts afresh: t, then h, is /help and not /theme.
+        let mut bar = Bar::open();
+        bar.jump(width, 't', now);
+        bar.jump(width, 'h', now + SPELLING / 2);
+        assert_eq!(name(&bar), "/theme", "typed together they spell on");
+        let mut bar = Bar::open();
+        bar.jump(width, 't', now);
+        bar.jump(width, 'h', now + SPELLING * 2);
+        assert_eq!(name(&bar), "/help");
+        // And the same letter after a pause still walks on instead of going back to the first.
+        let mut bar = Bar::open();
+        bar.jump(width, 'c', now);
+        bar.jump(width, 'c', now + SPELLING * 2);
+        assert_eq!(name(&bar), "/compact");
         for c in COMMANDS {
             assert!(c.name.as_bytes()[1].is_ascii_lowercase(), "{} starts with a letter to jump to", c.name);
         }

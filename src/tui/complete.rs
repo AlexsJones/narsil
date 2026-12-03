@@ -269,6 +269,8 @@ mod tests {
     fn names_are_unique_lowercase_and_slashed() {
         for (i, c) in COMMANDS.iter().enumerate() {
             assert!(c.name.starts_with('/') && c.name == c.name.to_lowercase() && !c.does.is_empty(), "{}", c.name);
+            // The quick bar jumps to a command by its letters, and lays the names out a column a character.
+            assert!(c.name[1..].chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()), "{}", c.name);
             assert!(!COMMANDS[..i].iter().any(|o| o.name == c.name), "{} is listed twice", c.name);
         }
     }
