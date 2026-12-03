@@ -82,8 +82,6 @@ You can see what it did, what it is doing, and whose work each line is.
   loaded they are, and the accelerators attached to each — read with kube-rs, so no kubectl needed.
   One node a box, its GPUs as blocks inside it; open one to search and sort the pods running on it:
 
-<p align="center"><img src="docs/img/k8snodes.png" alt="The Kubernetes nodes window: a summary line over node boxes, each with its name, ready state, CPUs, memory, taints and a row of blocks per accelerator kind, one node drawn yellow as not ready" width="880"></p>
-
 <p align="center"><sub><code>/k8snodes</code>: the cluster behind kubeconfig, a node a box; the yellow one is not ready.</sub></p>
 
 [Observability](docs/observability.md) · [The terminal UI](docs/tui.md#kubernetes)
