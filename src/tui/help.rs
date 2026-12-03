@@ -129,6 +129,12 @@ pub fn sections(keys: &KeyMap) -> Vec<Section> {
             ],
         },
         Section {
+            title: "Kubernetes",
+            rows: vec![
+                Row::new("/k8snodes", "the cluster behind kubeconfig: how many nodes it has, the accelerators attached to them, and which are ready"),
+            ],
+        },
+        Section {
             title: "Memory",
             rows: vec![
                 Row::new("/memory [query]", "list or search"),

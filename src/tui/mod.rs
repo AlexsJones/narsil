@@ -6,6 +6,7 @@ mod complete;
 mod files;
 mod help;
 mod input;
+pub mod k8sview;
 mod keys;
 mod mcp;
 mod models;
@@ -75,6 +76,8 @@ enum Overlay {
     Vault(vault::VaultView),
     /// The MCP servers, as the daemon sees them.
     Mcp(mcp::McpView),
+    /// The Kubernetes cluster behind kubeconfig: its nodes and their accelerators.
+    K8s(k8sview::K8sView),
     /// The manual, searchable.
     Help(help::Help),
     /// Every setting in config.toml, to change, put back to its default, and save.
@@ -252,6 +255,9 @@ enum Bg {
     Viz { live: bool, result: Result<Value, String> },
     /// The connected vault's notes, relative to its root, found off the UI thread.
     VaultNotes { root: std::path::PathBuf, notes: Vec<std::path::PathBuf> },
+    /// The Kubernetes cluster behind kubeconfig, read off the UI thread: its
+    /// nodes and their accelerators, or why they could not be read.
+    K8s(Result<k8sview::Cluster, String>),
 }
 
 /// What to open once the model lists have arrived.
@@ -1237,6 +1243,30 @@ impl App {
         self.poll_mcp();
     }
 
+    /// Open the /k8snodes window and read the cluster behind kubeconfig, off
+    /// the UI thread: its nodes and the accelerators attached to them.
+    fn open_k8s(&mut self) {
+        self.overlay = Overlay::K8s(k8sview::K8sView::new());
+        self.read_k8s();
+    }
+
+    /// Read the cluster again, if the window is the one asking.
+    fn read_k8s(&mut self) {
+        #[cfg(feature = "k8s")]
+        if let Overlay::K8s(view) = &mut self.overlay {
+            view.loading = true;
+            let tx = self.bg_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::k8s::cluster().await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Bg::K8s(result));
+            });
+        }
+        #[cfg(not(feature = "k8s"))]
+        if let Overlay::K8s(view) = &mut self.overlay {
+            view.failed(crate::k8s::disabled::NOT_BUILT.into());
+        }
+    }
+
     /// Ask the daemon how the MCP servers stand, if /mcp is open and it is time.
     fn poll_mcp(&mut self) {
         if let Overlay::Mcp(view) = &mut self.overlay
@@ -1942,6 +1972,14 @@ impl App {
                         }
                     }
                     Err(e) => self.error(format!("voice: {e}")),
+                }
+            }
+            Bg::K8s(result) => {
+                if let Overlay::K8s(view) = &mut self.overlay {
+                    match result {
+                        Ok(c) => view.set(c),
+                        Err(e) => view.failed(e),
+                    }
                 }
             }
         }
@@ -3267,6 +3305,7 @@ impl App {
             "/vault" => self.open_vault(),
             "/config" => self.open_config(),
             "/mcp" => self.open_mcp(),
+            "/k8snodes" => self.open_k8s(),
             "/theme" => {
                 let names = theme::names();
                 if arg.is_empty() {
@@ -3399,9 +3438,15 @@ impl App {
         self.dirty = true;
     }
 
+
     fn scroll_by(&mut self, delta: i64) {
         if let Overlay::Text { scroll, .. } = &mut self.overlay {
             *scroll = (*scroll as i64 - delta).max(0) as usize;
+        } else if let Overlay::K8s(view) = &mut self.overlay {
+            // The boxes are as many lines as the width makes rows of them.
+            view.scroll = (view.scroll as i64 - delta).max(0) as usize;
+            let total = view.lines().len();
+            view.scroll = view.scroll.min(total.saturating_sub(1));
         } else {
             self.scroll = (self.scroll as i64 + delta).max(0) as usize;
         }
@@ -3621,6 +3666,17 @@ impl App {
             self.dirty = true;
             return;
         }
+        if let Overlay::K8s(view) = &mut self.overlay {
+            // The window scrolls its own lines, so it has its own keys.
+            let room = self.view_h.saturating_sub(4).max(1);
+            match view.key(key, room) {
+                k8sview::Act::Nothing => {}
+                k8sview::Act::Close => self.overlay = Overlay::None,
+                k8sview::Act::Refresh => self.read_k8s(),
+            }
+            self.dirty = true;
+            return;
+        }
         if let Overlay::Models(p) = &mut self.overlay {
             // Letters go to the filter here, so this list has its own keys.
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -3815,7 +3871,7 @@ impl App {
                 _ => {}
             },
             // The themes, the trace and the help have their keys taken above.
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) => {}
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::K8s(_) => {}
         }
         if let Some(id) = open {
             self.back_to = None;
@@ -4649,6 +4705,8 @@ impl App {
         let mut target: Option<(i64, usize, usize)> = None; // (message id, first line, end line)
         let cwd = self.session.as_ref().map(|s| s.cwd.clone()).unwrap_or_default();
         let mut all: Vec<Line<'static>> = Vec::new();
+        // Every [Copy] tag in the transcript: (absolute line, first column, end column, text).
+        let mut copies: Vec<(usize, u16, u16, String)> = Vec::new();
         let mut prev_compact = true;
         for e in &mut self.entries {
             if !self.show_thinking && matches!(e.item, Item::Thinking { .. }) {
@@ -4656,7 +4714,7 @@ impl App {
             }
             let compact = matches!(e.item, Item::Tool { .. } | Item::Note { .. } | Item::Thinking { .. });
             let msg_id = e.msg_id;
-            let lines = e.lines(width, self.expanded, self.spin, &cwd);
+            let (lines, boxes) = e.rendered(width, self.expanded, self.spin, &cwd);
             if lines.is_empty() {
                 continue;
             }
@@ -4666,6 +4724,7 @@ impl App {
             }
             let start = all.len();
             all.extend(lines.iter().cloned());
+            copies.extend(boxes.iter().map(|b| (start + b.line, b.col_start, b.col_end, b.text.clone())));
             prev_compact = compact;
             if let Some(a) = anchor {
                 match &mut target {
@@ -4700,6 +4759,15 @@ impl App {
         let start = max_scroll - self.scroll;
         let visible: Vec<Line<'static>> = all.into_iter().skip(start).take(height).collect();
         f.render_widget(Paragraph::new(visible), inner);
+        // Only the tags on screen can be clicked: map each to its cell.
+        self.copy_hits = copies
+            .into_iter()
+            .filter(|(line, ..)| (start..start + height).contains(line))
+            .map(|(line, col_start, col_end, text)| {
+                let row = inner.y + (line - start) as u16;
+                (row, inner.x + col_start, inner.x + col_end, text)
+            })
+            .collect();
         if let (true, Some((_, first, end))) = (self.panel_focus, target) {
             // Mark the selected stretch of conversation in the left margin.
             for line in first.max(start)..end.min(start + height) {
@@ -5093,7 +5161,69 @@ impl App {
         f.render_widget(Paragraph::new(shown).block(block), rect);
     }
 
-    fn draw_overlay(&self, f: &mut Frame, area: Rect) {
+    /// The /k8snodes window: the cluster's shape at the top, then a node a
+    /// line, scrolled when there are more nodes than the window holds.
+    fn draw_k8s(&self, f: &mut Frame, area: Rect, view: &k8sview::K8sView) {
+        // Node boxes run wide: this window is wider than most, but still
+        // leaves the conversation a margin. The boxes are laid out for the
+        // width they will be drawn at, so the view knows how many fit.
+        let w = area.width.saturating_sub(6).clamp(20, 160).min(area.width);
+        let h = area.height.saturating_sub(4).max(5).min(area.height);
+        let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+        let block = UiBlock::bordered()
+            .border_style(Style::new().fg(Color::LightBlue))
+            .title(format!(" {} ", view.title()))
+            .title_bottom(format!(" {} ", view.hint()))
+            .padding(ratatui::widgets::Padding::new(1, 1, 1, 1));
+        let inner = block.inner(rect);
+        let room = inner.height as usize;
+        let lines = view.lines();
+        let offset = view.scroll.min(lines.len().saturating_sub(room));
+        let below = lines.len().saturating_sub(offset + room);
+        let title_bottom = if below > 0 { format!(" {below} more below · {} ", view.hint()) } else { format!(" {} ", view.hint()) };
+        let block = block.title_bottom(title_bottom);
+        let wide = inner.width.saturating_sub(1) as usize;
+        let clip = |text: &str| -> String {
+            if text.chars().count() > wide {
+                format!("{}…", text.chars().take(wide.saturating_sub(1)).collect::<String>())
+            } else {
+                text.to_string()
+            }
+        };
+        let shown: Vec<Line> = lines
+            .iter()
+            .skip(offset)
+            .take(room)
+            .map(|runs| {
+                if runs.is_empty() {
+                    return Line::raw(" ");
+                }
+                Line::from(
+                    runs.iter()
+                        .enumerate()
+                        .map(|(i, (tone, l))| {
+                            // The drawn text starts one column inside the window.
+                            let text = if i == 0 { format!(" {l}") } else { l.clone() };
+                            let text = clip(&text);
+                            Span::styled(
+                                text,
+                                match tone {
+                                    k8sview::Tone::Quiet => Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
+                                    // A node that is not ready: its work is not to be trusted.
+                                    k8sview::Tone::Down => Style::new().fg(Color::Yellow),
+                                    _ => Style::new(),
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        f.render_widget(Clear, rect);
+        f.render_widget(Paragraph::new(shown).block(block), rect);
+    }
+
+    fn draw_overlay(&mut self, f: &mut Frame, area: Rect) {
         if let Overlay::Themes { sel, before } = &self.overlay {
             return self.draw_themes(f, area, *sel, before);
         }
@@ -5106,8 +5236,19 @@ impl App {
         if let Overlay::Config(view) = &self.overlay {
             return self.draw_config(f, area, view);
         }
+        if let Overlay::K8s(view) = &mut self.overlay {
+            // The boxes are laid out for the width they will be drawn at, so
+            // the view knows how many fit a row before it draws them: the
+            // window takes the width, less its border and padding, and the
+            // column the drawn text starts one inside.
+            let w = area.width.saturating_sub(6).clamp(20, 160).min(area.width);
+            view.width = w.saturating_sub(4) as usize;
+        }
+        if let Overlay::K8s(view) = &self.overlay {
+            return self.draw_k8s(f, area, view);
+        }
         let (title, lines, sel, hint): (String, Vec<String>, Option<usize>, &str) = match &self.overlay {
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) => return,
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) | Overlay::K8s(_) => return,
             Overlay::Budget { sel, .. } => (
                 "this goal has no finish line: how long may it work?".into(),
                 BUDGETS.iter().map(|(shown, _)| shown.to_string()).collect(),

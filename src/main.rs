@@ -7,6 +7,7 @@ mod context;
 mod daemon;
 mod engine;
 mod goals;
+mod k8s;
 mod mcp;
 mod memory;
 mod obsidian;

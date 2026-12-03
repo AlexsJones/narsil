@@ -1,0 +1,127 @@
+{
+ "kind": "NodeList",
+ "apiVersion": "v1",
+ "metadata": {"resourceVersion": "1"},
+ "items": [
+  {
+   "metadata": {"name": "b300-gpu-00"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-01"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-02"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-03"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-04"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-05"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-06"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-07"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-08"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-09"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-10"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-11"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "cpu-general-00"},
+   "spec": {},
+   "status": {
+    "capacity": {"cpu": "64", "memory": "256Gi", "pods": "110"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "cpu-general-01"},
+   "spec": {},
+   "status": {
+    "capacity": {"cpu": "64", "memory": "256Gi", "pods": "110"},
+    "conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  },
+  {
+   "metadata": {"name": "b300-gpu-12"},
+   "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+   "status": {
+    "capacity": {"cpu": "192", "memory": "2Ti", "pods": "110", "nvidia.com/gpu": "8"},
+    "conditions": [{"type": "Ready", "status": "False"}, {"type": "MemoryPressure", "status": "False"}]
+   }
+  }
+ ]
+}

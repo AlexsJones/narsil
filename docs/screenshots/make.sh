@@ -82,6 +82,16 @@ wait_for "● ready" 90
 # The MCP servers: the tracker connected, Notion waiting to be signed in to.
 say "/mcp"; shot mcp 1.2; keys Escape; sleep 0.4
 
+# The cluster behind kubeconfig: its nodes and their GPUs, read from a
+# stand-in API server so no cluster is needed for the picture.
+$here/k8s-fake.sh 8899 & fake=$!
+printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: shared-gpu\n  cluster:\n    server: http://127.0.0.1:8899\ncontexts:\n- name: shared-gpu\n  context:\n    cluster: shared-gpu\n    user: shared-gpu\ncurrent-context: shared-gpu\nusers:\n- name: shared-gpu\n  user: {}\n' > $demo/kubeconfig
+say "export KUBECONFIG=$demo/kubeconfig"
+say "/k8snodes"; shot k8snodes 1.2
+say "unset KUBECONFIG"
+kill $fake 2>/dev/null || true
+keys Escape; sleep 0.4
+
 # A second request, then the windows.
 say "what happens now if the feed is down?"
 sleep 1
