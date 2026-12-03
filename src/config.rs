@@ -610,11 +610,14 @@ pub struct TuiConfig {
     /// The colour theme: `terminal` for the terminal's own colours, or one of
     /// the themes `/theme` lists.
     pub theme: String,
+    /// The cluster strip in the side panel: "auto" shows it when there is a
+    /// kubeconfig, "on" always, "off" never.
+    pub cluster: String,
 }
 
 impl Default for TuiConfig {
     fn default() -> Self {
-        TuiConfig { mouse: true, show_thinking: true, theme: "terminal".into() }
+        TuiConfig { mouse: true, show_thinking: true, theme: "terminal".into(), cluster: "auto".into() }
     }
 }
 
@@ -835,7 +838,11 @@ pub fn render_config(c: &Config) -> String {
     s.push_str(&format!("show_thinking = {}\n", c.tui.show_thinking));
     s.push_str("# The colour theme: \"terminal\" keeps your terminal's own colours. /theme in the TUI lists the\n");
     s.push_str("# others (gruvbox, solarized, dracula, nord, tokyo-night, ...), tries them, and saves your choice here.\n");
-    s.push_str(&format!("theme = {}\n\n", q(&c.tui.theme)));
+    s.push_str(&format!("theme = {}\n", q(&c.tui.theme)));
+    s.push_str("# The cluster strip in the side panel: each node and its GPUs, coloured by how busy, read from\n");
+    s.push_str("# kubeconfig. \"auto\" shows it when there is a kubeconfig, \"on\" always, \"off\" never.\n");
+    s.push_str("# Click it, or /k8snodes, for the full window.\n");
+    s.push_str(&format!("cluster = {}\n\n", q(&c.tui.cluster)));
 
     s.push_str("[obsidian]\n");
     s.push_str("# Path of an Obsidian vault. Empty: no integration. With a vault set, the agent can\n");

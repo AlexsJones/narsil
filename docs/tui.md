@@ -193,28 +193,64 @@ kubectl reads it (kube-rs), so nothing else needs to be installed. It answers th
 running work on GPUs: how big the cluster is, how many nodes are ready, and what accelerators are
 attached to them — `nvidia.com/gpu`, `nscale.com/rdmashare`, or whatever the cluster counts.
 
-Each node is a box: its name on the frame, ready or down with its CPUs, memory, pod count and
-taints in the head, a load line under it, and one row of blocks per kind of accelerator — filled
-where a pod holds one, hollow where it is free. The load line shows CPU and memory in use against
-what the node can allocate when the cluster runs a metrics server, and what the pods have asked for
-when it does not. A node that is not ready is drawn whole in yellow, so a broken box is caught
-before its work is. A line at the top sums the cluster: nodes, ready ones, GPUs in use and free,
-every accelerator kind by count, and the cluster's CPU and memory load. The window reads the
-cluster again every five seconds while it is open, and `r` reads it at once.
+Each node is a box: its name on the frame, ready, cordoned or down with its CPUs, memory, pods
+against its limit and taints in the head, then its load, then a row of cells per kind of
+accelerator. A node that is not ready is drawn whole in yellow, so a broken box is caught before
+its work is.
+
+**GPUs are drawn by how busy they are.** Every GPU is a block two columns wide, so a node's GPUs
+can be counted at a glance: solid (`██`) where a pod holds it, shaded (`░░`) where it is free. Where
+the node runs NVIDIA's DCGM exporter (the GPU operator installs it), each block is coloured by how
+busy its GPU is: grey idle, cyan under 30%, green under 60%, amber under 90%, red above. A grey solid
+block is a GPU a pod holds but leaves idle, the GPU you are paying for and not using. A legend under
+the summary reads them. The exporter is read through the API server's pod proxy, so it needs nothing
+kubectl does not, given the `pods/proxy` permission. Without it the blocks still show held and free,
+and the box says GPU load is not available.
+
+The load line shows CPU and memory in use against what the node can allocate when the cluster runs
+a metrics server, and what the pods have asked for when it does not. The summary over the boxes
+sums the cluster: nodes, ready and cordoned ones, GPUs in use and free, how busy they are, CPU and
+memory load, and pods waiting for a node, with how many accelerators they ask for. The window reads
+the cluster again every five seconds while it is open; `r` reads it at once.
 
 The arrows walk the boxes (left and right across a row, up and down between rows), and enter or a
 second click opens one. `/` searches the nodes: by name, by label (a GPU product, an instance type),
-or by the pods on them, so typing a workload's name shows which nodes it is running on.
+or by the pods on them, so typing a workload's name shows which nodes it is running on. `p` opens
+the pods waiting for a node, each with the scheduler's reason (`0/2 nodes are available: 2
+Insufficient nvidia.com/gpu`).
 
-An opened node lists what it is (GPU product, driver, instance type, kernel, allocatable), how
-loaded it is — CPU and memory used and asked for, and each kind of accelerator held — then its pods
-as a table: namespace, name, status as kubectl prints it (CrashLoopBackOff, OOMKilled,
-Terminating), ready containers, restarts, CPU and memory used against asked, accelerators and age.
-A pod in trouble is drawn yellow, and one that has finished is dimmed and no longer counts toward
-what the node holds. `/` searches the pods by namespace, name or status; a node search that found
-the node through its pods carries over. `s` changes what they are sorted by (CPU, memory,
-accelerators, restarts, age, name, namespace) and `S` turns the order round. Esc lets go of a
-search first, then goes back to the boxes, and closes the window from there.
+An opened node lists how loaded it is (CPU, memory and pods against what it can take, each kind of
+accelerator held), its GPUs one a row (how busy, memory, temperature, power, the last XID error and
+the pod it is given to), what the machine is (GPU product, count, family and memory, MIG strategy,
+driver, kubelet, container runtime, OS, kernel, address, zone, age, allocatable, taints with their
+effects), its recent warnings and those of its pods, and then its pods as a table: namespace, name,
+status as kubectl prints it (CrashLoopBackOff, OOMKilled, Terminating, Unschedulable), ready
+containers, restarts, CPU and memory used against asked, accelerators with how busy theirs are, and
+age. A pod in trouble is drawn yellow; one that has finished is dimmed and no longer counts toward
+what the node holds. The arrows move a cursor over the pods; up from the first reads back up the
+page to the node. `/` searches them by namespace, name, status or owner, bringing the pods into
+view, and a node search that found the node through its pods carries over; `s` changes
+what they are sorted by (CPU, memory, accelerators, restarts, age, name, namespace), `S` turns the
+order round, and `o` groups them under what owns them (a Deployment, a LeaderWorkerSet, a Job). `y`
+copies `kubectl describe node`.
+
+Enter opens a pod: its node, owner, QoS class, what it asks for and uses, the GPUs it holds and how
+busy each is, why it is waiting if it is, each container's image, state, restarts, requests, limits
+and how it last ended, its warnings, and the last 200 lines of its logs, read again as the window
+refreshes. `c` moves to the next container's logs, `l` reads them again, `y` copies `kubectl
+describe pod` and `Y` copies `kubectl logs -f` for the container. Esc lets go of a search first,
+then goes back a page, and closes the window from the boxes.
+
+Every source past the node list may be missing — no metrics server, no DCGM exporter, no permission
+to list pods or events, a pod with no logs yet — and the window says which, where it would have
+shown it, rather than showing nothing.
+
+**The cluster strip.** With a kubeconfig in the environment, the side panel carries the cluster in
+a few lines under the work: how many GPUs are held and how busy they are, pods waiting, and a node a
+line with its GPUs as the same coloured cells, so a cluster going hot or idle is seen without
+asking. It reads the cluster every fifteen seconds, and only while it is on screen. A click on it
+opens the window, already read. `[tui] cluster` in the config sets it: `"auto"` (the default) shows
+it when there is a kubeconfig, `"on"` always, `"off"` never.
 
 <p align="center"><img src="img/k8snodes.png" alt="The Kubernetes nodes window: a summary line over node boxes, each with its name, ready state, CPUs, memory, taints and a row of blocks per accelerator kind, one node drawn yellow as not ready" width="880"></p>
 

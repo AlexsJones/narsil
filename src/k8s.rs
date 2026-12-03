@@ -9,7 +9,7 @@
 //! [`mod@crate::tui::k8sview`], which know nothing of Kubernetes.
 
 #[cfg(feature = "k8s")]
-pub use enabled::cluster;
+pub use enabled::{cluster, logs};
 
 /// Everything kube-rs needs is behind the feature; without it there is only
 /// the question of whether it is there.
@@ -22,59 +22,159 @@ pub mod disabled {
 #[cfg(feature = "k8s")]
 mod enabled {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use http::Request as HttpRequest;
-    use k8s_openapi::api::core::v1::{Node as KNode, Pod as KPod};
+    use k8s_openapi::api::core::v1::{Event as KEvent, Node as KNode, Pod as KPod};
+    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
     use serde::Deserialize;
 
-    use crate::tui::k8sview::{Accelerators, Cluster, Metrics, Node, Pod, Usage, fmt_mem, is_accelerator};
+    use crate::tui::k8sview::{
+        Accelerators, Cluster, Container, Event, GpuStat, GpuStats, LogKey, Metrics, Node, NodeInfo, Pod, Taint, Usage, fmt_cores,
+        fmt_mem, is_accelerator,
+    };
 
-    /// The cluster's nodes and their accelerators, as kubeconfig's current
-    /// context sees them. Nodes that say nothing of accelerators are still
-    /// nodes; only the counts are asked of each.
-    pub async fn cluster() -> anyhow::Result<Cluster> {
+    /// How long one node's DCGM exporter is given to answer before its GPUs
+    /// are shown without telemetry: a hung exporter must not hold up the rest.
+    const SCRAPE_WAIT: Duration = Duration::from_secs(3);
+
+    /// How many lines of a pod's logs are read.
+    const LOG_TAIL: i64 = 200;
+
+    /// A client for kubeconfig's current context.
+    async fn client() -> anyhow::Result<kube::Client> {
         // rustls will not choose between the crypto providers when two are in
         // the tree (reqwest brings aws-lc-rs, kube here uses ring), so ring is
         // put in as the process default before the client is built.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
-        let client = kube::Client::try_from(kube::Config::infer().await?)?;
-        nodes_of(&client).await
+        Ok(kube::Client::try_from(kube::Config::infer().await?)?)
+    }
+
+    /// The cluster's nodes and their accelerators, as kubeconfig's current
+    /// context sees them, with all the window can find out besides. Only the
+    /// node list must answer; every other source failing is said, not fatal.
+    pub async fn cluster() -> anyhow::Result<Cluster> {
+        nodes_of(&client().await?).await
+    }
+
+    /// The tail of one container's logs, a line an entry, with what a
+    /// terminal would act on (colours, carriage returns) taken out.
+    pub async fn logs(key: &LogKey) -> anyhow::Result<Vec<String>> {
+        let pods: kube::Api<KPod> = kube::Api::namespaced(client().await?, &key.namespace);
+        let lp = kube::api::LogParams { container: Some(key.container.clone()), tail_lines: Some(LOG_TAIL), ..Default::default() };
+        let text = pods.logs(&key.pod, &lp).await?;
+        Ok(text.lines().map(clean).collect())
+    }
+
+    /// A log line made safe to draw: escape sequences dropped, tabs opened
+    /// out, other control characters taken away.
+    fn clean(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\u{1b}' => {
+                    // CSI: ESC [ ... final byte in @..~
+                    if chars.peek() == Some(&'[') {
+                        chars.next();
+                        for f in chars.by_ref() {
+                            if ('@'..='~').contains(&f) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                '\t' => out.push_str("    "),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        out
     }
 
     async fn nodes_of(client: &kube::Client) -> anyhow::Result<Cluster> {
         let context = current_context();
         let nodes: kube::Api<KNode> = kube::Api::all(client.clone());
         let pods: kube::Api<KPod> = kube::Api::all(client.clone());
-        // The four reads are asked at once: the window reads again every few
+        let events: kube::Api<KEvent> = kube::Api::all(client.clone());
+        let all = kube::api::ListParams::default();
+        let warnings = kube::api::ListParams::default().fields("type=Warning");
+        // The reads are asked at once: the window reads again every few
         // seconds, and a remote cluster's round trips add up.
         //
         // Live usage is asked for apart from the rest because a cluster
         // without a metrics server must still show its nodes, saying only
-        // that usage is not available. Pods this login may not list are the
-        // same as none being shown, but each node says so rather than
-        // looking empty.
-        let all = kube::api::ListParams::default();
-        let (listed, node_usage, listed_pods, pod_usage) = tokio::join!(
-            nodes.list(&all),
-            node_metrics(client),
-            pods.list(&all),
-            pod_metrics(client),
-        );
+        // that usage is not available. Pods or events this login may not
+        // list are said to be missing rather than shown as none.
+        let (listed, node_usage, listed_pods, pod_usage, listed_events) =
+            tokio::join!(nodes.list(&all), node_metrics(client), pods.list(&all), pod_metrics(client), events.list(&warnings));
         let listed = listed?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let by_node: Option<BTreeMap<String, Vec<Pod>>> = listed_pods.ok().map(|l| {
-            let mut by_node: BTreeMap<String, Vec<Pod>> = BTreeMap::new();
-            for p in l.items {
-                // A pod not placed yet has no node to show it on.
-                let Some(node) = p.spec.as_ref().and_then(|s| s.node_name.clone()) else { continue };
-                let mut pod = pod_of(&p, now);
-                pod.usage = pod_usage.get(&(pod.namespace.clone(), pod.name.clone())).copied();
-                by_node.entry(node).or_default().push(pod);
+
+        // Warnings by what they are about: (kind, namespace, name).
+        let events_listed = listed_events.is_ok();
+        let mut about: BTreeMap<(String, String, String), Vec<Event>> = BTreeMap::new();
+        for e in listed_events.map(|l| l.items).unwrap_or_default() {
+            let o = &e.involved_object;
+            let key = (o.kind.clone().unwrap_or_default(), o.namespace.clone().unwrap_or_default(), o.name.clone().unwrap_or_default());
+            about.entry(key).or_default().push(event_of(&e, now));
+        }
+        for list in about.values_mut() {
+            list.sort_by_key(|e| e.age.unwrap_or(i64::MAX));
+        }
+
+        // The pods, placed by node or waiting for one; and the DCGM exporter
+        // on each node, to ask what its GPUs are doing.
+        let pods_listed = listed_pods.is_ok();
+        let mut by_node: BTreeMap<String, Vec<Pod>> = BTreeMap::new();
+        let mut pending: Vec<Pod> = Vec::new();
+        let mut exporters: BTreeMap<String, (String, String, u16)> = BTreeMap::new();
+        for p in listed_pods.map(|l| l.items).unwrap_or_default() {
+            let mut pod = pod_of(&p, now);
+            pod.usage = pod_usage.get(&pod.key_of()).copied();
+            pod.events = about.get(&("Pod".to_string(), pod.namespace.clone(), pod.name.clone())).cloned().unwrap_or_default();
+            match pod.node.clone() {
+                Some(node) => {
+                    if pod.name.contains("dcgm-exporter") && pod.phase == "Running" {
+                        exporters.insert(node.clone(), (pod.namespace.clone(), pod.name.clone(), metrics_port(&p)));
+                    }
+                    by_node.entry(node).or_default().push(pod);
+                }
+                None if pod.is_live() => pending.push(pod),
+                None => {}
             }
-            by_node
-        });
+        }
+
+        // GPU telemetry, every node's exporter at once, each given a few
+        // seconds.
+        let gpu_nodes: Vec<String> = listed
+            .items
+            .iter()
+            .filter(|n| {
+                n.status.as_ref().and_then(|s| s.capacity.as_ref()).is_some_and(|c| c.iter().any(|(k, q)| k.ends_with("/gpu") && q.0 != "0"))
+            })
+            .filter_map(|n| n.metadata.name.clone())
+            .collect();
+        let scrapes = futures_util::future::join_all(gpu_nodes.iter().map(|name| {
+            let target = exporters.get(name).cloned();
+            async move {
+                let stats = match target {
+                    _ if !pods_listed => GpuStats::Missing("pods could not be listed to find a dcgm-exporter".into()),
+                    None => GpuStats::Missing("no dcgm-exporter runs on this node".into()),
+                    Some((ns, pod, port)) => match tokio::time::timeout(SCRAPE_WAIT, scrape(client, &ns, &pod, port)).await {
+                        Ok(Ok(stats)) if stats.is_empty() => GpuStats::Missing(format!("{ns}/{pod} reports no GPUs")),
+                        Ok(Ok(stats)) => GpuStats::Found(stats),
+                        Ok(Err(e)) => GpuStats::Missing(format!("{ns}/{pod} could not be read: {}", short_error(&e))),
+                        Err(_) => GpuStats::Missing(format!("{ns}/{pod} did not answer in {}s", SCRAPE_WAIT.as_secs())),
+                    },
+                };
+                (name.clone(), stats)
+            }
+        }))
+        .await;
+        let mut gpu_stats: BTreeMap<String, GpuStats> = scrapes.into_iter().collect();
 
         let mut rows: Vec<Node> = listed
             .items
@@ -82,7 +182,7 @@ mod enabled {
             .map(|n| {
                 let name = n.metadata.name.clone().unwrap_or_default();
                 let status = n.status.clone().unwrap_or_default();
-                let quantities = |m: Option<BTreeMap<String, k8s_openapi::apimachinery::pkg::api::resource::Quantity>>| -> BTreeMap<String, String> {
+                let quantities = |m: Option<BTreeMap<String, Quantity>>| -> BTreeMap<String, String> {
                     m.unwrap_or_default().into_iter().map(|(k, q)| (k, q.0)).collect()
                 };
                 let capacity = quantities(status.capacity);
@@ -95,6 +195,7 @@ mod enabled {
                 let alloc = |key: &str| allocatable.get(key).or_else(|| capacity.get(key)).map(|s| s.as_str()).unwrap_or("");
                 let cpu_alloc = quantity(alloc("cpu"));
                 let memory_alloc = kib(alloc("memory"));
+                let pod_limit = quantity(alloc("pods")) as i64;
                 // Allocatable as it reads best: sizes in their unit, and the
                 // kinds there are none of left out.
                 let allocatable_shown = allocatable
@@ -105,7 +206,7 @@ mod enabled {
                         (k.clone(), if sized { fmt_mem(kib(v)) } else { v.clone() })
                     })
                     .collect();
-                let node_pods = by_node.as_ref().map(|b| b.get(&name).cloned().unwrap_or_default());
+                let node_pods = pods_listed.then(|| by_node.get(&name).cloned().unwrap_or_default());
                 // What the live pods on this node hold, by accelerator kind;
                 // a finished pod has given its share back.
                 let mut held: BTreeMap<String, i64> = BTreeMap::new();
@@ -115,12 +216,30 @@ mod enabled {
                     }
                 }
                 let in_use = Accelerators { kinds: held.into_iter().map(|(k, v)| (k, v.to_string())).collect() };
+                // Warnings on the node itself and on the pods on it, newest first.
+                let mut events = about.get(&("Node".to_string(), String::new(), name.clone())).cloned().unwrap_or_default();
+                events.extend(node_pods.iter().flatten().flat_map(|p| p.events.iter().cloned()));
+                events.sort_by_key(|e| e.age.unwrap_or(i64::MAX));
+                let info = status.node_info.as_ref();
                 Node {
                     ready: is_ready(&n),
+                    cordoned: n.spec.as_ref().and_then(|s| s.unschedulable).unwrap_or(false),
                     taints: taints_of(&n),
                     labels: labels_of(&n),
                     conditions: conditions_of(&n),
                     usage: node_usage.get(&name).copied(),
+                    info: NodeInfo {
+                        kubelet: info.map(|i| i.kubelet_version.clone()).unwrap_or_default(),
+                        runtime: info.map(|i| i.container_runtime_version.clone()).unwrap_or_default(),
+                        os_image: info.map(|i| i.os_image.clone()).unwrap_or_default(),
+                        kernel: info.map(|i| i.kernel_version.clone()).unwrap_or_default(),
+                        arch: info.map(|i| i.architecture.clone()).unwrap_or_default(),
+                        address: status.addresses.iter().flatten().find(|a| a.type_ == "InternalIP").map(|a| a.address.clone()),
+                        age: n.metadata.creation_timestamp.as_ref().map(|t| now - t.0.as_second()),
+                        pod_limit,
+                    },
+                    gpus: gpu_stats.remove(&name).unwrap_or_default(),
+                    events,
                     name,
                     accelerators,
                     cpus,
@@ -134,11 +253,133 @@ mod enabled {
             })
             .collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
+        pending.sort_by(|a, b| a.age.unwrap_or(i64::MAX).cmp(&b.age.unwrap_or(i64::MAX)));
         Ok(Cluster {
             context,
             nodes: rows,
             metrics: if node_usage.is_empty() { Metrics::No } else { Metrics::Yes },
+            pending: pods_listed.then_some(pending),
+            events_listed,
         })
+    }
+
+    /// The first line of an error, without the chain kube puts after it.
+    fn short_error(e: &anyhow::Error) -> String {
+        let s = format!("{e}");
+        s.lines().next().unwrap_or("").chars().take(120).collect()
+    }
+
+    /// The port a DCGM exporter serves its metrics on: the container port
+    /// named `metrics`, or 9400, the exporter's own default.
+    fn metrics_port(p: &KPod) -> u16 {
+        p.spec
+            .iter()
+            .flat_map(|s| s.containers.iter())
+            .flat_map(|c| c.ports.iter().flatten())
+            .find(|port| port.name.as_deref() == Some("metrics"))
+            .and_then(|port| u16::try_from(port.container_port).ok())
+            .unwrap_or(9400)
+    }
+
+    /// What a node's GPUs are doing, from its DCGM exporter, through the API
+    /// server's pod proxy (so it works wherever kubectl does, given the
+    /// `pods/proxy` permission).
+    async fn scrape(client: &kube::Client, namespace: &str, pod: &str, port: u16) -> anyhow::Result<Vec<GpuStat>> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod}:{port}/proxy/metrics");
+        let req = HttpRequest::get(path).body(vec![])?;
+        let text = client.request_text(req).await?;
+        Ok(parse_dcgm(&text))
+    }
+
+    /// GPUs from DCGM's Prometheus text: a GPU an entry, by its `gpu` label
+    /// (and `GPU_I_ID` for a MIG instance), sorted by index.
+    fn parse_dcgm(text: &str) -> Vec<GpuStat> {
+        let mut gpus: BTreeMap<(u32, String), GpuStat> = BTreeMap::new();
+        let mut engine: BTreeMap<(u32, String), f64> = BTreeMap::new();
+        for line in text.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let Some((name, labels, value)) = sample(line) else { continue };
+            let Some(gpu) = labels.get("gpu") else { continue };
+            let mig = labels.get("GPU_I_ID").cloned().unwrap_or_default();
+            let key = (gpu.parse::<u32>().unwrap_or(u32::MAX), mig.clone());
+            let g = gpus.entry(key.clone()).or_insert_with(|| GpuStat {
+                index: if mig.is_empty() { gpu.clone() } else { format!("{gpu}/{mig}") },
+                model: labels.get("modelName").cloned().unwrap_or_default(),
+                ..Default::default()
+            });
+            match name {
+                "DCGM_FI_DEV_GPU_UTIL" => g.util = Some(value),
+                "DCGM_FI_PROF_GR_ENGINE_ACTIVE" => {
+                    engine.insert(key, value * 100.0);
+                }
+                "DCGM_FI_DEV_FB_USED" => g.mem_used = Some(value as i64),
+                "DCGM_FI_DEV_FB_FREE" => g.mem_free = Some(value as i64),
+                "DCGM_FI_DEV_GPU_TEMP" => g.temp = Some(value),
+                "DCGM_FI_DEV_POWER_USAGE" => g.power = Some(value),
+                "DCGM_FI_DEV_XID_ERRORS" => g.xid = Some(value as i64),
+                _ => continue,
+            }
+            // The exporter names the pod a GPU is given to, where the kubelet
+            // lets it; the names differ by version.
+            let ns = labels.get("namespace").or_else(|| labels.get("exported_namespace"));
+            let p = labels.get("pod").or_else(|| labels.get("exported_pod"));
+            if let (Some(ns), Some(p)) = (ns, p)
+                && !p.is_empty()
+            {
+                g.pod = Some((ns.clone(), p.clone()));
+            }
+        }
+        // Where the exporter has only the profiling field for how busy, that.
+        for (key, util) in engine {
+            if let Some(g) = gpus.get_mut(&key)
+                && g.util.is_none()
+            {
+                g.util = Some(util);
+            }
+        }
+        gpus.into_values().collect()
+    }
+
+    /// One Prometheus sample line: `name{a="b",c="d"} 1.5`.
+    fn sample(line: &str) -> Option<(&str, BTreeMap<String, String>, f64)> {
+        let (head, value) = match line.find('{') {
+            Some(_) => {
+                let close = line.rfind('}')?;
+                (&line[..close + 1], line[close + 1..].trim())
+            }
+            None => line.split_once(' ')?,
+        };
+        let value: f64 = value.split_whitespace().next()?.parse().ok()?;
+        let Some(open) = head.find('{') else { return Some((head.trim(), BTreeMap::new(), value)) };
+        let name = &head[..open];
+        let body = &head[open + 1..head.len() - 1];
+        let mut labels = BTreeMap::new();
+        let mut chars = body.chars().peekable();
+        loop {
+            let key: String = chars.by_ref().take_while(|c| *c != '=').collect::<String>().trim_start_matches(',').trim().to_string();
+            if key.is_empty() {
+                break;
+            }
+            if chars.next() != Some('"') {
+                break;
+            }
+            let mut val = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => match chars.next() {
+                        Some('n') => val.push('\n'),
+                        Some(o) => val.push(o),
+                        None => break,
+                    },
+                    '"' => break,
+                    c => val.push(c),
+                }
+            }
+            labels.insert(key, val);
+        }
+        Some((name, labels, value))
     }
 
     #[derive(Deserialize)]
@@ -198,7 +439,7 @@ mod enabled {
         list.items
             .into_iter()
             .map(|p| {
-                let usage = p.containers.iter().filter_map(|c| usage_of(&c.usage)).fold(Usage { cpu: 0.0, memory: 0 }, |a, u| Usage {
+                let usage = p.containers.iter().filter_map(|c| usage_of(&c.usage)).fold(Usage::default(), |a, u| Usage {
                     cpu: a.cpu + u.cpu,
                     memory: a.memory + u.memory,
                 });
@@ -212,22 +453,83 @@ mod enabled {
         Some(Usage { cpu: quantity(usage.get("cpu")?), memory: kib(usage.get("memory")?) })
     }
 
-    /// A pod as the window shows it: what it asked for, how it stands, how old.
+    trait KeyOf {
+        fn key_of(&self) -> (String, String);
+    }
+
+    impl KeyOf for Pod {
+        fn key_of(&self) -> (String, String) {
+            (self.namespace.clone(), self.name.clone())
+        }
+    }
+
+    /// A warning as the window shows it.
+    fn event_of(e: &KEvent, now: i64) -> Event {
+        let o = &e.involved_object;
+        let object = match (&o.namespace, &o.name) {
+            (Some(ns), Some(n)) if !ns.is_empty() => format!("{} {ns}/{n}", o.kind.as_deref().unwrap_or("")),
+            (_, n) => format!("{} {}", o.kind.as_deref().unwrap_or(""), n.as_deref().unwrap_or("")),
+        };
+        let at = e
+            .last_timestamp
+            .as_ref()
+            .map(|t| t.0.as_second())
+            .or_else(|| e.event_time.as_ref().map(|t| t.0.as_second()))
+            .or_else(|| e.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()));
+        Event {
+            object,
+            reason: e.reason.clone().unwrap_or_default(),
+            message: e.message.clone().unwrap_or_default(),
+            count: e.count.unwrap_or(1) as i64,
+            age: at.map(|at| now - at),
+        }
+    }
+
+    /// Resources as they read: `cpu 500m · memory 1.0Gi · nvidia.com/gpu 2`.
+    fn resources(m: Option<&BTreeMap<String, Quantity>>) -> String {
+        m.into_iter()
+            .flatten()
+            .map(|(k, q)| match k.as_str() {
+                "cpu" => format!("cpu {}", fmt_cores(quantity(&q.0))),
+                "memory" | "ephemeral-storage" => format!("{k} {}", fmt_mem(kib(&q.0))),
+                _ => format!("{k} {}", q.0),
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// What made a pod: its controlling owner, with a ReplicaSet's
+    /// Deployment named instead, the way people think of it.
+    fn owner_of(p: &KPod) -> Option<String> {
+        let owner = p.metadata.owner_references.as_ref()?.iter().find(|o| o.controller == Some(true))?;
+        if owner.kind == "ReplicaSet"
+            && let Some(hash) = p.metadata.labels.as_ref().and_then(|l| l.get("pod-template-hash"))
+            && let Some(deployment) = owner.name.strip_suffix(&format!("-{hash}"))
+        {
+            return Some(format!("Deployment/{deployment}"));
+        }
+        Some(format!("{}/{}", owner.kind, owner.name))
+    }
+
+    /// A pod as the window shows it: what it asked for, how it stands, how
+    /// old, what made it, and its containers.
     fn pod_of(p: &KPod, now: i64) -> Pod {
         let spec = p.spec.as_ref();
         let status = p.status.as_ref();
         let mut cpu_asked = 0.0;
         let mut memory_asked = 0;
         let mut accelerators: BTreeMap<String, i64> = BTreeMap::new();
+        let statuses = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or(&[]);
+        let mut containers = Vec::new();
         for c in spec.map(|s| s.containers.as_slice()).unwrap_or(&[]) {
-            let Some(res) = c.resources.as_ref() else { continue };
+            let res = c.resources.as_ref();
             // What a container asks for is its requests; where a kind is only
             // limited, the API server takes the limit as the request.
             let mut asked: BTreeMap<&String, &str> = BTreeMap::new();
-            for (k, q) in res.limits.iter().flatten() {
+            for (k, q) in res.and_then(|r| r.limits.as_ref()).into_iter().flatten() {
                 asked.insert(k, &q.0);
             }
-            for (k, q) in res.requests.iter().flatten() {
+            for (k, q) in res.and_then(|r| r.requests.as_ref()).into_iter().flatten() {
                 asked.insert(k, &q.0);
             }
             for (kind, q) in asked {
@@ -238,14 +540,42 @@ mod enabled {
                     _ => {}
                 }
             }
+            let st = statuses.iter().find(|s| s.name == c.name);
+            let ended = |t: &k8s_openapi::api::core::v1::ContainerStateTerminated| {
+                format!("{} (exit {})", t.reason.as_deref().unwrap_or("ended"), t.exit_code)
+            };
+            let state = match st.and_then(|s| s.state.as_ref()) {
+                Some(s) if s.running.is_some() => "running".to_string(),
+                Some(s) if s.waiting.is_some() => format!("waiting: {}", s.waiting.as_ref().and_then(|w| w.reason.clone()).unwrap_or_default()),
+                Some(s) if s.terminated.is_some() => format!("terminated: {}", s.terminated.as_ref().map(ended).unwrap_or_default()),
+                _ => "not started".to_string(),
+            };
+            containers.push(Container {
+                name: c.name.clone(),
+                image: c.image.clone().unwrap_or_default(),
+                ready: st.is_some_and(|s| s.ready),
+                restarts: st.map(|s| s.restart_count as i64).unwrap_or(0),
+                state,
+                last: st.and_then(|s| s.last_state.as_ref()).and_then(|l| l.terminated.as_ref()).map(ended),
+                requests: resources(res.and_then(|r| r.requests.as_ref())),
+                limits: resources(res.and_then(|r| r.limits.as_ref())),
+            });
         }
-        let statuses = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or(&[]);
         let total = spec.map(|s| s.containers.len()).unwrap_or(statuses.len()) as i64;
+        // Why it is not running: the scheduler's word, when it has one.
+        let unscheduled = status.and_then(|s| s.conditions.as_ref()).and_then(|cs| cs.iter().find(|c| c.type_ == "PodScheduled" && c.status == "False"));
+        let message = unscheduled.and_then(|c| c.message.clone()).or_else(|| status.and_then(|s| s.message.clone()));
+        let mut shown = status_of(p);
+        if shown == "Pending"
+            && let Some(reason) = unscheduled.and_then(|c| c.reason.clone())
+        {
+            shown = reason;
+        }
         Pod {
             name: p.metadata.name.clone().unwrap_or_default(),
             namespace: p.metadata.namespace.clone().unwrap_or_default(),
             phase: status.and_then(|s| s.phase.clone()).unwrap_or_else(|| "Unknown".into()),
-            status: status_of(p),
+            status: shown,
             ready: (statuses.iter().filter(|c| c.ready).count() as i64, total),
             restarts: statuses.iter().map(|c| c.restart_count as i64).sum(),
             cpu_asked,
@@ -253,6 +583,12 @@ mod enabled {
             accelerators,
             age: p.metadata.creation_timestamp.as_ref().map(|t| now - t.0.as_second()),
             usage: None,
+            qos: status.and_then(|s| s.qos_class.clone()).unwrap_or_default(),
+            owner: owner_of(p),
+            node: spec.and_then(|s| s.node_name.clone()),
+            message,
+            containers,
+            events: Vec::new(),
         }
     }
 
@@ -339,13 +675,13 @@ mod enabled {
             .is_some_and(|c| c.status == "True")
     }
 
-    /// The taints that keep ordinary work off this node, by name; for a GPU
-    /// node that is often `nvidia.com/gpu`.
-    fn taints_of(n: &KNode) -> Vec<String> {
+    /// The taints that keep work off this node; for a GPU node that is often
+    /// `nvidia.com/gpu`.
+    fn taints_of(n: &KNode) -> Vec<Taint> {
         n.spec
             .as_ref()
             .and_then(|s| s.taints.as_ref())
-            .map(|ts| ts.iter().map(|t| t.key.clone()).collect())
+            .map(|ts| ts.iter().map(|t| Taint { key: t.key.clone(), value: t.value.clone(), effect: t.effect.clone() }).collect())
             .unwrap_or_default()
     }
 
@@ -364,10 +700,14 @@ mod enabled {
         const WANTED: &[(&str, &str)] = &[
             ("gpu.product", "nvidia.com/gpu.product"),
             ("gpu.memory", "nvidia.com/gpu.memory"),
+            ("gpu.count", "nvidia.com/gpu.count"),
+            ("gpu.family", "nvidia.com/gpu.family"),
+            ("mig.strategy", "nvidia.com/mig.strategy"),
+            ("mig.state", "nvidia.com/mig.config.state"),
             ("driver", "nvidia.com/cuda.driver-version.full"),
             ("instance", "node.kubernetes.io/instance-type"),
-            ("kernel", "feature.node.kubernetes.io/kernel-version.full"),
-            ("os", "feature.node.kubernetes.io/system-os_release.ID"),
+            ("zone", "topology.kubernetes.io/zone"),
+            ("region", "topology.kubernetes.io/region"),
         ];
         let Some(labels) = n.metadata.labels.as_ref() else { return BTreeMap::new() };
         WANTED
@@ -398,15 +738,18 @@ mod enabled {
         }
 
         #[test]
-        fn a_pod_says_what_it_asked_for_and_how_it_stands() {
+        fn a_pod_says_what_it_asked_for_how_it_stands_and_what_made_it() {
             let p = pod(serde_json::json!({
-                "metadata": {"name": "trainer", "namespace": "ml", "creationTimestamp": "2026-12-01T00:00:00Z"},
+                "metadata": {"name": "web-6565c67d4b-tnw8s", "namespace": "ml", "creationTimestamp": "2026-12-01T00:00:00Z",
+                    "labels": {"pod-template-hash": "6565c67d4b"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-6565c67d4b", "uid": "u", "controller": true}]},
                 "spec": {"nodeName": "gpu-a", "containers": [
-                    {"name": "a", "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"nvidia.com/gpu": "2"}}},
-                    {"name": "b", "resources": {"requests": {"cpu": "1", "hugepages-2Mi": "4Mi"}}}
+                    {"name": "a", "image": "vllm:1", "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"nvidia.com/gpu": "2"}}},
+                    {"name": "b", "image": "proxy:2", "resources": {"requests": {"cpu": "1", "hugepages-2Mi": "4Mi"}}}
                 ]},
-                "status": {"phase": "Running", "containerStatuses": [
-                    {"name": "a", "ready": true, "restartCount": 3, "image": "", "imageID": "", "state": {"running": {}}},
+                "status": {"phase": "Running", "qosClass": "Burstable", "containerStatuses": [
+                    {"name": "a", "ready": true, "restartCount": 3, "image": "", "imageID": "", "state": {"running": {}},
+                     "lastState": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}},
                     {"name": "b", "ready": false, "restartCount": 2, "image": "", "imageID": "",
                      "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
                 ]}
@@ -421,6 +764,29 @@ mod enabled {
             assert_eq!(shown.status, "CrashLoopBackOff");
             assert_eq!(shown.phase, "Running");
             assert_eq!(shown.age, Some(3600));
+            assert_eq!(shown.qos, "Burstable");
+            assert_eq!(shown.owner.as_deref(), Some("Deployment/web"), "a ReplicaSet's Deployment, by name");
+            assert_eq!(shown.node.as_deref(), Some("gpu-a"));
+            let a = &shown.containers[0];
+            assert_eq!((a.image.as_str(), a.state.as_str(), a.last.as_deref()), ("vllm:1", "running", Some("OOMKilled (exit 137)")));
+            assert_eq!(a.requests, "cpu 500m · memory 1.0Gi");
+            assert_eq!(a.limits, "nvidia.com/gpu 2");
+            assert_eq!(shown.containers[1].state, "waiting: CrashLoopBackOff");
+        }
+
+        #[test]
+        fn a_pod_waiting_for_a_node_says_why() {
+            let p = pod(serde_json::json!({
+                "metadata": {"name": "queued", "namespace": "ml"},
+                "spec": {"containers": [{"name": "a", "resources": {"limits": {"nvidia.com/gpu": "8"}}}]},
+                "status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                    "message": "0/2 nodes are available: 2 Insufficient nvidia.com/gpu."}]}
+            }));
+            let shown = pod_of(&p, 0);
+            assert_eq!(shown.status, "Unschedulable");
+            assert_eq!(shown.node, None);
+            assert!(shown.message.as_deref().unwrap().contains("Insufficient nvidia.com/gpu"));
+            assert_eq!(shown.gpus(), 8);
         }
 
         #[test]
@@ -435,6 +801,39 @@ mod enabled {
             assert_eq!(status_of(&init), "Init:0/1");
             let fine = pod(serde_json::json!({"metadata": {"name": "x"}, "status": {"phase": "Running"}}));
             assert_eq!(status_of(&fine), "Running");
+        }
+
+        #[test]
+        fn dcgm_metrics_read_into_a_gpu_each() {
+            let text = r#"# HELP DCGM_FI_DEV_GPU_UTIL GPU utilization (in %).
+# TYPE DCGM_FI_DEV_GPU_UTIL gauge
+DCGM_FI_DEV_GPU_UTIL{gpu="1",UUID="GPU-b",device="nvidia1",modelName="NVIDIA B200",Hostname="n",DCGM_FI_DRIVER_VERSION="595.91.07"} 37
+DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-a",device="nvidia0",modelName="NVIDIA B200",Hostname="n",container="main",namespace="ml",pod="trainer-0"} 91
+DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-a",modelName="NVIDIA B200",namespace="ml",pod="trainer-0"} 120000
+DCGM_FI_DEV_FB_FREE{gpu="0",UUID="GPU-a",modelName="NVIDIA B200"} 59000
+DCGM_FI_DEV_GPU_TEMP{gpu="0",UUID="GPU-a"} 71
+DCGM_FI_DEV_POWER_USAGE{gpu="0",UUID="GPU-a"} 812.5
+DCGM_FI_DEV_XID_ERRORS{gpu="0",UUID="GPU-a",err_msg="a \"quoted\" message"} 79
+DCGM_FI_PROF_GR_ENGINE_ACTIVE{gpu="2",UUID="GPU-c"} 0.25
+DCGM_FI_DEV_SM_CLOCK{gpu="0",UUID="GPU-a"} 1980
+"#;
+            let gpus = parse_dcgm(text);
+            assert_eq!(gpus.len(), 3);
+            assert_eq!(gpus[0].index, "0", "sorted by index");
+            assert_eq!(gpus[0].util, Some(91.0));
+            assert_eq!((gpus[0].mem_used, gpus[0].mem_free), (Some(120000), Some(59000)));
+            assert_eq!((gpus[0].temp, gpus[0].power, gpus[0].xid), (Some(71.0), Some(812.5), Some(79)));
+            assert_eq!(gpus[0].pod, Some(("ml".to_string(), "trainer-0".to_string())));
+            assert_eq!(gpus[0].model, "NVIDIA B200");
+            assert_eq!(gpus[1].util, Some(37.0));
+            assert_eq!(gpus[1].pod, None, "a GPU given to no pod");
+            assert_eq!(gpus[2].util, Some(25.0), "busy from the profiling field where that is all there is");
+            assert!(parse_dcgm("garbage\n{}\nDCGM_FI_DEV_GPU_UTIL{gpu=\"0\"} not-a-number\n").is_empty());
+        }
+
+        #[test]
+        fn log_lines_are_made_safe_to_draw() {
+            assert_eq!(clean("\u{1b}[31mred\u{1b}[0m\tok\r"), "red    ok");
         }
     }
 }

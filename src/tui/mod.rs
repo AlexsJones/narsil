@@ -257,7 +257,11 @@ enum Bg {
     VaultNotes { root: std::path::PathBuf, notes: Vec<std::path::PathBuf> },
     /// The Kubernetes cluster behind kubeconfig, read off the UI thread: its
     /// nodes and their accelerators, or why they could not be read.
+    #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
     K8s(Result<k8sview::Cluster, String>),
+    /// A pod's logs, read for the /k8snodes window.
+    #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
+    K8sLogs(k8sview::LogKey, Result<Vec<String>, String>),
 }
 
 /// What to open once the model lists have arrived.
@@ -322,6 +326,12 @@ struct App {
     /// column, end column, the box's place among the nodes showing), one
     /// entry a line of a box, for clicking a box open.
     k8s_hits: Vec<(u16, u16, u16, usize)>,
+    /// The cluster as the side panel's strip shows it, read in the
+    /// background while the strip is on screen; it moves into the /k8snodes
+    /// window when that opens, so the window starts with what is known.
+    k8s_strip: Option<k8sview::K8sView>,
+    /// Where the strip was drawn, for a click to open the window.
+    k8s_strip_at: Option<Rect>,
     run_state: String,
     overlay: Overlay,
     approvals: VecDeque<ApprovalInfo>,
@@ -881,8 +891,10 @@ impl Tabs {
                     for (_, app) in &mut self.tabs {
                         app.on_tick();
                     }
-                    // The activity visualiser moves in the tab on screen only.
+                    // The activity visualiser moves in the tab on screen only,
+                    // and only that tab reads the cluster for its strip or window.
                     self.app().poll_viz();
+                    self.app().poll_k8s();
                     // "Go to tab" does not wait for ever: its hint is gone after a few seconds.
                     if self.going.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
                         self.going = None;
@@ -1126,6 +1138,8 @@ impl App {
             view_h: 20,
             copy_hits: Vec::new(),
             k8s_hits: Vec::new(),
+            k8s_strip: None,
+            k8s_strip_at: None,
             run_state: "idle".into(),
             overlay: Overlay::None,
             approvals: VecDeque::new(),
@@ -1251,25 +1265,83 @@ impl App {
     /// Open the /k8snodes window and read the cluster behind kubeconfig, off
     /// the UI thread: its nodes and the accelerators attached to them.
     fn open_k8s(&mut self) {
-        self.overlay = Overlay::K8s(k8sview::K8sView::new());
-        self.read_k8s();
+        // The strip's view, with the cluster as it last read it, becomes the
+        // window's; it reads more often while open.
+        let mut view = self.k8s_strip.take().unwrap_or_default();
+        view.reset();
+        view.every = k8sview::EVERY_OPEN;
+        let fresh = view.cluster.is_none();
+        self.overlay = Overlay::K8s(view);
+        if fresh {
+            self.read_k8s();
+        }
     }
 
-    /// Read the cluster again, if the window is the one asking.
+    /// Close the /k8snodes window; its view goes back to the strip, if the
+    /// strip is wanted.
+    fn close_k8s(&mut self) {
+        if let Overlay::K8s(mut view) = std::mem::replace(&mut self.overlay, Overlay::None)
+            && self.strip_wanted()
+        {
+            view.reset();
+            view.every = k8sview::EVERY_STRIP;
+            self.k8s_strip = Some(view);
+        }
+    }
+
+    /// Whether the cluster strip belongs in the side panel: `[tui] cluster`
+    /// is "on", or "auto" (the default) and there is a kubeconfig to read.
+    fn strip_wanted(&self) -> bool {
+        match self.cfg.tui.cluster.as_str() {
+            "off" => false,
+            "on" => true,
+            _ => cfg!(feature = "k8s") && kubeconfig_exists(),
+        }
+    }
+
+    /// The view the cluster is read for: the window's when it is open, else
+    /// the strip's.
+    fn k8s_view(&mut self) -> Option<&mut k8sview::K8sView> {
+        match &mut self.overlay {
+            Overlay::K8s(view) => Some(view),
+            _ => self.k8s_strip.as_mut(),
+        }
+    }
+
+    /// Read the cluster again, for the window or the strip; and the open
+    /// pod's logs with it, so they follow the pod.
     fn read_k8s(&mut self) {
         #[cfg(feature = "k8s")]
-        if let Overlay::K8s(view) = &mut self.overlay {
-            view.loading = true;
+        {
             let tx = self.bg_tx.clone();
+            let Some(view) = self.k8s_view() else { return };
+            view.loading = true;
             tokio::spawn(async move {
                 let result = crate::k8s::cluster().await.map_err(|e| format!("{e:#}"));
                 let _ = tx.send(Bg::K8s(result));
             });
+            self.read_k8s_logs();
         }
         #[cfg(not(feature = "k8s"))]
-        if let Overlay::K8s(view) = &mut self.overlay {
+        if let Some(view) = self.k8s_view() {
             view.failed(crate::k8s::disabled::NOT_BUILT.into());
         }
+    }
+
+    /// Read the logs the open pod wants, if a pod is open.
+    fn read_k8s_logs(&mut self) {
+        let Overlay::K8s(view) = &mut self.overlay else { return };
+        let Some(key) = view.want_logs() else { return };
+        #[cfg(feature = "k8s")]
+        {
+            let tx = self.bg_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::k8s::logs(&key).await.map_err(|e| format!("{e:#}").lines().next().unwrap_or("").to_string());
+                let _ = tx.send(Bg::K8sLogs(key, result));
+            });
+        }
+        #[cfg(not(feature = "k8s"))]
+        view.got_logs(key, Err(crate::k8s::disabled::NOT_BUILT.into()));
     }
 
     /// Ask the daemon how the MCP servers stand, if /mcp is open and it is time.
@@ -1285,9 +1357,21 @@ impl App {
     /// passed since the last read: the window follows the cluster as it
     /// changes, not only when asked.
     fn poll_k8s(&mut self) {
-        if let Overlay::K8s(view) = &mut self.overlay
-            && view.due()
-        {
+        // The strip comes and goes with the setting, and is read only while
+        // it can be seen.
+        let wanted = self.strip_wanted();
+        if !wanted {
+            self.k8s_strip = None;
+        } else if self.k8s_strip.is_none() && !matches!(self.overlay, Overlay::K8s(_)) {
+            let mut view = k8sview::K8sView::new();
+            view.every = k8sview::EVERY_STRIP;
+            self.k8s_strip = Some(view);
+        }
+        let open = matches!(self.overlay, Overlay::K8s(_));
+        if !open && !(self.panel_visible && self.k8s_strip_at.is_some()) {
+            return;
+        }
+        if self.k8s_view().is_some_and(|v| v.due()) {
             self.read_k8s();
             self.dirty = true;
         }
@@ -1403,7 +1487,6 @@ impl App {
         self.refresh_files(false);
         self.refresh_vault_notes();
         self.poll_mcp();
-        self.poll_k8s();
         if self.flash.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
             self.flash = None;
             self.dirty = true;
@@ -1993,11 +2076,16 @@ impl App {
                 }
             }
             Bg::K8s(result) => {
-                if let Overlay::K8s(view) = &mut self.overlay {
+                if let Some(view) = self.k8s_view() {
                     match result {
                         Ok(c) => view.set(c),
                         Err(e) => view.failed(e),
                     }
+                }
+            }
+            Bg::K8sLogs(key, result) => {
+                if let Overlay::K8s(view) = &mut self.overlay {
+                    view.got_logs(key, result);
                 }
             }
         }
@@ -3463,6 +3551,11 @@ impl App {
         if matches!(self.overlay, Overlay::K8s(_)) {
             self.click_k8s(column, row);
         } else if matches!(self.overlay, Overlay::None) {
+            // The cluster strip in the side panel pops out into the window.
+            if self.k8s_strip_at.is_some_and(|r| r.contains(ratatui::layout::Position { x: column, y: row })) {
+                self.open_k8s();
+                return;
+            }
             self.click_copy(column, row);
         }
     }
@@ -3496,16 +3589,7 @@ impl App {
         if let Overlay::Text { scroll, .. } = &mut self.overlay {
             *scroll = (*scroll as i64 - delta).max(0) as usize;
         } else if let Overlay::K8s(view) = &mut self.overlay {
-            // The boxes, or one node opened, are as many lines as the width
-            // makes rows of them.
-            let total = view.lines().len();
-            if view.open.is_some() {
-                view.open_scroll = (view.open_scroll as i64 - delta).max(0) as usize;
-                view.open_scroll = view.open_scroll.min(total.saturating_sub(1));
-            } else {
-                view.scroll = (view.scroll as i64 - delta).max(0) as usize;
-                view.scroll = view.scroll.min(total.saturating_sub(1));
-            }
+            view.wheel(delta);
         } else {
             self.scroll = (self.scroll as i64 + delta).max(0) as usize;
         }
@@ -3727,11 +3811,16 @@ impl App {
         }
         if let Overlay::K8s(view) = &mut self.overlay {
             // The window scrolls its own lines, so it has its own keys.
-            let room = self.view_h.saturating_sub(4).max(1);
+            let room = view.room;
             match view.key(key, room) {
                 k8sview::Act::Nothing => {}
-                k8sview::Act::Close => self.overlay = Overlay::None,
+                k8sview::Act::Close => self.close_k8s(),
                 k8sview::Act::Refresh => self.read_k8s(),
+                k8sview::Act::Logs => self.read_k8s_logs(),
+                k8sview::Act::Copy(text) => match clipboard::write_clipboard(&text) {
+                    Ok(()) => self.flash(format!("copied: {text}")),
+                    Err(e) => self.flash(format!("copy failed: {e}")),
+                },
             }
             self.dirty = true;
             return;
@@ -4649,15 +4738,42 @@ impl App {
         let viz_h = 1 + rows + 1 + if with_strips { 5 } else { 0 };
         // In a very short panel, what is listed comes first.
         let viz_h = if total >= viz_h + 3 || lines.is_empty() { viz_h.min(total) } else { 0 };
-        let room = total - viz_h;
+        // The cluster strip over the meter: a summary and a node a line, as
+        // many as there is room for beside what is listed, never more than
+        // eight; left out of a panel too short to hold it and three lines of
+        // work.
+        let strip_h = match &self.k8s_strip {
+            Some(v) => {
+                let want = (v.strip_height() + 1).min(9);
+                let spare = total.saturating_sub(viz_h + lines.len().min(3));
+                if spare >= 3 { want.min(spare) } else { 0 }
+            }
+            None => 0,
+        };
+        let room = total - viz_h - strip_h;
         let offset = match keep {
             Some((first, end)) if end > room => (end - room).min(first),
             _ => 0,
         };
         let shown: Vec<Line<'static>> = lines.into_iter().skip(offset).take(room).collect();
         f.render_widget(Paragraph::new(shown).block(block), area);
+        self.k8s_strip_at = None;
+        if strip_h > 0
+            && let Some(view) = &self.k8s_strip
+        {
+            let at = Rect { x: inner.x, y: inner.y + room as u16, width: inner.width, height: strip_h as u16 };
+            let w = inner.width.saturating_sub(2) as usize;
+            let mut shown: Vec<Line<'static>> = vec![Line::styled(format!(" {}", fit_rule("cluster", inner.width as usize - 1)), Style::new().fg(Color::DarkGray))];
+            for runs in view.strip(w, strip_h - 1) {
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(runs.into_iter().map(|(tone, text)| Span::styled(text, k8s_style(tone))));
+                shown.push(Line::from(spans));
+            }
+            f.render_widget(Paragraph::new(shown), at);
+            self.k8s_strip_at = Some(at);
+        }
         if viz_h > 0 {
-            let at = Rect { x: inner.x, y: inner.y + room as u16, width: inner.width, height: viz_h as u16 };
+            let at = Rect { x: inner.x, y: inner.y + (room + strip_h) as u16, width: inner.width, height: viz_h as u16 };
             f.render_widget(Paragraph::new(self.viz.lines(inner.width as usize, rows, with_strips)), at);
         }
     }
@@ -5228,16 +5344,18 @@ impl App {
         // leaves the conversation a margin. The boxes are laid out for the
         // width they will be drawn at, so the view knows how many fit: two
         // scoped borrows, the second of the plain lines the first left ready.
-        let (title, lines, hits, scrolled) = {
-            let Overlay::K8s(view) = &mut self.overlay else { unreachable!("only called for the k8s window") };
-            let w = area.width.saturating_sub(6).clamp(20, 160).min(area.width);
-            view.width = w.saturating_sub(4) as usize;
-            let lines = view.lines();
-            let scrolled = if view.open.is_some() { view.open_scroll } else { view.scroll };
-            (view.title(), lines, view.box_hits(), scrolled)
-        };
         let w = area.width.saturating_sub(6).clamp(20, 160).min(area.width);
         let h = area.height.saturating_sub(4).max(5).min(area.height);
+        let (title, lines, hits, scrolled) = {
+            let Overlay::K8s(view) = &mut self.overlay else { unreachable!("only called for the k8s window") };
+            // Inside the border and the padding, less the column the text
+            // starts in.
+            view.width = w.saturating_sub(5) as usize;
+            // Inside the border and the padding.
+            view.room = (h as usize).saturating_sub(4).max(1);
+            let lines = view.lines();
+            (view.title(), lines, view.box_hits(), view.scrolled())
+        };
         let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
         let hint = {
             let Overlay::K8s(view) = &self.overlay else { unreachable!() };
@@ -5246,7 +5364,6 @@ impl App {
         let block = UiBlock::bordered()
             .border_style(Style::new().fg(Color::LightBlue))
             .title(format!(" {title} "))
-            .title_bottom(format!(" {hint} "))
             .padding(ratatui::widgets::Padding::new(1, 1, 1, 1));
         let inner = block.inner(rect);
         let room = inner.height as usize;
@@ -5291,21 +5408,7 @@ impl App {
                             // The drawn text starts one column inside the window.
                             let text = if i == 0 { format!(" {l}") } else { l.clone() };
                             let text = clip(&text);
-                            Span::styled(
-                                text,
-                                match tone {
-                                    k8sview::Tone::Quiet => Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
-                                    // A node that is not ready: its work is not to be trusted.
-                                    k8sview::Tone::Down => Style::new().fg(Color::Yellow),
-                                    // A pod that has finished: there, but holding nothing.
-                                    k8sview::Tone::Dim => Style::new().fg(Color::DarkGray),
-                                    // A load bar's fill: green, amber near the top, red at it.
-                                    k8sview::Tone::Low => Style::new().fg(Color::Green),
-                                    k8sview::Tone::Mid => Style::new().fg(Color::Yellow),
-                                    k8sview::Tone::High => Style::new().fg(Color::Red),
-                                    _ => Style::new(),
-                                },
-                            )
+                            Span::styled(text, k8s_style(*tone))
                         })
                         .collect::<Vec<_>>(),
                 )
@@ -5494,6 +5597,41 @@ impl App {
     }
 }
 
+/// How a run of the /k8snodes window, or its strip, is drawn.
+fn k8s_style(tone: k8sview::Tone) -> Style {
+    match tone {
+        k8sview::Tone::Quiet => Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
+        // A node that is not ready: its work is not to be trusted.
+        k8sview::Tone::Down => Style::new().fg(Color::Yellow),
+        // What is over or empty: a finished pod, a bar's track, an idle GPU.
+        k8sview::Tone::Dim => Style::new().fg(Color::DarkGray),
+        // Fill of a bar, or a GPU by how busy: cyan, green, amber, red.
+        k8sview::Tone::Cool => Style::new().fg(Color::Cyan),
+        k8sview::Tone::Low => Style::new().fg(Color::Green),
+        k8sview::Tone::Mid => Style::new().fg(Color::Yellow),
+        k8sview::Tone::High => Style::new().fg(Color::Red),
+        k8sview::Tone::Plain | k8sview::Tone::Ready => Style::new(),
+    }
+}
+
+/// A heading as a rule across the width: `── cluster ─────`.
+fn fit_rule(name: &str, w: usize) -> String {
+    let lead = format!("── {name} ");
+    let n = lead.chars().count();
+    format!("{lead}{}", "─".repeat(w.saturating_sub(n)))
+}
+
+/// Whether there is a kubeconfig to read: one `KUBECONFIG` names that
+/// exists, or `~/.kube/config`. Checked once; a kubeconfig made while narsil
+/// runs shows the strip after a restart, or at once with `[tui] cluster = "on"`.
+fn kubeconfig_exists() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| match std::env::var_os("KUBECONFIG") {
+        Some(v) if !v.is_empty() => std::env::split_paths(&v).any(|p| p.is_file()),
+        _ => crate::util::home().join(".kube").join("config").is_file(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5606,26 +5744,20 @@ mod tests {
 
     #[test]
     fn a_k8s_node_box_is_clicked_to_the_cursor_then_open() {
-        use k8sview::{Accelerators, Cluster, Metrics, Node};
+        use k8sview::{Cluster, Metrics, Node};
         let node = |name: &str| Node {
             name: name.into(),
-            accelerators: Accelerators::default(),
             cpus: "8".into(),
             memory: "32Gi".into(),
-            allocatable: Default::default(),
             cpu_alloc: 8.0,
             memory_alloc: 32 * 1024 * 1024,
             ready: true,
-            taints: vec![],
-            labels: Default::default(),
-            conditions: vec![],
-            usage: None,
-            in_use: Accelerators::default(),
             pods: Some(vec![]),
+            ..Default::default()
         };
         let mut a = app(vec![], vec![]);
         let mut view = k8sview::K8sView::new();
-        view.set(Cluster { context: None, nodes: vec![node("a"), node("b")], metrics: Metrics::Yes });
+        view.set(Cluster { nodes: vec![node("a"), node("b")], metrics: Metrics::Yes, ..Default::default() });
         a.overlay = Overlay::K8s(view);
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
         term.draw(|f| a.draw_overlay(f, f.area())).unwrap();
@@ -5636,13 +5768,47 @@ mod tests {
         assert!(cells.starts_with("┌─ b"), "the hit cells are box b's frame: {cells:?}");
         a.click(from + 3, row);
         let Overlay::K8s(v) = &a.overlay else { panic!() };
-        assert!(v.open.is_none() && v.sel == 1, "a first click moves the cursor to b");
+        assert!(!v.is_open() && v.sel == 1, "a first click moves the cursor to b");
         a.click(from - 1, row);
         let Overlay::K8s(v) = &a.overlay else { panic!() };
-        assert!(v.open.is_none() && v.sel == 1, "a click between the boxes is on neither");
+        assert!(!v.is_open() && v.sel == 1, "a click between the boxes is on neither");
         a.click(from + 3, row);
         let Overlay::K8s(v) = &a.overlay else { panic!() };
-        assert_eq!(v.open.as_deref(), Some("b"), "a second opens it");
+        assert_eq!(v.page(), Some(&k8sview::Page::Node("b".into())), "a second opens it");
+    }
+
+    #[test]
+    fn the_cluster_strip_sits_in_the_side_panel_and_pops_out_on_a_click() {
+        use k8sview::{Accelerators, Cluster, GpuStat, GpuStats, Metrics, Node};
+        let mut a = app(vec![], vec![]);
+        a.cfg.tui.cluster = "on".into();
+        let mut node = Node { name: "gpu-a".into(), ready: true, pods: Some(vec![]), ..Default::default() };
+        node.accelerators = Accelerators { kinds: [("nvidia.com/gpu".to_string(), "2".to_string())].into() };
+        node.in_use = Accelerators { kinds: [("nvidia.com/gpu".to_string(), "1".to_string())].into() };
+        node.gpus = GpuStats::Found(vec![GpuStat { index: "0".into(), util: Some(95.0), ..Default::default() }, GpuStat { index: "1".into(), util: Some(0.0), ..Default::default() }]);
+        let mut view = k8sview::K8sView::new();
+        view.set(Cluster { nodes: vec![node], metrics: Metrics::Yes, ..Default::default() });
+        a.k8s_strip = Some(view);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
+        term.draw(|f| a.draw_panel(f, f.area())).unwrap();
+        let at = a.k8s_strip_at.expect("the strip is drawn");
+        let screen = term.backend().buffer().clone();
+        let row = |y: u16| (0..40).map(|x| screen[(x, y)].symbol().to_string()).collect::<String>();
+        let rows: Vec<String> = (at.y..at.y + at.height).map(row).collect();
+        assert!(rows[0].contains("── cluster"), "{rows:?}");
+        assert!(rows[1].contains("1 of 2 GPUs held · busy 48%"), "{rows:?}");
+        let gpu_line = (at.y..at.y + at.height).find(|y| row(*y).contains("gpu-a")).expect("the node's line");
+        let cell = (0..40).find(|x| screen[(*x, gpu_line)].symbol() == "█" && screen[(*x, gpu_line)].fg == Color::Red).expect("a busy GPU's cell, red");
+        assert_eq!(screen[(cell, gpu_line)].fg, Color::Red, "coloured by how busy");
+        // A click on it opens the window, with the cluster already read.
+        a.click(at.x + 2, at.y + 1);
+        let Overlay::K8s(v) = &a.overlay else { panic!("the window opened") };
+        assert!(v.cluster.is_some() && a.k8s_strip.is_none());
+        a.close_k8s();
+        assert!(matches!(a.overlay, Overlay::None) && a.k8s_strip.as_ref().is_some_and(|v| v.cluster.is_some()), "back to the strip, still read");
+        a.cfg.tui.cluster = "off".into();
+        a.poll_k8s();
+        assert!(a.k8s_strip.is_none(), "off takes it away");
     }
 
     #[test]
