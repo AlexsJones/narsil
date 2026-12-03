@@ -193,11 +193,28 @@ kubectl reads it (kube-rs), so nothing else needs to be installed. It answers th
 running work on GPUs: how big the cluster is, how many nodes are ready, and what accelerators are
 attached to them — `nvidia.com/gpu`, `nscale.com/rdmashare`, or whatever the cluster counts.
 
-Each node is a box: its name on the frame, ready or down with its CPUs, memory and taints in the
-head, and one row of filled blocks per kind of accelerator. A node that is not ready is drawn whole
-in yellow, so a broken box is caught before its work is. A line at the top sums the cluster: nodes,
-ready ones, GPUs, and every accelerator kind by count. `r` reads the cluster again, the mouse wheel
-moves through more nodes than the window holds, and esc closes.
+Each node is a box: its name on the frame, ready or down with its CPUs, memory, pod count and
+taints in the head, a load line under it, and one row of blocks per kind of accelerator — filled
+where a pod holds one, hollow where it is free. The load line shows CPU and memory in use against
+what the node can allocate when the cluster runs a metrics server, and what the pods have asked for
+when it does not. A node that is not ready is drawn whole in yellow, so a broken box is caught
+before its work is. A line at the top sums the cluster: nodes, ready ones, GPUs in use and free,
+every accelerator kind by count, and the cluster's CPU and memory load. The window reads the
+cluster again every five seconds while it is open, and `r` reads it at once.
+
+The arrows walk the boxes (left and right across a row, up and down between rows), and enter or a
+second click opens one. `/` searches the nodes: by name, by label (a GPU product, an instance type),
+or by the pods on them, so typing a workload's name shows which nodes it is running on.
+
+An opened node lists what it is (GPU product, driver, instance type, kernel, allocatable), how
+loaded it is — CPU and memory used and asked for, and each kind of accelerator held — then its pods
+as a table: namespace, name, status as kubectl prints it (CrashLoopBackOff, OOMKilled,
+Terminating), ready containers, restarts, CPU and memory used against asked, accelerators and age.
+A pod in trouble is drawn yellow, and one that has finished is dimmed and no longer counts toward
+what the node holds. `/` searches the pods by namespace, name or status; a node search that found
+the node through its pods carries over. `s` changes what they are sorted by (CPU, memory,
+accelerators, restarts, age, name, namespace) and `S` turns the order round. Esc lets go of a
+search first, then goes back to the boxes, and closes the window from there.
 
 <p align="center"><img src="img/k8snodes.png" alt="The Kubernetes nodes window: a summary line over node boxes, each with its name, ready state, CPUs, memory, taints and a row of blocks per accelerator kind, one node drawn yellow as not ready" width="880"></p>
 

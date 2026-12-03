@@ -318,6 +318,10 @@ struct App {
     view_h: usize,
     /// The `[Copy]` tags on screen at the last draw: (row, first column, end column, text to copy).
     copy_hits: Vec<(u16, u16, u16, String)>,
+    /// The /k8snodes node boxes on screen at the last draw: (row, first
+    /// column, end column, the box's place among the nodes showing), one
+    /// entry a line of a box, for clicking a box open.
+    k8s_hits: Vec<(u16, u16, u16, usize)>,
     run_state: String,
     overlay: Overlay,
     approvals: VecDeque<ApprovalInfo>,
@@ -1121,6 +1125,7 @@ impl App {
             scroll: 0,
             view_h: 20,
             copy_hits: Vec::new(),
+            k8s_hits: Vec::new(),
             run_state: "idle".into(),
             overlay: Overlay::None,
             approvals: VecDeque::new(),
@@ -1276,6 +1281,18 @@ impl App {
         }
     }
 
+    /// Read the cluster again, if /k8snodes is open and some seconds have
+    /// passed since the last read: the window follows the cluster as it
+    /// changes, not only when asked.
+    fn poll_k8s(&mut self) {
+        if let Overlay::K8s(view) = &mut self.overlay
+            && view.due()
+        {
+            self.read_k8s();
+            self.dirty = true;
+        }
+    }
+
     /// Move the activity visualiser on a tick, and ask the daemon for counts
     /// when they are due: only while the panel it is in is on screen (the
     /// caller ticks only the tab that is).
@@ -1386,6 +1403,7 @@ impl App {
         self.refresh_files(false);
         self.refresh_vault_notes();
         self.poll_mcp();
+        self.poll_k8s();
         if self.flash.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
             self.flash = None;
             self.dirty = true;
@@ -3430,6 +3448,7 @@ impl App {
             TermEvent::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollUp => self.scroll_by(3),
                 MouseEventKind::ScrollDown => self.scroll_by(-3),
+                MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
                 _ => return,
             },
             TermEvent::Resize(..) => {}
@@ -3438,15 +3457,55 @@ impl App {
         self.dirty = true;
     }
 
+    /// A left click: a code block's `[Copy]` tag when no window is open, a
+    /// node's box in the /k8snodes window when it is.
+    fn click(&mut self, column: u16, row: u16) {
+        if matches!(self.overlay, Overlay::K8s(_)) {
+            self.click_k8s(column, row);
+        } else if matches!(self.overlay, Overlay::None) {
+            self.click_copy(column, row);
+        }
+    }
+
+    /// A left click on a code block's `[Copy]` tag sends the block's text to the clipboard.
+    fn click_copy(&mut self, column: u16, row: u16) {
+        let Some(text) = self.copy_at(column, row) else { return };
+        match clipboard::write_clipboard(text) {
+            Ok(()) => self.flash("copied code block to the clipboard"),
+            Err(e) => self.flash(format!("copy failed: {e}")),
+        }
+    }
+
+    /// The text behind the `[Copy]` tag at this screen cell, if there is one.
+    fn copy_at(&self, column: u16, row: u16) -> Option<&str> {
+        self.copy_hits.iter().find(|(r, start, end, _)| *r == row && (*start..*end).contains(&column)).map(|(.., text)| text.as_str())
+    }
+
+    /// A left click on a node's box in the /k8snodes window opens it.
+    fn click_k8s(&mut self, column: u16, row: u16) {
+        let hit = self.k8s_hits.iter().find(|(r, from, until, _)| *r == row && (*from..*until).contains(&column)).map(|(.., i)| *i);
+        if let Some(i) = hit
+            && let Overlay::K8s(view) = &mut self.overlay
+        {
+            // The cursor first goes to the box clicked; a second click opens it.
+            view.click(i);
+        }
+    }
 
     fn scroll_by(&mut self, delta: i64) {
         if let Overlay::Text { scroll, .. } = &mut self.overlay {
             *scroll = (*scroll as i64 - delta).max(0) as usize;
         } else if let Overlay::K8s(view) = &mut self.overlay {
-            // The boxes are as many lines as the width makes rows of them.
-            view.scroll = (view.scroll as i64 - delta).max(0) as usize;
+            // The boxes, or one node opened, are as many lines as the width
+            // makes rows of them.
             let total = view.lines().len();
-            view.scroll = view.scroll.min(total.saturating_sub(1));
+            if view.open.is_some() {
+                view.open_scroll = (view.open_scroll as i64 - delta).max(0) as usize;
+                view.open_scroll = view.open_scroll.min(total.saturating_sub(1));
+            } else {
+                view.scroll = (view.scroll as i64 - delta).max(0) as usize;
+                view.scroll = view.scroll.min(total.saturating_sub(1));
+            }
         } else {
             self.scroll = (self.scroll as i64 + delta).max(0) as usize;
         }
@@ -5161,26 +5220,39 @@ impl App {
         f.render_widget(Paragraph::new(shown).block(block), rect);
     }
 
-    /// The /k8snodes window: the cluster's shape at the top, then a node a
-    /// line, scrolled when there are more nodes than the window holds.
-    fn draw_k8s(&self, f: &mut Frame, area: Rect, view: &k8sview::K8sView) {
+    /// The /k8snodes window: the cluster's shape at the top, then the nodes
+    /// as boxes, or one node opened onto its pods; scrolled when there is
+    /// more than the window holds.
+    fn draw_k8s(&mut self, f: &mut Frame, area: Rect) {
         // Node boxes run wide: this window is wider than most, but still
         // leaves the conversation a margin. The boxes are laid out for the
-        // width they will be drawn at, so the view knows how many fit.
+        // width they will be drawn at, so the view knows how many fit: two
+        // scoped borrows, the second of the plain lines the first left ready.
+        let (title, lines, hits, scrolled) = {
+            let Overlay::K8s(view) = &mut self.overlay else { unreachable!("only called for the k8s window") };
+            let w = area.width.saturating_sub(6).clamp(20, 160).min(area.width);
+            view.width = w.saturating_sub(4) as usize;
+            let lines = view.lines();
+            let scrolled = if view.open.is_some() { view.open_scroll } else { view.scroll };
+            (view.title(), lines, view.box_hits(), scrolled)
+        };
         let w = area.width.saturating_sub(6).clamp(20, 160).min(area.width);
         let h = area.height.saturating_sub(4).max(5).min(area.height);
         let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+        let hint = {
+            let Overlay::K8s(view) = &self.overlay else { unreachable!() };
+            view.hint()
+        };
         let block = UiBlock::bordered()
             .border_style(Style::new().fg(Color::LightBlue))
-            .title(format!(" {} ", view.title()))
-            .title_bottom(format!(" {} ", view.hint()))
+            .title(format!(" {title} "))
+            .title_bottom(format!(" {hint} "))
             .padding(ratatui::widgets::Padding::new(1, 1, 1, 1));
         let inner = block.inner(rect);
         let room = inner.height as usize;
-        let lines = view.lines();
-        let offset = view.scroll.min(lines.len().saturating_sub(room));
+        let offset = scrolled.min(lines.len().saturating_sub(room));
         let below = lines.len().saturating_sub(offset + room);
-        let title_bottom = if below > 0 { format!(" {below} more below · {} ", view.hint()) } else { format!(" {} ", view.hint()) };
+        let title_bottom = if below > 0 { format!(" {below} more below · {hint} ") } else { format!(" {hint} ") };
         let block = block.title_bottom(title_bottom);
         let wide = inner.width.saturating_sub(1) as usize;
         let clip = |text: &str| -> String {
@@ -5190,6 +5262,20 @@ impl App {
                 text.to_string()
             }
         };
+        // Each node box's rows on screen, for a click on a box to open it.
+        // (No hits while a node is open: a click then does nothing, esc goes
+        // back to the boxes.)
+        // The drawn text starts one column inside the window.
+        let x0 = inner.x + 1;
+        let right = inner.x + inner.width;
+        self.k8s_hits = hits
+            .into_iter()
+            .flat_map(|h| {
+                let from = (x0 + h.columns.start as u16).min(right);
+                let until = (x0 + h.columns.end as u16).min(right);
+                (h.lines.start.max(offset)..h.lines.end.min(offset + room)).map(move |l| (inner.y + (l - offset) as u16, from, until, h.at))
+            })
+            .collect();
         let shown: Vec<Line> = lines
             .iter()
             .skip(offset)
@@ -5211,6 +5297,12 @@ impl App {
                                     k8sview::Tone::Quiet => Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
                                     // A node that is not ready: its work is not to be trusted.
                                     k8sview::Tone::Down => Style::new().fg(Color::Yellow),
+                                    // A pod that has finished: there, but holding nothing.
+                                    k8sview::Tone::Dim => Style::new().fg(Color::DarkGray),
+                                    // A load bar's fill: green, amber near the top, red at it.
+                                    k8sview::Tone::Low => Style::new().fg(Color::Green),
+                                    k8sview::Tone::Mid => Style::new().fg(Color::Yellow),
+                                    k8sview::Tone::High => Style::new().fg(Color::Red),
                                     _ => Style::new(),
                                 },
                             )
@@ -5236,16 +5328,8 @@ impl App {
         if let Overlay::Config(view) = &self.overlay {
             return self.draw_config(f, area, view);
         }
-        if let Overlay::K8s(view) = &mut self.overlay {
-            // The boxes are laid out for the width they will be drawn at, so
-            // the view knows how many fit a row before it draws them: the
-            // window takes the width, less its border and padding, and the
-            // column the drawn text starts one inside.
-            let w = area.width.saturating_sub(6).clamp(20, 160).min(area.width);
-            view.width = w.saturating_sub(4) as usize;
-        }
-        if let Overlay::K8s(view) = &self.overlay {
-            return self.draw_k8s(f, area, view);
+        if matches!(self.overlay, Overlay::K8s(_)) {
+            return self.draw_k8s(f, area);
         }
         let (title, lines, sel, hint): (String, Vec<String>, Option<usize>, &str) = match &self.overlay {
             Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) | Overlay::K8s(_) => return,
@@ -5518,6 +5602,62 @@ mod tests {
         app.work = Overview { items: work };
         app.goals = goals;
         app
+    }
+
+    #[test]
+    fn a_k8s_node_box_is_clicked_to_the_cursor_then_open() {
+        use k8sview::{Accelerators, Cluster, Metrics, Node};
+        let node = |name: &str| Node {
+            name: name.into(),
+            accelerators: Accelerators::default(),
+            cpus: "8".into(),
+            memory: "32Gi".into(),
+            allocatable: Default::default(),
+            cpu_alloc: 8.0,
+            memory_alloc: 32 * 1024 * 1024,
+            ready: true,
+            taints: vec![],
+            labels: Default::default(),
+            conditions: vec![],
+            usage: None,
+            in_use: Accelerators::default(),
+            pods: Some(vec![]),
+        };
+        let mut a = app(vec![], vec![]);
+        let mut view = k8sview::K8sView::new();
+        view.set(Cluster { context: None, nodes: vec![node("a"), node("b")], metrics: Metrics::Yes });
+        a.overlay = Overlay::K8s(view);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+        term.draw(|f| a.draw_overlay(f, f.area())).unwrap();
+        // Two boxes side by side: the click is told apart by its column.
+        let &(row, from, until, _) = a.k8s_hits.iter().find(|h| h.3 == 1).expect("box b is on screen");
+        let screen = term.backend().buffer().clone();
+        let cells: String = (from..until).map(|x| screen[(x, row)].symbol().to_string()).collect();
+        assert!(cells.starts_with("┌─ b"), "the hit cells are box b's frame: {cells:?}");
+        a.click(from + 3, row);
+        let Overlay::K8s(v) = &a.overlay else { panic!() };
+        assert!(v.open.is_none() && v.sel == 1, "a first click moves the cursor to b");
+        a.click(from - 1, row);
+        let Overlay::K8s(v) = &a.overlay else { panic!() };
+        assert!(v.open.is_none() && v.sel == 1, "a click between the boxes is on neither");
+        a.click(from + 3, row);
+        let Overlay::K8s(v) = &a.overlay else { panic!() };
+        assert_eq!(v.open.as_deref(), Some("b"), "a second opens it");
+    }
+
+    #[test]
+    fn a_code_block_copy_tag_maps_to_its_cells_and_nothing_else() {
+        let mut a = app(vec![], vec![]);
+        a.entries.push(Entry::at(Item::Assistant { text: "Run:\n```sh\ncargo test\n```".into() }, 1));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10)).unwrap();
+        term.draw(|f| a.draw_transcript(f, f.area())).unwrap();
+        // Rows: "Run:" (0), "  sh [Copy]" (1), "  cargo test" (2). The pane's text starts at
+        // column 1, and the tag sits at columns 5..11 of the line, so 6..12 on screen.
+        assert_eq!(a.copy_at(6, 1), Some("cargo test"));
+        assert_eq!(a.copy_at(11, 1), Some("cargo test"));
+        assert_eq!(a.copy_at(12, 1), None, "one cell past the tag");
+        assert_eq!(a.copy_at(5, 1), None, "the language label is not the button");
+        assert_eq!(a.copy_at(6, 2), None, "the block's text line is not the button");
     }
 
     #[test]
