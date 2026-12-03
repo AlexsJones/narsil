@@ -186,6 +186,27 @@ on code in the model's replies: tool output, your own messages and thinking have
 screen can be clicked, and clicks are ignored while a window is open. narsil confirms each copy in the
 status line.
 
+## Kubernetes
+
+`/k8snodes` opens a window on the cluster the kubeconfig in the environment points at, read the way
+kubectl reads it (kube-rs), so nothing else needs to be installed. It answers the question before
+running work on GPUs: how big the cluster is, how many nodes are ready, and what accelerators are
+attached to them — `nvidia.com/gpu`, `nscale.com/rdmashare`, or whatever the cluster counts.
+
+Each node is a box: its name on the frame, ready or down with its CPUs, memory and taints in the
+head, and one row of filled blocks per kind of accelerator. A node that is not ready is drawn whole
+in yellow, so a broken box is caught before its work is. A line at the top sums the cluster: nodes,
+ready ones, GPUs, and every accelerator kind by count. `r` reads the cluster again, the mouse wheel
+moves through more nodes than the window holds, and esc closes.
+
+<p align="center"><img src="img/k8snodes.png" alt="The Kubernetes nodes window: a summary line over node boxes, each with its name, ready state, CPUs, memory, taints and a row of blocks per accelerator kind, one node drawn yellow as not ready" width="880"></p>
+
+<p align="center"><sub><code>/k8snodes</code>: the cluster behind kubeconfig, a node a box; the yellow one is not ready.</sub></p>
+
+Kubernetes sits behind the `k8s` cargo feature, on by default. A build with
+`--no-default-features` keeps the window and says the build lacks it, so the key bindings stay the
+same either way.
+
 ## Commands
 
 Slash commands complete as you type: the rest of the best match shows dimmed, tab or the right arrow
@@ -194,8 +215,8 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal <objective>` `/goals`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/auto` `/ask` `/reload`
-`/daemonrestart` `/title <text>` `/help`.
+`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/k8snodes` `/auto` `/ask`
+`/reload` `/daemonrestart` `/title <text>` `/help`.
 
 `/config` lists every setting in `config.toml`, in the file's order, with the comment that says what
 it is for. Enter switches a true/false setting or starts typing a new value (a list as words and
