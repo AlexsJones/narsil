@@ -276,12 +276,12 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 Hold `/` down in an empty input and the commands come up as a strip above the input, as soon as
 the key starts to repeat. Run the mouse left and right: the command under the pointer lights up,
 with what it does on the line below, and a strip too long for the window slides under the pointer
-so that one pass crosses all of them. A click on the bar runs the lit command; one that has to be
+so that one pass crosses all of them; a `›` or `‹` at its edge says there is more that way. A click on the bar runs the lit command; one that has to be
 told something (`/goal`, `/cd`) is put in the input for you to finish. Nothing is lit until you
 move the mouse or press a key, so enter cannot run a command you did not choose.
 
 From the keyboard, the left and right arrows move the light and enter runs it, and letters jump:
-`k`, `e` goes to `/keys`, the same first letter again goes to the next command starting with it,
+`k`, `e` goes to `/keys` and `k`, `8` to `/k8snodes`, the same first letter again goes to the next command starting with it,
 and a letter no command starts with goes to the nearest that one does. Letters typed more than a
 second apart start a new word. Esc, a click elsewhere, or typing anything else puts the bar away.
 

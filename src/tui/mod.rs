@@ -3629,10 +3629,12 @@ impl App {
                     KeyCode::Esc => self.close_quick(),
                     // The key is still down, and still repeating.
                     KeyCode::Char('/') => return true,
-                    // A letter jumps to the commands that start with it.
-                    KeyCode::Char(c) if c.is_ascii_alphabetic() && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                        bar.jump(width, c, Instant::now())
-                    }
+                    // A letter jumps to the commands that start with it, and letters and digits
+                    // that spell a name on narrow to it.
+                    KeyCode::Char(c)
+                        if c.is_ascii_alphanumeric()
+                            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                            && bar.jump(width, c, Instant::now()) => {}
                     // Anything else goes on as if the bar had not been there.
                     _ => {
                         self.close_quick();
@@ -4999,8 +5001,17 @@ impl App {
             Span::raw(" ".repeat(gap)),
             Span::styled(keys, Style::new().fg(Color::DarkGray)),
         ]);
+        let (left, right) = bar.more(width);
         f.render_widget(Clear, area);
         f.render_widget(Paragraph::new(vec![Line::from(strip), under]), area);
+        // Where the strip runs on out of sight, its edge says so.
+        let more = Style::new().fg(Color::Black).bg(Color::DarkGray).add_modifier(Modifier::BOLD);
+        if left && width > 2 {
+            f.render_widget(Paragraph::new("‹").style(more), Rect { width: 1, height: 1, ..area });
+        }
+        if right && width > 2 {
+            f.render_widget(Paragraph::new("›").style(more), Rect { x: area.x + area.width - 1, width: 1, height: 1, ..area });
+        }
     }
 
     /// The working directory, home-relative and cut from the left to fit.
@@ -6138,8 +6149,8 @@ mod tests {
         assert_eq!(app.input.text, "a///");
     }
 
-    #[test]
-    fn the_quick_bar_is_drawn_on_the_two_lines_above_the_input() {
+    #[tokio::test]
+    async fn the_quick_bar_is_drawn_on_the_two_lines_above_the_input() {
         let mut app = app(Vec::new(), Vec::new());
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
         let rows = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
@@ -6152,6 +6163,7 @@ mod tests {
         let input = drawn.iter().position(|r| r.contains("enter send")).unwrap();
         assert_eq!(app.quick_at, Rect::new(0, input as u16 - 2, 70, 2));
         assert!(drawn[input - 2].starts_with(" /goal  /goals  /continue "), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 2].ends_with('›') && !drawn[input - 2].starts_with('‹'), "more to the right only: {:?}", drawn[input - 2]);
         assert!(drawn[input - 1].starts_with(" move the mouse across, or type a letter"), "{:?}", drawn[input - 1]);
         assert!(drawn[input - 1].trim_end().ends_with("  esc closes"), "what does not fit of the keys is left out: {:?}", drawn[input - 1]);
 
@@ -6159,11 +6171,18 @@ mod tests {
         app.quick.as_mut().unwrap().jump(70, 'k', Instant::now());
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
-        let at = drawn[input - 2].find("/keys").unwrap() as u16;
+        let at = drawn[input - 2].split("/keys").next().unwrap().chars().count() as u16;
         let buf = term.backend().buffer();
         assert_eq!(buf[(at, input as u16 - 2)].bg, Color::LightBlue);
         assert_ne!(buf[(at - 2, input as u16 - 2)].bg, Color::LightBlue);
         assert!(drawn[input - 1].starts_with(" /keys · the key bindings in force"));
+        // k, 8 spells on to /k8snodes, which was out of sight to the right: the strip slides to it.
+        app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE))).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert!(drawn[input - 2].contains(" /k8snodes ") && drawn[input - 2].starts_with('‹'), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 1].starts_with(" /k8snodes · "));
+        assert!(app.input.is_empty(), "the 8 was not typed");
 
         // With the mouse off it does not speak of one.
         app.cfg.tui.mouse = false;

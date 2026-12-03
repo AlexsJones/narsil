@@ -132,11 +132,12 @@ impl Bar {
     /// Light command `i`, sliding the strip just far enough to show it whole.
     fn go(&mut self, width: usize, i: usize) {
         self.sel = Some(i);
+        // With a column to spare each side, where the edge marks that the strip runs on.
         let (from, to) = columns_of(i);
-        if from < self.offset {
-            self.offset = from;
-        } else if to > self.offset + width {
-            self.offset = to.saturating_sub(width);
+        if from < self.offset + 1 {
+            self.offset = from.saturating_sub(1);
+        } else if to + 1 > self.offset + width {
+            self.offset = (to + 1).saturating_sub(width).min(strip_width().saturating_sub(width));
         }
     }
 
@@ -145,24 +146,37 @@ impl Bar {
     /// A letter that does not, or one typed after a pause, is a first letter
     /// again, and the same first letter again walks through the commands that
     /// start with it. When none starts with it, the nearest letter in the
-    /// alphabet that one does stands in.
-    pub fn jump(&mut self, width: usize, letter: char, now: Instant) {
+    /// alphabet that one does stands in. A digit counts only where it spells
+    /// on (`k`, `8` is /k8snodes): false says it was not for the bar.
+    pub fn jump(&mut self, width: usize, letter: char, now: Instant) -> bool {
         let letter = letter.to_ascii_lowercase();
         let spelling = !self.typed.is_empty() && self.typed_at.is_some_and(|at| now.duration_since(at) < SPELLING);
-        self.typed_at = Some(now);
         let longer = format!("/{}{letter}", self.typed);
         if spelling && let Some(i) = COMMANDS.iter().position(|c| c.name.starts_with(&longer)) {
             self.typed.push(letter);
-            return self.go(width, i);
+            self.typed_at = Some(now);
+            self.go(width, i);
+            return true;
         }
+        if !letter.is_ascii_lowercase() {
+            return false;
+        }
+        self.typed_at = Some(now);
         let initial = |c: &Cmd| c.name.as_bytes()[1];
-        let Some(nearest) = COMMANDS.iter().map(initial).min_by_key(|b| (b.abs_diff(letter as u8), *b)) else { return };
+        let Some(nearest) = COMMANDS.iter().map(initial).min_by_key(|b| (b.abs_diff(letter as u8), *b)) else { return false };
         let starting: Vec<usize> = (0..COMMANDS.len()).filter(|i| initial(&COMMANDS[*i]) == nearest).collect();
         // From the one lit to the next that starts the same; from anywhere else, to the first.
         let at = self.sel.and_then(|sel| starting.iter().position(|i| *i == sel));
         let next = starting[at.map_or(0, |at| (at + 1) % starting.len())];
         self.typed = (nearest as char).to_string();
         self.go(width, next);
+        true
+    }
+
+    /// Whether there are commands out of sight to the left, and to the right,
+    /// of a bar `width` wide.
+    pub fn more(&self, width: usize) -> (bool, bool) {
+        (self.offset > 0, self.offset + width < strip_width())
     }
 
     /// What shows in a bar `width` wide: pieces of text left to right, each
@@ -254,6 +268,8 @@ mod tests {
         let mut bar = Bar::open();
         assert_eq!((bar.sel, lit(&bar, width).len()), (None, 0), "nothing is lit until the pointer or a key says so");
         assert!(shown(&bar, width).starts_with(" /goal  /goals "));
+        assert_eq!(bar.more(width), (false, true), "there is more to the right, and it is said");
+        assert_eq!(bar.more(strip_width()), (false, false));
 
         bar.point(width, 0);
         assert_eq!(lit(&bar, width), vec![" /goal "]);
@@ -261,6 +277,7 @@ mod tests {
         bar.point(width, width - 1);
         assert_eq!(bar.sel, Some(COMMANDS.len() - 1));
         assert!(shown(&bar, width).ends_with(" /quit "));
+        assert_eq!(bar.more(width), (true, false));
         // A pointer beyond the bar counts as its edge.
         bar.point(width, 500);
         assert_eq!(bar.sel, Some(COMMANDS.len() - 1));
@@ -364,6 +381,12 @@ mod tests {
         bar.step(width, true);
         bar.jump(width, 'o', now);
         assert_ne!(name(&bar), "/continue", "o is no longer the second letter of anything");
+        // A digit spells on where a name has one, and is otherwise not for the bar.
+        let mut bar = Bar::open();
+        assert!(bar.jump(width, 'k', now) && bar.jump(width, '8', now));
+        assert_eq!((name(&bar), lit(&bar, width)), ("/k8snodes", vec![" /k8snodes ".to_string()]));
+        assert!(!bar.jump(width, '9', now) && !Bar::open().jump(width, '8', now));
+        assert!(!bar.jump(width, '-', now));
         // After a pause the spelling starts afresh: t, then h, is /help and not /theme.
         let mut bar = Bar::open();
         bar.jump(width, 't', now);
