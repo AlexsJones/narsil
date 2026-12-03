@@ -10,6 +10,7 @@ pub mod k8sview;
 mod keys;
 mod mcp;
 mod models;
+mod quick;
 mod render;
 mod settings;
 mod theme;
@@ -332,6 +333,11 @@ struct App {
     k8s_strip: Option<k8sview::K8sView>,
     /// Where the strip was drawn, for a click to open the window.
     k8s_strip_at: Option<Rect>,
+    /// The quick bar of slash commands, while it is up, and where it was last drawn.
+    quick: Option<quick::Bar>,
+    quick_at: Rect,
+    /// The column the mouse was last seen at, for the bar to open under it.
+    pointer: Option<u16>,
     /// Set once the cluster read failed because there is no kubeconfig to
     /// infer; the strip then stays away rather than complain, until a read
     /// succeeds (through the /k8snodes window) or narsil restarts.
@@ -1144,6 +1150,9 @@ impl App {
             k8s_hits: Vec::new(),
             k8s_strip: None,
             k8s_strip_at: None,
+            quick: None,
+            quick_at: Rect::default(),
+            pointer: None,
             k8s_no_config: false,
             run_state: "idle".into(),
             overlay: Overlay::None,
@@ -3555,7 +3564,96 @@ impl App {
 
     // ---- input ------------------------------------------------------------
 
+    /// Bring up the quick bar, under the pointer if it is known where that is. Not over a
+    /// window or a question that is waiting for its own keys.
+    fn open_quick(&mut self, pointer: Option<u16>) {
+        if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || self.quick.is_some() {
+            return;
+        }
+        self.quick = Some(quick::Bar::open(self.last_width as usize, pointer.map(usize::from)));
+        self.dirty = true;
+    }
+
+    fn close_quick(&mut self) {
+        if self.quick.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Run the command lit in the quick bar; one that has to be told something is put in the
+    /// input to be finished there.
+    async fn pick_quick(&mut self) {
+        let Some(index) = self.quick.as_ref().and_then(|bar| bar.sel) else { return };
+        self.close_quick();
+        let cmd = &complete::COMMANDS[index];
+        match quick::needs_typing(cmd) {
+            Some(start) => self.input.set(start),
+            None => self.command(cmd.name).await,
+        }
+    }
+
+    /// What the mouse and the keys do while the quick bar is up. True when the bar took the
+    /// event; anything it does not know closes it and goes on to where it would have gone.
+    async fn quick_event(&mut self, ev: &TermEvent) -> bool {
+        let width = self.quick_at.width.max(1) as usize;
+        let Some(bar) = &mut self.quick else { return false };
+        match ev {
+            TermEvent::Mouse(m) => {
+                let col = m.column.saturating_sub(self.quick_at.x) as usize;
+                match m.kind {
+                    MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                        let was = bar.sel;
+                        bar.point(width, col);
+                        self.dirty |= bar.sel != was;
+                    }
+                    // A click on the bar runs what is under it; a click anywhere else puts the bar away.
+                    MouseEventKind::Down(MouseButton::Left) if self.quick_at.contains(Position { x: m.column, y: m.row }) => {
+                        bar.point(width, col);
+                        self.pick_quick().await;
+                    }
+                    MouseEventKind::Down(_) => self.close_quick(),
+                    MouseEventKind::Up(_) => {}
+                    // The wheel still scrolls the conversation behind it.
+                    _ => return false,
+                }
+                true
+            }
+            TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
+                match key.code {
+                    KeyCode::Left => bar.step(width, false),
+                    KeyCode::Right => bar.step(width, true),
+                    KeyCode::Enter if bar.sel.is_some() => self.pick_quick().await,
+                    KeyCode::Esc => self.close_quick(),
+                    // The key is still down, and still repeating.
+                    KeyCode::Char('/') => return true,
+                    // A letter jumps to the commands that start with it.
+                    KeyCode::Char(c) if c.is_ascii_alphabetic() && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                        bar.jump(width, c)
+                    }
+                    // Anything else goes on as if the bar had not been there.
+                    _ => {
+                        self.close_quick();
+                        return false;
+                    }
+                }
+                self.dirty = true;
+                true
+            }
+            TermEvent::Paste(_) => {
+                self.close_quick();
+                false
+            }
+            _ => false,
+        }
+    }
+
     async fn on_term(&mut self, ev: TermEvent) {
+        if let TermEvent::Mouse(m) = &ev {
+            self.pointer = Some(m.column);
+        }
+        if self.quick_event(&ev).await {
+            return;
+        }
         match ev {
             TermEvent::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key).await,
             TermEvent::Paste(text) => {
@@ -3781,6 +3879,12 @@ impl App {
                 if !self.complete_command(true) {
                     self.toggle_panel();
                 }
+            }
+            // A second slash on the heels of the first is the key held down: the commands come
+            // up in the quick bar, and the slash that started it is taken back.
+            KeyCode::Char('/') if !ctrl && !alt && quick::held(&self.input.text) => {
+                self.input.clear();
+                self.open_quick(self.pointer);
             }
             KeyCode::Char(c) if !ctrl && !alt => {
                 let mut buf = [0u8; 4];
@@ -4852,7 +4956,36 @@ impl App {
         }
         self.draw_input(f, input, &input_lines, cursor);
         self.draw_status(f, status);
+        self.draw_quick(f, Rect { y: input.y.saturating_sub(2).max(area.y), height: 2.min(input.y - area.y), ..input });
         self.draw_overlay(f, area);
+    }
+
+    /// The quick bar, on the two lines above the input: the strip of commands with the one
+    /// under the pointer lit, and under it what that one does.
+    fn draw_quick(&mut self, f: &mut Frame, area: Rect) {
+        // A window or a question that came up meanwhile has the screen and the keys.
+        if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || area.height < 2 {
+            self.close_quick();
+        }
+        let Some(bar) = &self.quick else { return };
+        self.quick_at = area;
+        let width = area.width as usize;
+        let lit = Style::new().fg(Color::Black).bg(Color::LightBlue).add_modifier(Modifier::BOLD);
+        let strip: Vec<Span> = bar.pieces(width).into_iter().map(|(text, on)| if on { Span::styled(text, lit) } else { Span::raw(text) }).collect();
+        let keys = "click or enter runs · a letter jumps · ←/→ · esc closes ";
+        let about = match bar.about() {
+            Some(about) => format!(" {about}"),
+            None => " move the mouse across".to_string(),
+        };
+        let about = first_line(&about, width.saturating_sub(keys.chars().count() + 2));
+        let gap = width.saturating_sub(about.chars().count() + keys.chars().count());
+        let under = Line::from(vec![
+            Span::styled(about, Style::new().fg(Color::LightBlue)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(keys, Style::new().fg(Color::DarkGray)),
+        ]);
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(vec![Line::from(strip), under]), area);
     }
 
     /// The working directory, home-relative and cut from the left to fit.
@@ -5873,6 +6006,85 @@ mod tests {
         a.on_background(Bg::K8s(Ok(k8sview::Cluster { nodes: vec![], ..Default::default() }))).await;
         assert!(!a.k8s_no_config, "a cluster read shows there is a config after all");
         assert!(a.k8s_strip.as_ref().is_some_and(|v| v.cluster.is_some()));
+    }
+
+    #[tokio::test]
+    async fn the_quick_bar_follows_the_mouse_and_a_click_picks() {
+        use crossterm::event::MouseEvent;
+        let mouse = |kind, column, row| TermEvent::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut app = app(Vec::new(), Vec::new());
+        app.last_width = 60;
+        app.quick_at = Rect::new(0, 10, 60, 2);
+
+        // It opens with the command under the pointer lit, and the mouse moves the light.
+        app.open_quick(Some(0));
+        assert_eq!(app.quick.as_ref().unwrap().about().as_deref(), Some("/goal <what to achieve> · start a goal here"));
+        app.on_term(mouse(MouseEventKind::Moved, 59, 3)).await;
+        assert!(app.quick.as_ref().unwrap().about().unwrap().starts_with("/quit "), "any row: only left and right count");
+        // A click on the bar picks: a command that has to be told something waits in the input.
+        app.on_term(mouse(MouseEventKind::Moved, 0, 10)).await;
+        app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), 0, 10)).await;
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "/goal ");
+
+        // A click off the bar, and esc, put it away and do nothing else.
+        app.input.clear();
+        app.open_quick(Some(0));
+        app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), 0, 3)).await;
+        assert!(app.quick.is_none() && app.input.is_empty());
+        app.open_quick(None);
+        app.on_term(key(KeyCode::Esc)).await;
+        assert!(app.quick.is_none());
+
+        // The arrows and enter work it from the keyboard; enter with nothing lit does nothing.
+        app.open_quick(None);
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none(), "enter went on to the input, as any other key does");
+        app.open_quick(None);
+        app.on_term(key(KeyCode::Right)).await;
+        app.on_term(key(KeyCode::Enter)).await;
+        assert_eq!(app.input.text, "/goal ");
+
+        // A letter jumps to the commands that start with it, and enter runs or fills as a click does.
+        app.input.clear();
+        app.open_quick(Some(0));
+        app.on_term(key(KeyCode::Char('r'))).await;
+        assert!(app.quick.as_ref().unwrap().about().unwrap().starts_with("/resume "));
+        app.on_term(key(KeyCode::Enter)).await;
+        assert_eq!(app.input.text, "/resume ");
+
+        // Other typing puts it away and is typed.
+        app.input.clear();
+        app.open_quick(Some(0));
+        app.on_term(key(KeyCode::Char('1'))).await;
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "1");
+
+        // Holding the slash down brings it up: the key repeats, the second slash opens the
+        // bar under the pointer and takes the first back, and the rest are the key still down.
+        app.input.clear();
+        app.on_term(mouse(MouseEventKind::Moved, 0, 3)).await;
+        app.on_term(key(KeyCode::Char('/'))).await;
+        assert!(app.quick.is_none() && app.input.text == "/", "one slash is the start of a command");
+        for _ in 0..5 {
+            app.on_term(key(KeyCode::Char('/'))).await;
+        }
+        assert!(app.input.is_empty());
+        assert!(app.quick.as_ref().unwrap().about().unwrap().starts_with("/goal "));
+        app.on_term(key(KeyCode::Esc)).await;
+        // A slash later in what is being typed is a slash.
+        for c in "a//".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "a//");
+        app.input.clear();
+
+        // Not over a window that has the keys.
+        app.overlay = Overlay::Trace;
+        app.open_quick(Some(0));
+        assert!(app.quick.is_none());
     }
 
     #[test]

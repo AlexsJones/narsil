@@ -271,6 +271,21 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/k8snodes` `/auto` `/ask`
 `/reload` `/daemonrestart` `/title <text>` `/help`.
 
+### The quick bar
+
+Hold `/` down in an empty input and the commands come up as a strip above the input, as soon as
+the key starts to repeat. Run the mouse left and right: the command under the pointer lights up,
+with what it does on the line below, and a strip too long for the window slides under the pointer
+so that one pass crosses all of them. A click on the bar runs the lit command; one that has to be
+told something (`/goal`, `/cd`) is put in the input for you to finish. The left and right arrows
+and enter work it from the keyboard, and a letter jumps to the commands that start with it: `c`
+goes to `/continue`, `c` again to the next one starting with c, while letters that spell on (`c`,
+`o`, `m`) narrow to `/compact`; a letter no command starts with goes to the nearest that one does.
+Esc, a click elsewhere, or typing anything else puts it away. The
+bar stays up once the key is let go, so there is no need to keep holding it.
+
+A single `/` is still the start of a command typed by hand; typing `//` is the same as holding it.
+
 `/config` lists every setting in `config.toml`, in the file's order, with the comment that says what
 it is for. Enter switches a true/false setting or starts typing a new value (a list as words and
 commas, or as TOML); what cannot be a setting is refused as it is typed. `d` puts the selected
