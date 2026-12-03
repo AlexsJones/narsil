@@ -2394,9 +2394,9 @@ mod tests {
         let short: Vec<String> = v.strip(30, 4).iter().map(flat).collect();
         assert_eq!(short.len(), 4);
         assert_eq!(short[3], "+2 more", "{short:?}");
-        v.failed("no kubeconfig".into());
+        v.failed("the cluster is away".into());
         v.cluster = None;
-        assert!(flat(&v.strip(30, 5)[0]).contains("no kubeconfig"));
+        assert!(flat(&v.strip(30, 5)[0]).contains("the cluster is away"));
     }
 
     #[test]

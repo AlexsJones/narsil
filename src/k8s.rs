@@ -8,6 +8,28 @@
 //! the `k8s` cargo feature, and what crosses it are the plain types in
 //! [`mod@crate::tui::k8sview`], which know nothing of Kubernetes.
 
+/// Why the cluster could not be read, in a shape the UI can act on: a config
+/// that could not be inferred means there is no cluster to show at all, so
+/// the strip hides rather than complain, while any other failure is said.
+#[cfg_attr(not(feature = "k8s"), allow(dead_code))]
+#[derive(Debug)]
+pub enum ReadError {
+    /// There was no kubeconfig to infer (and no in-cluster config): nothing
+    /// to show.
+    NoConfig,
+    /// Everything else: the config was read, but the cluster could not be.
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::NoConfig => write!(f, "no kubeconfig to infer"),
+            ReadError::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
 #[cfg(feature = "k8s")]
 pub use enabled::{cluster, logs};
 
@@ -29,6 +51,7 @@ mod enabled {
     use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
     use serde::Deserialize;
 
+    use super::ReadError;
     use crate::tui::k8sview::{
         Accelerators, Cluster, Container, Event, GpuStat, GpuStats, LogKey, Metrics, Node, NodeInfo, Pod, Taint, Usage, fmt_cores,
         fmt_mem, is_accelerator,
@@ -55,8 +78,13 @@ mod enabled {
     /// The cluster's nodes and their accelerators, as kubeconfig's current
     /// context sees them, with all the window can find out besides. Only the
     /// node list must answer; every other source failing is said, not fatal.
-    pub async fn cluster() -> anyhow::Result<Cluster> {
-        nodes_of(&client().await?).await
+    pub async fn cluster() -> Result<Cluster, ReadError> {
+        let client = match client().await {
+            Ok(c) => c,
+            Err(e) if e.downcast_ref::<kube::config::InferConfigError>().is_some() => return Err(ReadError::NoConfig),
+            Err(e) => return Err(ReadError::Other(e)),
+        };
+        nodes_of(&client).await.map_err(ReadError::Other)
     }
 
     /// The tail of one container's logs, a line an entry, with what a

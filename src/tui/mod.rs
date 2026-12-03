@@ -258,7 +258,7 @@ enum Bg {
     /// The Kubernetes cluster behind kubeconfig, read off the UI thread: its
     /// nodes and their accelerators, or why they could not be read.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
-    K8s(Result<k8sview::Cluster, String>),
+    K8s(Result<k8sview::Cluster, crate::k8s::ReadError>),
     /// A pod's logs, read for the /k8snodes window.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
     K8sLogs(k8sview::LogKey, Result<Vec<String>, String>),
@@ -332,6 +332,10 @@ struct App {
     k8s_strip: Option<k8sview::K8sView>,
     /// Where the strip was drawn, for a click to open the window.
     k8s_strip_at: Option<Rect>,
+    /// Set once the cluster read failed because there is no kubeconfig to
+    /// infer; the strip then stays away rather than complain, until a read
+    /// succeeds (through the /k8snodes window) or narsil restarts.
+    k8s_no_config: bool,
     run_state: String,
     overlay: Overlay,
     approvals: VecDeque<ApprovalInfo>,
@@ -1140,6 +1144,7 @@ impl App {
             k8s_hits: Vec::new(),
             k8s_strip: None,
             k8s_strip_at: None,
+            k8s_no_config: false,
             run_state: "idle".into(),
             overlay: Overlay::None,
             approvals: VecDeque::new(),
@@ -1290,8 +1295,12 @@ impl App {
     }
 
     /// Whether the cluster strip belongs in the side panel: `[tui] cluster`
-    /// is "on", or "auto" (the default) and there is a kubeconfig to read.
+    /// is "on", or "auto" (the default) and there is a kubeconfig to read;
+    /// once reading has found no kubeconfig to infer, the strip stays away.
     fn strip_wanted(&self) -> bool {
+        if self.k8s_no_config {
+            return false;
+        }
         match self.cfg.tui.cluster.as_str() {
             "off" => false,
             "on" => true,
@@ -1317,7 +1326,7 @@ impl App {
             let Some(view) = self.k8s_view() else { return };
             view.loading = true;
             tokio::spawn(async move {
-                let result = crate::k8s::cluster().await.map_err(|e| format!("{e:#}"));
+                let result = crate::k8s::cluster().await;
                 let _ = tx.send(Bg::K8s(result));
             });
             self.read_k8s_logs();
@@ -2076,10 +2085,31 @@ impl App {
                 }
             }
             Bg::K8s(result) => {
-                if let Some(view) = self.k8s_view() {
-                    match result {
-                        Ok(c) => view.set(c),
-                        Err(e) => view.failed(e),
+                match result {
+                    Ok(c) => {
+                        self.k8s_no_config = false;
+                        if let Some(view) = self.k8s_view() {
+                            view.set(c);
+                        }
+                    }
+                    Err(crate::k8s::ReadError::NoConfig) => {
+                        // There is no kubeconfig to infer, so there is no
+                        // cluster to show: the strip drops rather than
+                        // complain. The /k8snodes window, opened on purpose,
+                        // still says why.
+                        self.k8s_no_config = true;
+                        if matches!(self.overlay, Overlay::K8s(_)) {
+                            if let Some(view) = self.k8s_view() {
+                                view.failed(crate::k8s::ReadError::NoConfig.to_string());
+                            }
+                        } else {
+                            self.k8s_strip = None;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(view) = self.k8s_view() {
+                            view.failed(e.to_string());
+                        }
                     }
                 }
             }
@@ -5809,6 +5839,40 @@ mod tests {
         a.cfg.tui.cluster = "off".into();
         a.poll_k8s();
         assert!(a.k8s_strip.is_none(), "off takes it away");
+    }
+
+    #[tokio::test]
+    async fn a_cluster_with_no_config_to_infer_hides_the_strip_and_stays_hidden() {
+        let mut a = app(vec![], vec![]);
+        a.cfg.tui.cluster = "on".into();
+        a.k8s_strip = Some(k8sview::K8sView::new());
+        a.on_background(Bg::K8s(Err(crate::k8s::ReadError::NoConfig))).await;
+        assert!(a.k8s_strip.is_none(), "no config to infer: the strip drops");
+        assert!(a.k8s_no_config, "and the missing config is remembered");
+        assert!(!a.strip_wanted(), "so the strip is not wanted again");
+        a.poll_k8s();
+        assert!(a.k8s_strip.is_none(), "and the next poll does not rebuild it");
+    }
+
+    #[tokio::test]
+    async fn a_cluster_read_failure_that_is_not_no_config_still_shows_in_the_strip() {
+        let mut a = app(vec![], vec![]);
+        a.cfg.tui.cluster = "on".into();
+        a.k8s_strip = Some(k8sview::K8sView::new());
+        a.on_background(Bg::K8s(Err(crate::k8s::ReadError::Other(anyhow::anyhow!("the cluster is away"))))).await;
+        assert_eq!(a.k8s_strip.as_ref().expect("the strip stays").said, "the cluster is away");
+        assert!(!a.k8s_no_config, "only a missing config hides the strip");
+    }
+
+    #[tokio::test]
+    async fn a_successful_cluster_read_clears_the_no_config_memory() {
+        let mut a = app(vec![], vec![]);
+        a.cfg.tui.cluster = "on".into();
+        a.k8s_no_config = true;
+        a.k8s_strip = Some(k8sview::K8sView::new());
+        a.on_background(Bg::K8s(Ok(k8sview::Cluster { nodes: vec![], ..Default::default() }))).await;
+        assert!(!a.k8s_no_config, "a cluster read shows there is a config after all");
+        assert!(a.k8s_strip.as_ref().is_some_and(|v| v.cluster.is_some()));
     }
 
     #[test]
