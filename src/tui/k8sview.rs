@@ -2276,7 +2276,7 @@ mod tests {
     }
 
     fn cluster(nodes: Vec<Node>) -> Cluster {
-        Cluster { context: Some("nscale-eu-west".into()), nodes, metrics: Metrics::Yes, pending: Some(Vec::new()), events_listed: true }
+        Cluster { context: Some("example-cluster".into()), nodes, metrics: Metrics::Yes, pending: Some(Vec::new()), events_listed: true }
     }
 
     fn press(view: &mut K8sView, code: KeyCode) -> Act {

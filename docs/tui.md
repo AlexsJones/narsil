@@ -191,7 +191,7 @@ status line.
 `/k8snodes` opens a window on the cluster the kubeconfig in the environment points at, read the way
 kubectl reads it (kube-rs), so nothing else needs to be installed. It answers the question before
 running work on GPUs: how big the cluster is, how many nodes are ready, and what accelerators are
-attached to them — `nvidia.com/gpu`, `nscale.com/rdmashare`, or whatever the cluster counts.
+attached to them — `nvidia.com/gpu`, `cloud.google.com/gpu`, or whatever the cluster counts.
 
 Each node is a box: its name on the frame, ready, cordoned or down with its CPUs, memory, pods
 against its limit and taints in the head, then its load, then a row of cells per kind of
