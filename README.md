@@ -9,7 +9,7 @@ brew install AlexsJones/narsil/narsil && narsil setup
 ```
 
 <p align="center">
-  <img src="assets/demo.gif" alt="narsil working on a request: the plan with two subagents at work and the activity meter pulsing, the files it made and changed, the MCP servers it has connected to, then the trace of every step, the tokens it used, and the theme picker" width="920">
+  <img src="assets/demo.gif" alt="narsil working on a request: the plan with two subagents at work and the activity meter pulsing; the super bar sliding out over the input, walked by section to the files it made and changed and by letter to the MCP servers it has connected to; then the trace of every step, the tokens it used, and the themes tried on from the super bar" width="920">
 </p>
 
 <p align="center"><sub>One request, start to finish: the plan and two subagents at work, an MCP tool call among them, the files touched, the MCP servers connected, then the trace of each step, what it used, and a change of colours. A scripted session: <a href="docs/development.md#screenshots">how it is made</a>.</sub></p>

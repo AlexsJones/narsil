@@ -40,6 +40,10 @@ cp "$here/tracker-mcp.sh" $demo/tracker-mcp.sh
 keys() { tmux send-keys -t $T "$@"; }
 # Typed as a person types, so that it can be read as it goes in.
 type_in() { local text=$1 i; for ((i = 0; i < ${#text}; i++)); do tmux send-keys -t $T -l "${text:i:1}"; sleep 0.045; done; sleep 0.4; keys Enter; }
+# The super bar: `/` held down is the key repeating, three slashes one on the heels of another.
+super_bar() { tmux send-keys -t $T -l "///"; sleep ${1:-0.9}; }
+# Keys pressed one at a time at a pace that can be followed: letters this close spell one word.
+press() { local k; for k in "$@"; do keys "$k"; sleep 0.5; done; }
 wait_for() { for _ in $(seq 1 $((${2:-30} * 5))); do if tmux capture-pane -p -t $T | grep -qE "$1"; then return 0; fi; sleep 0.2; done; echo "timed out waiting for: $1" >&2; return 1; }
 
 tmux new-session -d -s $T -x $COLS -y $ROWS -c $demo/home/tideline "bash --norc --noprofile"
@@ -57,20 +61,24 @@ sleep 1
 type_in "add retry with backoff to the client, and cover it with tests"
 wait_for "2 subagents working" 30
 sleep 1.2
-type_in "/files"                      # what it has made, changed and read
+super_bar                             # the super bar: every command, in sections
+press Down Down Down Down             # down through the sections to View
+press Right; sleep 0.6; keys Enter    # and along to /files: what it has made, changed and read
 sleep 1.8
 keys Escape
 sleep 2.8                             # the same moment without it: the activity meter pulsing
-type_in "/mcp"; sleep 2.2             # the mcp servers: tracker connected, notion waiting to sign in
+super_bar 1.2                         # it opens on what was run last; letters jump to a command
+press m c; sleep 0.6; keys Enter
+sleep 2.2                             # the mcp servers: tracker connected, notion waiting to sign in
 keys Escape; sleep 0.6
 wait_for "● ready" 60
 type_in "/trace"; sleep 1.5           # every step, and the whole of the one under the cursor
 for _ in 1 2 3 4 5; do keys Down; sleep 0.45; done
 sleep 2.2; keys Escape; sleep 0.6
 type_in "/usage"; sleep 3.2; keys Escape; sleep 0.6   # what it used
-type_in "/theme"; sleep 1                              # and a change of colours
-for _ in 1 2 3 4 5; do keys Down; sleep 0.75; done
-for _ in 1 2 3 4 5; do keys Up; sleep 0.12; done
+super_bar; press t h; sleep 0.4; keys Enter; sleep 1    # and a change of colours, from the bar:
+for _ in 1 2 3 4 5; do keys Right; sleep 0.75; done    # each theme tried on as the light passes
+for _ in 1 2 3 4 5; do keys Left; sleep 0.12; done
 sleep 0.6; keys Enter; sleep 1.8
 
 touch $demo/cut; wait $camera 2>/dev/null || true
