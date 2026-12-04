@@ -126,6 +126,7 @@ pub fn sections(keys: &KeyMap) -> Vec<Section> {
             title: "MCP servers",
             rows: vec![
                 Row::new("/mcp", "the servers and how each stands: add one, sign in, switch on and off, refresh"),
+                Row::new("/doctor", "narsil's health on this machine: config, model backends, the daemon and its service, sudo, memory, the vault; r looks again"),
             ],
         },
         Section {

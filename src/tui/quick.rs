@@ -67,7 +67,7 @@ pub const SECTIONS: &[Section] = &[
     section("Memory", &["/memory", "/remember", "/forget", "/vault"]),
     section("View", &["/panel", "/files", "/theme"]),
     section("Inspect", &["/trace", "/stats", "/usage", "/logs", "/kubenodes", "/kubeconfig"]),
-    section("System", &["/config", "/reload", "/keys", "/mcp", "/daemonrestart", "/help"]),
+    section("System", &["/doctor", "/config", "/reload", "/keys", "/mcp", "/daemonrestart", "/help"]),
 ];
 
 /// The section of the commands run last, in front of the others once there are any.

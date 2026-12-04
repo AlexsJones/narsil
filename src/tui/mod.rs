@@ -79,6 +79,9 @@ enum Overlay {
     Mcp(mcp::McpView),
     /// The Kubernetes cluster behind kubeconfig: its nodes and their accelerators.
     K8s(k8sview::K8sView),
+    /// narsil's health on this machine: the checks as they come in, whether more are
+    /// coming, which asking they answer, and how far down the window has been read.
+    Doctor { checks: Vec<crate::doctor::Check>, looking: bool, run: u64, scroll: usize },
     /// The kubeconfig contexts there are to read the cluster through: `auto` first, then each.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
     Kube { rows: Vec<crate::k8s::Listed>, sel: usize },
@@ -252,6 +255,8 @@ enum Bg {
     Models { result: Result<Value, String>, view: PickerView },
     /// What the providers offer, asked for by the super bar to put on its strip.
     QuickModels(Result<Value, String>),
+    /// One of /doctor's checks, for the asking with this number; None when that asking is done.
+    Doctor(u64, Option<crate::doctor::Check>),
     /// The vault at `root` has been looked at: `full` when its drive and server were too, for /vault.
     Vault { root: std::path::PathBuf, link: crate::obsidian::Link, full: bool, real: Option<std::path::PathBuf> },
     /// The daemon's answer about MCP servers, for /mcp: the servers as they now
@@ -340,6 +345,8 @@ struct App {
     k8s_strip: Option<k8sview::K8sView>,
     /// Where the strip was drawn, for a click to open the window.
     k8s_strip_at: Option<Rect>,
+    /// How many times /doctor has been asked, so that answers to an earlier asking are let go.
+    doctor_runs: u64,
     /// Where the /kubeconfig window's rows were drawn, and which row is the first showing.
     kube_at: (Rect, usize),
     /// The quick bar of slash commands, while it is up, and where it was last drawn.
@@ -1187,6 +1194,7 @@ impl App {
             k8s_strip: None,
             k8s_strip_at: None,
             kube_at: (Rect::default(), 0),
+            doctor_runs: 0,
             quick: None,
             quick_at: Rect::default(),
             quick_tabs: Vec::new(),
@@ -1374,6 +1382,82 @@ impl App {
             let _ = written;
             self.flash(crate::k8s::disabled::NOT_BUILT);
         }
+    }
+
+    /// Open the /doctor window and look narsil over, off the thread that draws: each check
+    /// shows as it is known, the model backends, asked over the network, last.
+    fn open_doctor(&mut self) {
+        self.doctor_runs += 1;
+        let run = self.doctor_runs;
+        self.overlay = Overlay::Doctor { checks: Vec::new(), looking: true, run, scroll: 0 };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (bg, paths) = (self.bg_tx.clone(), self.paths.clone());
+        tokio::spawn(async move {
+            let looking = tokio::spawn(crate::doctor::run(paths, tx));
+            while let Some(check) = rx.recv().await {
+                let _ = bg.send(Bg::Doctor(run, Some(check)));
+            }
+            let _ = looking.await;
+            let _ = bg.send(Bg::Doctor(run, None));
+        });
+    }
+
+    /// The /doctor window as lines: how it all stands, then a check a line with its mark,
+    /// long ones run on under their own text, and anything more to say of one under it.
+    fn doctor_lines(&self, width: usize) -> Vec<Line<'static>> {
+        use crate::doctor::Level;
+        let Overlay::Doctor { checks, looking, .. } = &self.overlay else { return Vec::new() };
+        let (good, _, warn, bad) = crate::doctor::tally(checks);
+        let (head, colour) = match (*looking, bad, warn) {
+            (true, ..) => (format!("{} looking…", SPINNER[self.spin % SPINNER.len()]), Color::Yellow),
+            (false, 0, 0) => (format!("✓ {}: {good} checks passed", crate::doctor::verdict(checks)), Color::Green),
+            (false, 0, _) => (format!("! {}", crate::doctor::verdict(checks)), Color::Yellow),
+            (false, ..) => (format!("✗ {}", crate::doctor::verdict(checks)), Color::Red),
+        };
+        let mut lines = vec![Line::styled(format!(" {head}"), Style::new().fg(colour).add_modifier(Modifier::BOLD)), Line::raw("")];
+        let dim = Style::new().fg(Color::DarkGray);
+        let room = width.saturating_sub(17).max(8);
+        for check in checks {
+            let (mark, colour) = match check.level {
+                Level::Good => ("✓", Color::Green),
+                Level::Note => ("·", Color::DarkGray),
+                Level::Warn => ("!", Color::Yellow),
+                Level::Bad => ("✗", Color::Red),
+            };
+            // What is wrong is said in its colour; what is well, plainly.
+            let said = if matches!(check.level, Level::Warn | Level::Bad) { Style::new().fg(colour) } else { Style::new() };
+            for (i, part) in wrap(&check.text, room).into_iter().enumerate() {
+                lines.push(match i {
+                    0 => Line::from(vec![
+                        Span::styled(format!(" {mark} "), Style::new().fg(colour).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{:<12}", check.name), Style::new().add_modifier(Modifier::BOLD)),
+                        Span::styled(part, said),
+                    ]),
+                    _ => Line::styled(format!("{:15}{part}", ""), said),
+                });
+            }
+            for more in &check.more {
+                lines.extend(wrap(more, room).into_iter().map(|part| Line::styled(format!("{:15}{part}", ""), dim)));
+            }
+        }
+        lines
+    }
+
+    fn draw_doctor(&mut self, f: &mut Frame, area: Rect) {
+        let w = area.width.saturating_sub(6).clamp(40, 118).min(area.width);
+        let lines = self.doctor_lines(w.saturating_sub(2) as usize);
+        let h = (lines.len() as u16 + 3).clamp(8, area.height.saturating_sub(2).max(8)).min(area.height);
+        let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+        let block = UiBlock::bordered()
+            .border_style(Style::new().fg(Color::LightBlue))
+            .title(format!(" doctor: narsil {} on this machine ", env!("CARGO_PKG_VERSION")))
+            .title_bottom(" ↑↓ scroll · r look again · esc close ");
+        let room = block.inner(rect).height as usize;
+        let Overlay::Doctor { scroll, .. } = &mut self.overlay else { return };
+        *scroll = (*scroll).min(lines.len().saturating_sub(room));
+        let shown: Vec<Line> = lines.into_iter().skip(*scroll).take(room).collect();
+        f.render_widget(Clear, rect);
+        f.render_widget(Paragraph::new(shown).block(block), rect);
     }
 
     /// Open the /kubeconfig window: the contexts there are to choose, the one in force under
@@ -1653,7 +1737,7 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.run_state == "running" || self.transcribing || self.recorder.is_some()
+        self.run_state == "running" || self.transcribing || self.recorder.is_some() || matches!(self.overlay, Overlay::Doctor { looking: true, .. })
     }
 
     fn flash(&mut self, text: impl Into<String>) {
@@ -2175,6 +2259,17 @@ impl App {
                 match result {
                     Ok(v) => self.show_picker(v, view),
                     Err(e) => self.error(format!("could not list models: {e}")),
+                }
+            }
+            Bg::Doctor(run, check) => {
+                // Only the asking the open window is waiting on: an earlier one's answers are let go.
+                if let Overlay::Doctor { checks, looking, run: wanted, .. } = &mut self.overlay
+                    && *wanted == run
+                {
+                    match check {
+                        Some(check) => checks.push(check),
+                        None => *looking = false,
+                    }
                 }
             }
             Bg::QuickModels(result) => {
@@ -3612,6 +3707,7 @@ impl App {
             "/vault" => self.open_vault(),
             "/config" => self.open_config(),
             "/mcp" => self.open_mcp(),
+            "/doctor" => self.open_doctor(),
             // By the name it had before, too.
             "/kubenodes" | "/k8snodes" => self.open_k8s(),
             "/kubeconfig" => {
@@ -4089,7 +4185,7 @@ impl App {
     }
 
     fn scroll_by(&mut self, delta: i64) {
-        if let Overlay::Text { scroll, .. } = &mut self.overlay {
+        if let Overlay::Text { scroll, .. } | Overlay::Doctor { scroll, .. } = &mut self.overlay {
             *scroll = (*scroll as i64 - delta).max(0) as usize;
         } else if let Overlay::K8s(view) = &mut self.overlay {
             view.wheel(delta);
@@ -4395,6 +4491,19 @@ impl App {
             theme::set(names[*sel]);
             return;
         }
+        if let Overlay::Doctor { scroll, .. } = &mut self.overlay {
+            match code {
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown | KeyCode::Char(' ') => *scroll += 10,
+                KeyCode::Home => *scroll = 0,
+                KeyCode::Char('r') => self.open_doctor(),
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.overlay = Overlay::None,
+                _ => {}
+            }
+            return;
+        }
         if let Overlay::Kube { rows, sel } = &mut self.overlay {
             let last = rows.len().saturating_sub(1);
             match code {
@@ -4551,7 +4660,7 @@ impl App {
                 _ => {}
             },
             // The themes, the trace and the help have their keys taken above.
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::K8s(_) | Overlay::Kube { .. } => {}
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::K8s(_) | Overlay::Kube { .. } | Overlay::Doctor { .. } => {}
         }
         if let Some(id) = open {
             self.back_to = None;
@@ -6065,8 +6174,11 @@ impl App {
         if matches!(self.overlay, Overlay::Kube { .. }) {
             return self.draw_kube(f, area);
         }
+        if matches!(self.overlay, Overlay::Doctor { .. }) {
+            return self.draw_doctor(f, area);
+        }
         let (title, lines, sel, hint): (String, Vec<String>, Option<usize>, &str) = match &self.overlay {
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) | Overlay::K8s(_) | Overlay::Kube { .. } => return,
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) | Overlay::K8s(_) | Overlay::Kube { .. } | Overlay::Doctor { .. } => return,
             Overlay::Budget { sel, .. } => (
                 "this goal has no finish line: how long may it work?".into(),
                 BUDGETS.iter().map(|(shown, _)| shown.to_string()).collect(),
@@ -6662,7 +6774,7 @@ mod tests {
         assert_ne!(buf[(at - 2, input as u16 - 2)].bg, Color::Magenta);
         assert!(drawn[input - 1].starts_with("│ /keys · the key bindings in force"));
         // The section the lit command is in is the one showing, and lit on the frame.
-        assert!(drawn[input - 2].starts_with("│ /config  /reload  /keys "), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 2].starts_with("│ /doctor  /config  /reload  /keys "), "{:?}", drawn[input - 2]);
         assert_eq!(buf[(col(&drawn[input - 3], "System"), input as u16 - 3)].bg, Color::Magenta);
         assert_ne!(buf[(col(&drawn[input - 3], "Goal"), input as u16 - 3)].bg, Color::Magenta);
         // k, u spells on to /kubenodes, in another section: the strip shows that one.
@@ -6730,6 +6842,55 @@ mod tests {
         assert!(strip.ends_with('›'), "{strip:?}");
         let frame = drawn.iter().find(|r| r.starts_with("╭ ◆ SUPER ")).unwrap();
         assert!(frame.contains(" Goal ") && !frame.contains("Session"), "{frame:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_shows_the_checks_as_they_come_in() {
+        use crate::doctor::{Check, Level};
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let check = |name: &str, level, text: &str, more: &[&str]| Check { name: name.into(), level, text: text.into(), more: more.iter().map(|m| m.to_string()).collect() };
+        let mut app = app(Vec::new(), Vec::new());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let rows = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
+            let buf = term.backend().buffer();
+            (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
+        };
+        let has = |drawn: &[String], what: &str| drawn.iter().any(|r| r.contains(what));
+
+        app.command("/doctor").await;
+        let Overlay::Doctor { run, looking: true, .. } = app.overlay else { panic!("the window opened, looking") };
+        assert!(app.busy(), "the spinner turns while it looks");
+        // The checks show as they come in, each with its mark; what is wrong says more.
+        app.on_background(Bg::Doctor(run, Some(check("daemon", Level::Good, "running, pid 7", &[])))).await;
+        app.on_background(Bg::Doctor(run, Some(check("sudo", Level::Note, "disabled in config", &[])))).await;
+        app.on_background(Bg::Doctor(run, Some(check("obsidian", Level::Warn, "/vault (3 notes)", &["! this folder is not a vault itself"])))).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert!(has(&drawn, " doctor: narsil ") && has(&drawn, "looking…"), "{drawn:#?}");
+        assert!(has(&drawn, "✓ daemon      running, pid 7") && has(&drawn, "· sudo        disabled in config"), "{drawn:#?}");
+        assert!(has(&drawn, "! obsidian    /vault (3 notes)") && has(&drawn, "               ! this folder is not a vault itself"), "{drawn:#?}");
+        // Answers to an earlier asking are let go.
+        app.on_background(Bg::Doctor(run + 7, Some(check("stale", Level::Bad, "from before", &[])))).await;
+        app.on_background(Bg::Doctor(run, Some(check("provider", Level::Bad, "main [NO KEY]: ERROR: 401", &[])))).await;
+        app.on_background(Bg::Doctor(run, None)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert!(!has(&drawn, "stale") && !has(&drawn, "looking…"));
+        assert!(has(&drawn, "✗ 1 problem, and 1 more thing to look at") && has(&drawn, "✗ provider    main [NO KEY]: ERROR: 401"), "{drawn:#?}");
+        assert!(!app.busy());
+        // r looks again, from nothing; esc closes.
+        app.on_term(key(KeyCode::Char('r'))).await;
+        let Overlay::Doctor { run: again, looking: true, checks, .. } = &app.overlay else { panic!("looking again") };
+        assert!(*again > run && checks.is_empty());
+        app.on_term(key(KeyCode::Esc)).await;
+        assert!(matches!(app.overlay, Overlay::None));
+        // With all well it says so.
+        app.command("/doctor").await;
+        let Overlay::Doctor { run, .. } = app.overlay else { panic!() };
+        app.on_background(Bg::Doctor(run, Some(check("daemon", Level::Good, "running", &[])))).await;
+        app.on_background(Bg::Doctor(run, None)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert!(has(&rows(&term), "✓ all is well: 1 checks passed"));
     }
 
     #[tokio::test]

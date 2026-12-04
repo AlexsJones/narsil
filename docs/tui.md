@@ -295,8 +295,8 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal <objective>` `/goals`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/kubenodes` `/kubeconfig [context]`
-`/auto` `/ask`
+`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/doctor` `/kubenodes`
+`/kubeconfig [context]` `/auto` `/ask`
 `/reload` `/daemonrestart` `/title <text>` `/help`.
 
 ### The super bar
@@ -316,7 +316,7 @@ time:
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
 | 5 | View | `/panel` `/files` `/theme` |
 | 6 | Inspect | `/trace` `/stats` `/usage` `/logs` `/kubenodes` `/kubeconfig` |
-| 7 | System | `/config` `/reload` `/keys` `/mcp` `/daemonrestart` `/help` |
+| 7 | System | `/doctor` `/config` `/reload` `/keys` `/mcp` `/daemonrestart` `/help` |
 
 Once you have run a command, a section `Recent` stands in front of them with the last six run,
 the latest first, and the bar opens on it. It is section 0; the others keep their numbers.
@@ -375,6 +375,15 @@ at once. A `*` marks a change not yet saved, and esc with changes not saved asks
 closes. Saving writes the file afresh, as `narsil setup` does, so comments of your own in it are
 not kept. The key bindings, `mouse`, `show_thinking` and `kube_context` are read when the TUI starts, so they take
 effect in the next one.
+
+`/doctor` looks narsil over on this machine and shows what it finds in a window, a check a line:
+the configuration and guidance files, the model and each backend (whether its key is there and
+whether it answers), the daemon and whether it is the same version as the narsil you are typing
+into, its service, sudo, permissions, memory, telemetry, llmfit, the Obsidian vault and voice.
+`✓` is as it should be, `·` is worth knowing, `!` works but wants looking at, `✗` is missing or out
+of reach; the head of the window says how it all stands. The checks show as they come in, the
+backends, asked over the network, last. `r` looks again, up and down scroll, esc closes. It is
+`narsil doctor` from the shell, and changes nothing.
 
 `/vault` shows how the Obsidian vault is reached and why it is away when it is, looks for it again,
 and changes its settings: see [Obsidian](obsidian.md#a-vault-on-a-network-drive).

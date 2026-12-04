@@ -51,6 +51,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/keys", "", "the key bindings in force"),
     cmd("/vault", "", "the Obsidian vault: its connection and settings"),
     cmd("/mcp", "", "MCP servers: add, sign in, switch on and off"),
+    cmd("/doctor", "", "narsil's health on this machine: config, backends, daemon, memory, vault"),
     cmd("/kubenodes", "", "the cluster behind kubeconfig: its nodes and their GPUs"),
     cmd("/kubeconfig", "[context]", "choose the kubeconfig context the cluster is read through"),
     cmd("/help", "", "keys and commands"),

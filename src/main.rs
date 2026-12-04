@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod context;
 mod daemon;
+mod doctor;
 mod engine;
 mod goals;
 mod k8s;
@@ -1290,134 +1291,26 @@ fn cmd_config(paths: &Paths, cmd: ConfigCmd) -> Result<()> {
 }
 
 async fn cmd_doctor(paths: &Paths) -> Result<()> {
-    println!("narsil {}", env!("CARGO_PKG_VERSION"));
-    let cfg = Config::load(paths)?;
-    let file = paths.config_file();
-    println!("config      {}{}", file.display(), if file.exists() { "" } else { "  MISSING: run `narsil setup`" });
-    for (label, p) in [("SOUL.md", paths.soul_file()), ("AGENTS.md", paths.agents_file())] {
-        println!("{label:<11} {}", if p.exists() { "present" } else { "missing (setup creates it)" });
-    }
-    println!("model       {}", if cfg.model.default.is_empty() { "(none)" } else { &cfg.model.default });
-    let (default_provider, _) = config::split_model_ref(&cfg.model.default);
-    for (name, p) in &cfg.providers {
-        let key = config::api_key(paths, name, p);
-        let key_state = if !key.is_empty() {
-            "key found"
-        } else if p.base_url.contains("127.0.0.1") || p.base_url.contains("localhost") || p.kind == "mock" {
-            "no key (local)"
-        } else {
-            "NO KEY"
+    // Each check is printed as it is known: the model backends, asked over the network, come last.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let looking = tokio::spawn(doctor::run(paths.clone(), tx));
+    let mut checks = Vec::new();
+    while let Some(check) = rx.recv().await {
+        let mark = match check.level {
+            doctor::Level::Good => "✓",
+            doctor::Level::Note => "·",
+            doctor::Level::Warn => "!",
+            doctor::Level::Bad => "✗",
         };
-        print!("provider    {name} ({}) {} [{key_state}] ... ", p.kind, p.base_url);
+        println!("{mark} {:<11} {}", check.name, check.text);
+        for line in &check.more {
+            println!("              {line}");
+        }
         std::io::stdout().flush()?;
-        match provider::build(&cfg, paths, name) {
-            Ok(client) => {
-                let t = std::time::Instant::now();
-                match tokio::time::timeout(std::time::Duration::from_secs(15), client.list_models()).await {
-                    Ok(Ok(models)) => println!("reachable, {} models, {} ms", models.len(), t.elapsed().as_millis()),
-                    Ok(Err(e)) => println!("ERROR: {}", first_line(&format!("{e:#}"), 120)),
-                    Err(_) => println!("ERROR: no answer in 15s"),
-                }
-            }
-            Err(e) => println!("ERROR: {e:#}"),
-        }
-        if name == default_provider {
-            println!("            compacts at {} tokens", fmt_tokens(cfg.compact_limit(name)));
-        }
+        checks.push(check);
     }
-    match service::ping(paths).await {
-        Some(st) => println!(
-            "daemon      running, pid {}, {} session(s) active",
-            st["pid"],
-            st["running"].as_array().map(|a| a.len()).unwrap_or(0)
-        ),
-        None => println!("daemon      not running (starts on demand, or `narsil start`)"),
-    }
-    println!("service     {}", if service::unit_path().exists() { format!("{} unit installed", service::manager()) } else { "not installed (`narsil service install`)".to_string() });
-    let groups = std::process::Command::new("id").arg("-nG").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    let in_admin = groups.split_whitespace().any(|g| g == "wheel" || g == "sudo");
-    let nopasswd = std::process::Command::new("sudo")
-        .args(["-n", "true"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    println!(
-        "sudo        {}; account {} wheel/sudo; {}",
-        if cfg.privilege.sudo { "allowed in config" } else { "disabled in config" },
-        if in_admin { "is in" } else { "is NOT in" },
-        if nopasswd { "passwordless (usable unattended)" } else { "needs a password (fails fast inside narsil)" }
-    );
-    println!("permissions chats: {}, goals: {}", cfg.permissions.mode, cfg.permissions.goal_mode);
-    {
-        let root = memory::root(&cfg, paths);
-        let state = match open_store(paths) {
-            Ok(store) => {
-                // Looking only: a health check must not move the folder under a running daemon.
-                let n = store.memory_durable().map(|m| m.len()).unwrap_or(0);
-                match memory::folder_state(&root) {
-                    Some(true) => format!("{n} notes"),
-                    Some(false) => format!("{n} entries; the folder is set up when the daemon next starts or reloads"),
-                    None => format!("NOT REACHABLE, {n} entries served from the index"),
-                }
-            }
-            Err(e) => format!("{e:#}"),
-        };
-        println!("memory      {} ({state})", root.dir.display());
-        let recorded = open_store(paths).and_then(|s| s.spans_since(0)).map(|s| s.len()).unwrap_or(0);
-        println!(
-            "telemetry   log level {}, {} format; {recorded} spans recorded, kept {} days (`narsil trace`, `narsil stats`)",
-            std::env::var("NARSIL_LOG").unwrap_or_else(|_| cfg.telemetry.level.clone()),
-            cfg.telemetry.log_format,
-            cfg.telemetry.keep_days
-        );
-        for (what, path) in telemetry::locations(paths) {
-            println!("            {what}: {}", path.display());
-        }
-        println!(
-            "llmfit      {}",
-            match (cfg.llmfit.command.trim().is_empty(), tools::local::program(&cfg)) {
-                (true, _) => "switched off ([llmfit] command is empty)".to_string(),
-                (false, Some(found)) => format!("{} (the agent can ask it which local models this machine runs)", found.display()),
-                (false, None) => "not installed (`brew install llmfit`): the agent cannot say which local models fit this machine".to_string(),
-            }
-        );
-        let vault = cfg.obsidian.vault.trim();
-        println!(
-            "obsidian    {}",
-            match (vault.is_empty(), obsidian::Vault::open(&cfg)) {
-                (true, _) => "not set up (`narsil setup --obsidian <vault folder>`)".to_string(),
-                (false, Some(v)) => {
-                    let mut line =
-                        format!("{} ({} notes open to narsil), narsil's notes under {}/", v.root.display(), v.notes().len(), v.folder);
-                    if v.closed.by_user > 0 {
-                        line.push_str(&format!("\n            closed to narsil: {}", cfg.obsidian.exclude.join(", ")));
-                    }
-                    for p in &v.closed.problems {
-                        line.push_str(&format!("\n            ! exclude {p}"));
-                    }
-                    if let Some(inner) = v.vault_inside() {
-                        line.push_str(&format!(
-                            "\n            ! this folder is not a vault itself, but {} is. Set [obsidian] vault to that: as it \
-                             stands, narsil's notes are outside the vault Obsidian opens, and the folders beside it are \
-                             searched as if they were your notes.",
-                            inner.display()
-                        ));
-                    }
-                    line
-                }
-                (false, None) => format!("{vault} is NOT REACHABLE (is its drive mounted?)"),
-            }
-        );
-    }
-    println!(
-        "voice       {}",
-        match voice::configured(&cfg.voice) {
-            Ok(()) => "configured (F2 in the TUI)".to_string(),
-            Err(e) => e.to_string(),
-        }
-    );
+    looking.await?;
+    println!("\n{}", doctor::verdict(&checks));
     Ok(())
 }
 
