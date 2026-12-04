@@ -141,7 +141,7 @@ const ACTIONS: [(Action, &str, &str, &str); 16] = [
     (Action::PrevTab, "prev_tab", "previous tab", "Tabs"),
     (Action::GotoTab, "goto_tab", "then 1 … 9: go to that tab (or ←/→, t new, w close)", "Tabs"),
     (Action::Keys, "keys", "show this list", "Tabs"),
-    (Action::Interrupt, "interrupt", "interrupt the agent; from a subagent, go back", "Session"),
+    (Action::Interrupt, "interrupt", "clear what is typed; else interrupt the agent, or go back from a subagent", "Session"),
     (Action::Panel, "panel", "pop the goal and work panel in and out", "Session"),
     (Action::ExpandTools, "expand_tools", "expand or fold tool output", "Session"),
     (Action::Thinking, "thinking", "show or hide the model's thinking", "Session"),

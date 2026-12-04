@@ -49,7 +49,7 @@ pub fn sections(keys: &KeyMap) -> Vec<Section> {
             title: "Keys",
             rows: vec![
                 Row::new("", "f1 or /keys lists every binding, with the [keys] name that rebinds it in config.toml. The ones here are the main actions, as they are bound now."),
-                Row::new(k(Action::Interrupt), "interrupt the agent; from a subagent, go back"),
+                Row::new(k(Action::Interrupt), "clear what is typed in the input; with nothing typed, interrupt the agent, or from a subagent go back"),
                 Row::new(format!("{} / {}", k(Action::ScrollUp), k(Action::ScrollDown)), "scroll the conversation up and down"),
                 Row::new("↑ / ↓", "earlier and later messages you sent (input history)"),
                 Row::new(k(Action::ExpandTools), "expand or fold tool output"),

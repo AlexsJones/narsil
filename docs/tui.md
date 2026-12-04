@@ -15,7 +15,7 @@ Every key in this table can be changed: see [Changing the keys](#changing-the-ke
 | --- | --- | --- |
 | tab | complete a slash command being typed; otherwise pop the goal and work panel in and out | `panel` |
 | shift+tab | pop the file explorer in and out | `files` |
-| esc | interrupt the agent (pauses the goal, in a goal's session); from a subagent, go back to its parent | `interrupt` |
+| esc | clear what is typed in the input; with nothing typed, interrupt the agent (pauses the goal, in a goal's session), or from a subagent go back to its parent | `interrupt` |
 | ctrl+t | new tab, with a fresh session | `new_tab` |
 | alt+w | close this tab (its work carries on) | `close_tab` |
 | alt+right / alt+left | next tab / previous tab | `next_tab` / `prev_tab` |
@@ -34,7 +34,7 @@ Scroll back down to the end and the conversation follows it again.
 Fixed, for typing: enter sends (while the agent works, the message is queued for its next step);
 alt+enter or ctrl+j is a new line; up and down walk through what you sent before; ctrl+a, ctrl+e,
 ctrl+w, ctrl+u and ctrl+k edit the line as a shell does; ctrl+c clears the input, then interrupts,
-then quits.
+then quits; esc clears the input too, and interrupts only once it is empty.
 
 ### Changing the keys
 
@@ -268,9 +268,12 @@ same either way.
 ### Choosing the cluster
 
 `/kubeconfig` chooses which kubeconfig context the window and the side panel's strip read the
-cluster through. On its own it brings the contexts up on the super bar, the one in force lit:
-pick a kind cluster, look at its nodes with `/kubenodes`, and pick another to go back.
-`/kubeconfig <context>` chooses one by name.
+cluster through. On its own it opens a window listing the contexts, each with the address of
+the cluster it leads to and the kubeconfig file it is in, the one in force marked `●`: up and
+down move, enter (or a click on the row the cursor is on) chooses, esc closes. Pick a kind
+cluster, look at its nodes with `/kubenodes`, and pick another to go back.
+`/kubeconfig <context>` chooses one by name, and on the super bar enter on `/kubeconfig` puts
+the same contexts on the strip.
 
 - The contexts of the kubeconfig kubectl would read (`KUBECONFIG`, or `~/.kube/config`) are offered
   by name: `kind-dev`.

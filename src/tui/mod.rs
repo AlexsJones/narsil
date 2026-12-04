@@ -79,6 +79,9 @@ enum Overlay {
     Mcp(mcp::McpView),
     /// The Kubernetes cluster behind kubeconfig: its nodes and their accelerators.
     K8s(k8sview::K8sView),
+    /// The kubeconfig contexts there are to read the cluster through: `auto` first, then each.
+    #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
+    Kube { rows: Vec<crate::k8s::Listed>, sel: usize },
     /// The manual, searchable.
     Help(help::Help),
     /// Every setting in config.toml, to change, put back to its default, and save.
@@ -337,6 +340,8 @@ struct App {
     k8s_strip: Option<k8sview::K8sView>,
     /// Where the strip was drawn, for a click to open the window.
     k8s_strip_at: Option<Rect>,
+    /// Where the /kubeconfig window's rows were drawn, and which row is the first showing.
+    kube_at: (Rect, usize),
     /// The quick bar of slash commands, while it is up, and where it was last drawn.
     quick: Option<quick::Bar>,
     quick_at: Rect,
@@ -1181,6 +1186,7 @@ impl App {
             k8s_hits: Vec::new(),
             k8s_strip: None,
             k8s_strip_at: None,
+            kube_at: (Rect::default(), 0),
             quick: None,
             quick_at: Rect::default(),
             quick_tabs: Vec::new(),
@@ -1368,6 +1374,59 @@ impl App {
             let _ = written;
             self.flash(crate::k8s::disabled::NOT_BUILT);
         }
+    }
+
+    /// Open the /kubeconfig window: the contexts there are to choose, the one in force under
+    /// the cursor.
+    fn open_kube(&mut self) {
+        #[cfg(feature = "k8s")]
+        {
+            // What auto comes to is said beside it.
+            let own = crate::k8s::own_context().map_or("no kubeconfig to follow".to_string(), |c| format!("now {c}"));
+            let auto = crate::k8s::Listed { label: crate::k8s::AUTO.into(), server: "the context the kubeconfig itself is on, as kubectl".into(), file: own };
+            let rows: Vec<_> = std::iter::once(auto).chain(crate::k8s::listing().into_iter().filter(|l| l.label != crate::k8s::AUTO)).collect();
+            let in_force = crate::k8s::label(crate::k8s::chosen().as_ref());
+            let sel = rows.iter().position(|r| r.label == in_force).unwrap_or(0);
+            self.overlay = Overlay::Kube { rows, sel };
+        }
+        #[cfg(not(feature = "k8s"))]
+        self.flash(crate::k8s::disabled::NOT_BUILT);
+    }
+
+    /// The /kubeconfig window: a context a line, with where it leads and the file it is in;
+    /// the one the cluster is read through now is marked.
+    fn draw_kube(&mut self, f: &mut Frame, area: Rect) {
+        let Overlay::Kube { rows, sel } = &self.overlay else { return };
+        let in_force = crate::k8s::label(crate::k8s::chosen().as_ref());
+        let name_w = rows.iter().map(|r| r.label.chars().count()).max().unwrap_or(0).clamp(8, 44);
+        let server_w = rows.iter().map(|r| r.server.chars().count()).max().unwrap_or(0).min(52);
+        let file_w = rows.iter().map(|r| r.file.chars().count()).max().unwrap_or(0);
+        let w = ((name_w + server_w + file_w + 12) as u16).clamp(52, 132).min(area.width.saturating_sub(4)).max(30).min(area.width);
+        let h = (rows.len() as u16 + 4).min(area.height.saturating_sub(2)).max(6).min(area.height);
+        let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+        let block = UiBlock::bordered()
+            .border_style(Style::new().fg(Color::LightBlue))
+            .title(" kubeconfig: the context the cluster is read through ")
+            .title_bottom(" ↑↓ move · enter choose · esc close · the kubeconfig itself is not changed ");
+        let inner = block.inner(rect);
+        let room = inner.height.saturating_sub(2) as usize;
+        let offset = sel.saturating_sub(room.saturating_sub(1));
+        let dim = Style::new().fg(Color::DarkGray);
+        let mut lines: Vec<Line> = vec![Line::raw("")];
+        for (i, row) in rows.iter().enumerate().skip(offset).take(room) {
+            let on = i == *sel;
+            let name = if on { Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD) } else { Style::new() };
+            lines.push(Line::from(vec![
+                Span::styled(if on { " ▸ " } else { "   " }, Style::new().fg(Color::LightBlue)),
+                Span::styled(if row.label == in_force { "● " } else { "  " }, Style::new().fg(Color::Green)),
+                Span::styled(format!("{:<name_w$}  ", first_line(&row.label, name_w)), name),
+                Span::styled(format!("{:<server_w$}  ", first_line(&row.server, server_w)), dim),
+                Span::styled(row.file.clone(), dim),
+            ]));
+        }
+        f.render_widget(Clear, rect);
+        f.render_widget(Paragraph::new(lines).block(block), rect);
+        self.kube_at = (Rect { y: inner.y + 1, height: room as u16, ..inner }, offset);
     }
 
     /// The contexts /kubeconfig offers: `auto`, then every one there is.
@@ -3566,11 +3625,7 @@ impl App {
             "/kubenodes" | "/k8snodes" => self.open_k8s(),
             "/kubeconfig" => {
                 if arg.is_empty() {
-                    // The contexts there are to choose, on the super bar.
-                    self.open_quick();
-                    if let Some(cmd) = quick::find("/kubeconfig") {
-                        self.quick_choices(cmd);
-                    }
+                    self.open_kube();
                 } else {
                     self.keep_kube(arg);
                 }
@@ -3990,6 +4045,19 @@ impl App {
     fn click(&mut self, column: u16, row: u16) {
         if matches!(self.overlay, Overlay::K8s(_)) {
             self.click_k8s(column, row);
+        } else if let Overlay::Kube { rows, sel } = &mut self.overlay {
+            // A click on a context goes to it; a click on the one the cursor is on chooses it.
+            let (at, first) = self.kube_at;
+            if at.contains(Position { x: column, y: row }) {
+                let hit = first + (row - at.y) as usize;
+                if hit == *sel {
+                    let chosen = rows[hit].label.clone();
+                    self.overlay = Overlay::None;
+                    self.keep_kube(&chosen);
+                } else if hit < rows.len() {
+                    *sel = hit;
+                }
+            }
         } else if matches!(self.overlay, Overlay::None) {
             // The cluster strip in the side panel pops out into the window.
             if self.k8s_strip_at.is_some_and(|r| r.contains(ratatui::layout::Position { x: column, y: row })) {
@@ -4117,7 +4185,11 @@ impl App {
         // What [keys] binds comes first; everything after is typing and editing.
         match action {
             Some(Action::Interrupt) => {
-                if self.session.as_ref().is_some_and(|s| s.parent_id.is_some()) {
+                // With text in the box it clears that first, as ctrl+c does: a second press
+                // is the one that interrupts.
+                if !self.input.is_empty() {
+                    self.input.clear();
+                } else if self.session.as_ref().is_some_and(|s| s.parent_id.is_some()) {
                     // Looking at a subagent: this goes back to whoever spawned it.
                     self.back().await;
                 } else if self.run_state == "running" {
@@ -4333,6 +4405,25 @@ impl App {
             theme::set(names[*sel]);
             return;
         }
+        if let Overlay::Kube { rows, sel } = &mut self.overlay {
+            let last = rows.len().saturating_sub(1);
+            match code {
+                KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(last),
+                KeyCode::Home => *sel = 0,
+                KeyCode::End => *sel = last,
+                KeyCode::Enter => {
+                    let chosen = rows.get(*sel).map(|r| r.label.clone());
+                    self.overlay = Overlay::None;
+                    if let Some(chosen) = chosen {
+                        self.keep_kube(&chosen);
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
+                _ => {}
+            }
+            return;
+        }
         if let Overlay::Help(view) = &mut self.overlay {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -4470,7 +4561,7 @@ impl App {
                 _ => {}
             },
             // The themes, the trace and the help have their keys taken above.
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::K8s(_) => {}
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::K8s(_) | Overlay::Kube { .. } => {}
         }
         if let Some(id) = open {
             self.back_to = None;
@@ -5981,8 +6072,11 @@ impl App {
         if matches!(self.overlay, Overlay::K8s(_)) {
             return self.draw_k8s(f, area);
         }
+        if matches!(self.overlay, Overlay::Kube { .. }) {
+            return self.draw_kube(f, area);
+        }
         let (title, lines, sel, hint): (String, Vec<String>, Option<usize>, &str) = match &self.overlay {
-            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) | Overlay::K8s(_) => return,
+            Overlay::None | Overlay::Themes { .. } | Overlay::Trace | Overlay::Help(_) | Overlay::Config(_) | Overlay::K8s(_) | Overlay::Kube { .. } => return,
             Overlay::Budget { sel, .. } => (
                 "this goal has no finish line: how long may it work?".into(),
                 BUDGETS.iter().map(|(shown, _)| shown.to_string()).collect(),
@@ -6649,21 +6743,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn escape_clears_what_is_typed_before_it_interrupts() {
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut app = app(Vec::new(), Vec::new());
+        for c in "half a thought".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        app.on_term(key(KeyCode::Char('\n'))).await;
+        assert!(!app.input.is_empty());
+        // The agent is at work: the first escape takes the text and leaves the work alone.
+        app.run_state = "running".into();
+        app.on_term(key(KeyCode::Esc)).await;
+        assert!(app.input.is_empty());
+        assert_eq!(app.run_state, "running");
+        // A command half typed goes the same way.
+        for c in "/the".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        app.on_term(key(KeyCode::Esc)).await;
+        assert!(app.input.is_empty());
+        // With nothing typed it is the interrupt key it always was: here, with no session,
+        // there is nothing to interrupt and nothing happens.
+        app.on_term(key(KeyCode::Esc)).await;
+        assert!(app.input.is_empty());
+        assert_eq!(app.run_state, "running");
+    }
+
+    #[tokio::test]
     async fn kubeconfig_offers_the_contexts_on_the_super_bar() {
         let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
         let mut app = app(Vec::new(), Vec::new());
-        // With nothing after it, the bar comes up on the contexts, the one in force lit:
-        // `auto`, the kubeconfig's own, until another is chosen.
+        // With nothing after it, its window opens on the contexts, the one in force under
+        // the cursor: `auto`, the kubeconfig's own, until another is chosen.
         app.command("/kubeconfig").await;
-        let bar = app.quick.as_ref().expect("the bar is up");
-        let (cmd, _) = bar.choosing().expect("on the choices");
-        assert_eq!(complete::COMMANDS[cmd].name, "/kubeconfig");
-        assert_eq!(bar.picked(), quick::Pick::Run("/kubeconfig auto".into()));
-        // Choosing it keeps it, and says what it means.
+        let Overlay::Kube { rows, sel } = &app.overlay else { panic!("the window opened") };
+        assert_eq!((rows[*sel].label.as_str(), *sel), ("auto", 0));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let drawn: Vec<String> = (0..24).map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        assert!(drawn.iter().any(|r| r.contains(" kubeconfig: the context the cluster is read through ")), "{drawn:#?}");
+        assert!(drawn.iter().any(|r| r.contains("▸ ● auto")), "the cursor, and the mark of the one in force: {drawn:#?}");
+        // Choosing it keeps it, closes the window, and says what it means.
         app.on_term(key(KeyCode::Enter)).await;
-        assert!(app.quick.is_none());
+        assert!(matches!(app.overlay, Overlay::None));
         assert!(app.flash.as_ref().is_some_and(|(text, _)| text.starts_with("kubeconfig: auto")), "{:?}", app.flash);
         assert_eq!((app.cfg.tui.kube_context.as_str(), crate::k8s::chosen()), ("", None));
+        // Escape leaves things as they were.
+        app.command("/kubeconfig").await;
+        app.flash = None;
+        app.on_term(key(KeyCode::Esc)).await;
+        assert!(matches!(app.overlay, Overlay::None) && app.flash.is_none());
+        // On the super bar the same contexts are a command's choices.
+        app.open_quick();
+        app.quick_choices(quick::find("/kubeconfig").unwrap());
+        assert_eq!(app.quick.as_ref().unwrap().picked(), quick::Pick::Run("/kubeconfig auto".into()));
+        app.close_quick();
         // A context that is not there is said, and nothing changes.
         app.command("/kubeconfig no-such-context-anywhere").await;
         assert!(app.flash.as_ref().is_some_and(|(text, _)| text.contains("no context \"no-such-context-anywhere\"")), "{:?}", app.flash);

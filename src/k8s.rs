@@ -70,13 +70,24 @@ pub fn label(choice: Option<&Choice>) -> String {
     }
 }
 
+/// One context there is to choose, as the /kubeconfig window lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    /// As it is written after /kubeconfig, and kept.
+    pub label: String,
+    /// The address of the cluster it leads to, if its kubeconfig says one.
+    pub server: String,
+    /// The kubeconfig file it is in, home-relative.
+    pub file: String,
+}
+
 /// Where kubeconfigs are kept.
 fn kube_dir() -> std::path::PathBuf {
     crate::util::home().join(".kube")
 }
 
 #[cfg(feature = "k8s")]
-pub use enabled::{cluster, contexts, logs, resolve};
+pub use enabled::{cluster, contexts, listing, logs, own_context, resolve};
 
 /// Everything kube-rs needs is behind the feature; without it there is only
 /// the question of whether it is there.
@@ -97,7 +108,7 @@ mod enabled {
     use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
     use serde::Deserialize;
 
-    use super::{Choice, ReadError};
+    use super::{Choice, Listed, ReadError};
     use crate::tui::k8sview::{
         Accelerators, Cluster, Container, Event, GpuStat, GpuStats, LogKey, Metrics, Node, NodeInfo, Pod, Taint, Usage, fmt_cores,
         fmt_mem, is_accelerator,
@@ -120,7 +131,28 @@ mod enabled {
 
     /// The names of the contexts in one kubeconfig file; none if it is not one.
     fn contexts_of(file: &Path) -> Vec<String> {
-        kube::config::Kubeconfig::read_from(file).map(|k| k.contexts.into_iter().map(|c| c.name).collect()).unwrap_or_default()
+        servers_of(file).into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// The contexts in one kubeconfig file, each with the address of the
+    /// cluster it leads to (empty if the file does not say); none if it is
+    /// not a kubeconfig.
+    fn servers_of(file: &Path) -> Vec<(String, String)> {
+        let Ok(config) = kube::config::Kubeconfig::read_from(file) else { return Vec::new() };
+        let server = |cluster: &str| config.clusters.iter().find(|c| c.name == cluster).and_then(|c| c.cluster.as_ref()).and_then(|c| c.server.clone());
+        config
+            .contexts
+            .iter()
+            .map(|c| (c.name.clone(), c.context.as_ref().and_then(|ctx| server(&ctx.cluster)).unwrap_or_default()))
+            .collect()
+    }
+
+    /// A path as it is said to its owner: under home, from `~`.
+    fn said(file: &Path) -> String {
+        match file.strip_prefix(crate::util::home()) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => file.display().to_string(),
+        }
     }
 
     /// Every context there is to choose, as it is written: those of the
@@ -128,10 +160,18 @@ mod enabled {
     /// kubeconfig files kept in `dir` (`~/.kube`), each as `context@file`.
     /// `kind export kubeconfig --kubeconfig ~/.kube/kind` makes such a file.
     fn contexts_in(standard: &[PathBuf], dir: &Path) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for name in standard.iter().flat_map(|file| contexts_of(file)) {
-            if !out.contains(&name) {
-                out.push(name);
+        listing_in(standard, dir).into_iter().map(|l| l.label).collect()
+    }
+
+    /// The same, each with where it leads and the file it is in.
+    fn listing_in(standard: &[PathBuf], dir: &Path) -> Vec<Listed> {
+        let mut out: Vec<Listed> = Vec::new();
+        for file in standard {
+            for (name, server) in servers_of(file) {
+                // As kubectl merges them: the first file to name a context has it.
+                if !out.iter().any(|l| l.label == name) {
+                    out.push(Listed { label: name, server, file: said(file) });
+                }
             }
         }
         let same = |a: &Path, b: &Path| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
@@ -148,7 +188,7 @@ mod enabled {
         others.sort();
         for file in others {
             let short = file.strip_prefix(dir).unwrap_or(&file).display().to_string();
-            out.extend(contexts_of(&file).into_iter().map(|name| format!("{name}@{short}")));
+            out.extend(servers_of(&file).into_iter().map(|(name, server)| Listed { label: format!("{name}@{short}"), server, file: said(&file) }));
         }
         out
     }
@@ -156,6 +196,16 @@ mod enabled {
     /// Every context there is to choose, as /kubeconfig offers them.
     pub fn contexts() -> Vec<String> {
         contexts_in(&standard_files(), &super::kube_dir())
+    }
+
+    /// Every context there is to choose, with where each leads and the file it is in.
+    pub fn listing() -> Vec<Listed> {
+        listing_in(&standard_files(), &super::kube_dir())
+    }
+
+    /// The context the kubeconfig itself is on: what `auto` follows.
+    pub fn own_context() -> Option<String> {
+        kube::config::Kubeconfig::read().ok().and_then(|k| k.current_context)
     }
 
     /// What `written` after /kubeconfig chooses: `auto` (or nothing) for
@@ -929,6 +979,9 @@ mod enabled {
 
             // kubectl's own first, by name; then each other file's, saying which file.
             assert_eq!(contexts_in(&standard, &dir), vec!["prod", "admin@staging", "kind-dev@kind", "kind-ci@kind", "lab@lab.yaml"]);
+            let listed = listing_in(&standard, &dir);
+            assert_eq!(listed[0].server, "https://prod.example:6443", "where it leads");
+            assert!(listed[0].file.ends_with("/config") && listed[2].file.ends_with("/kind"), "{listed:?}");
             // With KUBECONFIG naming two files, both are kubectl's own and neither is listed again.
             let both = vec![config.clone(), dir.join("kind")];
             assert_eq!(contexts_in(&both, &dir), vec!["prod", "admin@staging", "kind-dev", "kind-ci", "lab@lab.yaml"]);
