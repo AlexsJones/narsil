@@ -613,11 +613,14 @@ pub struct TuiConfig {
     /// The cluster strip in the side panel: "auto" shows it when there is a
     /// kubeconfig, "on" always, "off" never.
     pub cluster: String,
+    /// The kubeconfig context the cluster is read through, as /kubeconfig
+    /// keeps it: empty follows the kubeconfig's own current context.
+    pub kube_context: String,
 }
 
 impl Default for TuiConfig {
     fn default() -> Self {
-        TuiConfig { mouse: true, show_thinking: true, theme: "terminal".into(), cluster: "auto".into() }
+        TuiConfig { mouse: true, show_thinking: true, theme: "terminal".into(), cluster: "auto".into(), kube_context: String::new() }
     }
 }
 
@@ -841,8 +844,12 @@ pub fn render_config(c: &Config) -> String {
     s.push_str(&format!("theme = {}\n", q(&c.tui.theme)));
     s.push_str("# The cluster strip in the side panel: each node and its GPUs, coloured by how busy, read from\n");
     s.push_str("# kubeconfig. \"auto\" shows it when there is a kubeconfig, \"on\" always, \"off\" never.\n");
-    s.push_str("# Click it, or /k8snodes, for the full window.\n");
-    s.push_str(&format!("cluster = {}\n\n", q(&c.tui.cluster)));
+    s.push_str("# Click it, or /kubenodes, for the full window.\n");
+    s.push_str(&format!("cluster = {}\n", q(&c.tui.cluster)));
+    s.push_str("# The kubeconfig context the cluster is read through. Empty follows the kubeconfig's own current\n");
+    s.push_str("# context, as kubectl does. /kubeconfig in the TUI lists the contexts and saves your choice here;\n");
+    s.push_str("# the kubeconfig itself is never changed. \"kind-dev\", or \"kind-dev@kind\" for one in ~/.kube/kind.\n");
+    s.push_str(&format!("kube_context = {}\n\n", q(&c.tui.kube_context)));
 
     s.push_str("[obsidian]\n");
     s.push_str("# Path of an Obsidian vault. Empty: no integration. With a vault set, the agent can\n");

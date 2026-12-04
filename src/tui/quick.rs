@@ -66,7 +66,7 @@ pub const SECTIONS: &[Section] = &[
     section("Model", &["/model", "/provider", "/auto", "/ask", "/voice"]),
     section("Memory", &["/memory", "/remember", "/forget", "/vault"]),
     section("View", &["/panel", "/files", "/theme"]),
-    section("Inspect", &["/trace", "/stats", "/usage", "/logs", "/k8snodes"]),
+    section("Inspect", &["/trace", "/stats", "/usage", "/logs", "/kubenodes", "/kubeconfig"]),
     section("System", &["/config", "/reload", "/keys", "/mcp", "/daemonrestart", "/help"]),
 ];
 
@@ -77,7 +77,7 @@ const RECENT: &str = "Recent";
 pub const RECENT_KEPT: usize = 6;
 
 /// The commands whose choices the bar offers itself: enter on one swaps the strip for them.
-const CHOOSERS: &[&str] = &["/theme", "/model", "/provider", "/logs"];
+const CHOOSERS: &[&str] = &["/theme", "/model", "/provider", "/logs", "/kubeconfig"];
 
 /// Where a command is in `COMMANDS`, by its name.
 pub fn find(name: &str) -> Option<usize> {
@@ -443,7 +443,7 @@ impl Bar {
     /// one typed after a pause, is a first letter again, and the same first letter again
     /// walks through the commands that start with it; a letter no command starts with
     /// walks those with a word that does. A digit counts as a letter where it spells on
-    /// (`k`, `8` is /k8snodes) and is otherwise the section it numbers. False says the key
+    /// a name that has one, and is otherwise the section it numbers. False says the key
     /// was not for the bar.
     pub fn jump(&mut self, width: usize, letter: char, now: Instant) -> bool {
         let letter = letter.to_ascii_lowercase();
@@ -941,7 +941,7 @@ mod tests {
         bar.jump(width, 't', now);
         assert_eq!(name(&bar), "/title");
         bar.jump(width, 'K', now);
-        assert_eq!(name(&bar), "/k8snodes", "capitals count as their letter");
+        assert_eq!(name(&bar), "/kubenodes", "capitals count as their letter");
         bar.jump(width, 'e', now);
         assert_eq!(name(&bar), "/keys");
         // Where no name starts so, the letters are looked for at the start of the words that
@@ -979,8 +979,12 @@ mod tests {
         assert_ne!(name(&bar), "/continue", "o is no longer the second letter of anything");
         // A digit spells on where a name has one, and is otherwise a section's number or nothing.
         let mut bar = Bar::open(&[]);
-        assert!(bar.jump(width, 'k', now) && bar.jump(width, '8', now));
-        assert_eq!((name(&bar), lit(&bar, width)), ("/k8snodes", vec![" /k8snodes ".to_string()]));
+        assert!(bar.jump(width, 'k', now) && bar.jump(width, 'u', now));
+        assert_eq!((name(&bar), lit(&bar, width)), ("/kubenodes", vec![" /kubenodes ".to_string()]));
+        for letter in "bec".chars() {
+            bar.jump(width, letter, now);
+        }
+        assert_eq!(name(&bar), "/kubeconfig", "spelled on past what the two share");
         assert!(!bar.jump(width, '9', now));
         // After a pause the spelling starts afresh: t, then h, is /help and not /theme.
         let mut bar = Bar::open(&[]);

@@ -262,7 +262,7 @@ enum Bg {
     /// nodes and their accelerators, or why they could not be read.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
     K8s(Result<k8sview::Cluster, crate::k8s::ReadError>),
-    /// A pod's logs, read for the /k8snodes window.
+    /// A pod's logs, read for the /kubenodes window.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
     K8sLogs(k8sview::LogKey, Result<Vec<String>, String>),
 }
@@ -327,12 +327,12 @@ struct App {
     view_h: usize,
     /// The `[Copy]` tags on screen at the last draw: (row, first column, end column, text to copy).
     copy_hits: Vec<(u16, u16, u16, String)>,
-    /// The /k8snodes node boxes on screen at the last draw: (row, first
+    /// The /kubenodes node boxes on screen at the last draw: (row, first
     /// column, end column, the box's place among the nodes showing), one
     /// entry a line of a box, for clicking a box open.
     k8s_hits: Vec<(u16, u16, u16, usize)>,
     /// The cluster as the side panel's strip shows it, read in the
-    /// background while the strip is on screen; it moves into the /k8snodes
+    /// background while the strip is on screen; it moves into the /kubenodes
     /// window when that opens, so the window starts with what is known.
     k8s_strip: Option<k8sview::K8sView>,
     /// Where the strip was drawn, for a click to open the window.
@@ -357,7 +357,7 @@ struct App {
     slashes: quick::Slashes,
     /// Set once the cluster read failed because there is no kubeconfig to
     /// infer; the strip then stays away rather than complain, until a read
-    /// succeeds (through the /k8snodes window) or narsil restarts.
+    /// succeeds (through the /kubenodes window) or narsil restarts.
     k8s_no_config: bool,
     run_state: String,
     overlay: Overlay,
@@ -1108,6 +1108,14 @@ pub async fn run(paths: Paths, cfg: Config, opts: Opts) -> Result<()> {
     if let Some(problem) = keys.problems.first() {
         app.flash(problem.clone());
     }
+    // The kubeconfig context chosen last time, if it is still there to choose.
+    #[cfg(feature = "k8s")]
+    if !app.cfg.tui.kube_context.trim().is_empty() {
+        match crate::k8s::resolve(&app.cfg.tui.kube_context) {
+            Ok(choice) => crate::k8s::choose(choice),
+            Err(why) => app.flash(format!("{why}; reading the cluster through the kubeconfig's own context")),
+        }
+    }
     if !theme::set(&app.cfg.tui.theme) {
         app.flash(format!("there is no theme called {:?}: /theme lists them", app.cfg.tui.theme));
     }
@@ -1307,7 +1315,7 @@ impl App {
         self.poll_mcp();
     }
 
-    /// Open the /k8snodes window and read the cluster behind kubeconfig, off
+    /// Open the /kubenodes window and read the cluster behind kubeconfig, off
     /// the UI thread: its nodes and the accelerators attached to them.
     fn open_k8s(&mut self) {
         // The strip's view, with the cluster as it last read it, becomes the
@@ -1322,7 +1330,56 @@ impl App {
         }
     }
 
-    /// Close the /k8snodes window; its view goes back to the strip, if the
+    /// Read the cluster through the kubeconfig context `written` (as /kubeconfig takes it)
+    /// from now on, in every tab, and keep the choice in config.toml. The kubeconfig is not
+    /// changed: kubectl, and the agent's own shell, go on reading it as they did.
+    fn keep_kube(&mut self, written: &str) {
+        #[cfg(feature = "k8s")]
+        {
+            let choice = match crate::k8s::resolve(written) {
+                Ok(choice) => choice,
+                Err(why) => return self.flash(why),
+            };
+            let label = crate::k8s::label(choice.as_ref());
+            crate::k8s::choose(choice.clone());
+            let kept = if choice.is_some() { label.clone() } else { String::new() };
+            // Only this setting is changed, in the file as it stands now.
+            let saved = Config::load(&self.paths).and_then(|mut cfg| {
+                cfg.tui.kube_context = kept.clone();
+                cfg.save(&self.paths)
+            });
+            self.cfg.tui.kube_context = kept;
+            // What was read through the other context is no longer the cluster: the strip
+            // and the window start again, and a kubeconfig that was not there may be now.
+            self.k8s_no_config = false;
+            self.k8s_strip = None;
+            if matches!(self.overlay, Overlay::K8s(_)) {
+                self.overlay = Overlay::None;
+                self.open_k8s();
+            }
+            match saved {
+                Ok(()) if choice.is_some() => self.flash(format!("kubeconfig: {label} · /kubenodes shows its nodes")),
+                Ok(()) => self.flash("kubeconfig: auto, the context the kubeconfig itself is on"),
+                Err(e) => self.error(format!("the cluster is read through {label} for now, but that could not be saved: {e:#}")),
+            }
+        }
+        #[cfg(not(feature = "k8s"))]
+        {
+            let _ = written;
+            self.flash(crate::k8s::disabled::NOT_BUILT);
+        }
+    }
+
+    /// The contexts /kubeconfig offers: `auto`, then every one there is.
+    fn kube_choices(&self) -> Vec<String> {
+        #[cfg_attr(not(feature = "k8s"), allow(unused_mut))]
+        let mut items = vec![crate::k8s::AUTO.to_string()];
+        #[cfg(feature = "k8s")]
+        items.extend(crate::k8s::contexts().into_iter().filter(|c| c != crate::k8s::AUTO));
+        items
+    }
+
+    /// Close the /kubenodes window; its view goes back to the strip, if the
     /// strip is wanted.
     fn close_k8s(&mut self) {
         if let Overlay::K8s(mut view) = std::mem::replace(&mut self.overlay, Overlay::None)
@@ -1344,7 +1401,8 @@ impl App {
         match self.cfg.tui.cluster.as_str() {
             "off" => false,
             "on" => true,
-            _ => cfg!(feature = "k8s") && kubeconfig_exists(),
+            // A context chosen from a file of its own counts, where kubectl would find nothing.
+            _ => cfg!(feature = "k8s") && (kubeconfig_exists() || crate::k8s::chosen().is_some()),
         }
     }
 
@@ -1402,7 +1460,7 @@ impl App {
         }
     }
 
-    /// Read the cluster again, if /k8snodes is open and some seconds have
+    /// Read the cluster again, if /kubenodes is open and some seconds have
     /// passed since the last read: the window follows the cluster as it
     /// changes, not only when asked.
     fn poll_k8s(&mut self) {
@@ -2155,7 +2213,7 @@ impl App {
                     Err(crate::k8s::ReadError::NoConfig) => {
                         // There is no kubeconfig to infer, so there is no
                         // cluster to show: the strip drops rather than
-                        // complain. The /k8snodes window, opened on purpose,
+                        // complain. The /kubenodes window, opened on purpose,
                         // still says why.
                         self.k8s_no_config = true;
                         if matches!(self.overlay, Overlay::K8s(_)) {
@@ -3504,7 +3562,19 @@ impl App {
             "/vault" => self.open_vault(),
             "/config" => self.open_config(),
             "/mcp" => self.open_mcp(),
-            "/k8snodes" => self.open_k8s(),
+            // By the name it had before, too.
+            "/kubenodes" | "/k8snodes" => self.open_k8s(),
+            "/kubeconfig" => {
+                if arg.is_empty() {
+                    // The contexts there are to choose, on the super bar.
+                    self.open_quick();
+                    if let Some(cmd) = quick::find("/kubeconfig") {
+                        self.quick_choices(cmd);
+                    }
+                } else {
+                    self.keep_kube(arg);
+                }
+            }
             "/theme" => {
                 let names = theme::names();
                 if arg.is_empty() {
@@ -3676,6 +3746,7 @@ impl App {
             ("/model", format!("now {model}")),
             ("/provider", format!("now {}", model.split('/').next().unwrap_or_default())),
             ("/theme", format!("now {}", theme::current())),
+            ("/kubeconfig", format!("now {}", crate::k8s::label(crate::k8s::chosen().as_ref()))),
             ("/panel", if self.panel_hidden { "hidden now" } else { "showing now" }.to_string()),
             ("/files", if self.files_visible { "showing now" } else { "hidden now" }.to_string()),
             ("/cd", format!("now in {}", self.short_cwd(40))),
@@ -3730,11 +3801,13 @@ impl App {
     /// Put the choices of command `cmd` on the bar's strip: the themes, the providers, the
     /// models (asked for the first time, and kept), what /logs can open on.
     fn quick_choices(&mut self, cmd: usize) {
-        let width = self.quick_at.width.max(1) as usize;
+        // Before the bar has been drawn there is only the window's width to go by.
+        let width = if self.quick_at.width > 0 { self.quick_at.width } else { self.last_width.saturating_sub(2).max(1) } as usize;
         let in_use = self.model_in_use();
         let (items, current, waiting): (Vec<String>, Option<String>, bool) = match complete::COMMANDS[cmd].name {
             "/theme" => (theme::names().into_iter().map(str::to_string).collect(), Some(theme::current().to_string()), false),
             "/logs" => (vec!["errors".into(), "warnings".into()], None, false),
+            "/kubeconfig" => (self.kube_choices(), Some(crate::k8s::label(crate::k8s::chosen().as_ref())), false),
             "/provider" => (self.cfg.providers.keys().cloned().collect(), in_use.split('/').next().map(str::to_string), false),
             "/model" => match &self.quick_models {
                 Some(models) => (models.clone(), Some(in_use), false),
@@ -3913,7 +3986,7 @@ impl App {
     }
 
     /// A left click: a code block's `[Copy]` tag when no window is open, a
-    /// node's box in the /k8snodes window when it is.
+    /// node's box in the /kubenodes window when it is.
     fn click(&mut self, column: u16, row: u16) {
         if matches!(self.overlay, Overlay::K8s(_)) {
             self.click_k8s(column, row);
@@ -3946,7 +4019,7 @@ impl App {
         self.copy_hits.iter().find(|(r, start, end, _)| *r == row && (*start..*end).contains(&column)).map(|(.., text)| text.as_str())
     }
 
-    /// A left click on a node's box in the /k8snodes window opens it.
+    /// A left click on a node's box in the /kubenodes window opens it.
     fn click_k8s(&mut self, column: u16, row: u16) {
         let hit = self.k8s_hits.iter().find(|(r, from, until, _)| *r == row && (*from..*until).contains(&column)).map(|(.., i)| *i);
         if let Some(i) = hit
@@ -5810,7 +5883,7 @@ impl App {
         f.render_widget(Paragraph::new(shown).block(block), rect);
     }
 
-    /// The /k8snodes window: the cluster's shape at the top, then the nodes
+    /// The /kubenodes window: the cluster's shape at the top, then the nodes
     /// as boxes, or one node opened onto its pods; scrolled when there is
     /// more than the window holds.
     fn draw_k8s(&mut self, f: &mut Frame, area: Rect) {
@@ -6071,7 +6144,7 @@ impl App {
     }
 }
 
-/// How a run of the /k8snodes window, or its strip, is drawn.
+/// How a run of the /kubenodes window, or its strip, is drawn.
 fn k8s_style(tone: k8sview::Tone) -> Style {
     match tone {
         k8sview::Tone::Quiet => Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
@@ -6508,17 +6581,17 @@ mod tests {
         assert!(drawn[input - 2].starts_with("│ /config  /reload  /keys "), "{:?}", drawn[input - 2]);
         assert_eq!(buf[(col(&drawn[input - 3], "System"), input as u16 - 3)].bg, Color::Magenta);
         assert_ne!(buf[(col(&drawn[input - 3], "Goal"), input as u16 - 3)].bg, Color::Magenta);
-        // k, 8 spells on to /k8snodes, in another section: the strip shows that one.
+        // k, u spells on to /kubenodes, in another section: the strip shows that one.
         app.close_quick();
         app.open_quick();
-        for c in ['k', '8'] {
+        for c in ['k', 'u'] {
             app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))).await;
         }
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
-        assert!(drawn[input - 2].contains(" /k8snodes "), "{:?}", drawn[input - 2]);
-        assert!(drawn[input - 1].starts_with("│ /k8snodes · "));
-        assert!(app.input.is_empty(), "the 8 was not typed");
+        assert!(drawn[input - 2].contains(" /kubenodes "), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 1].starts_with("│ /kubenodes · "));
+        assert!(app.input.is_empty(), "the letters were not typed");
         // A click on a section's name on the frame shows it; the mouse over one does too.
         let mouse = |kind, column, row| TermEvent::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
         let frame = input as u16 - 3;
@@ -6573,6 +6646,34 @@ mod tests {
         assert!(strip.ends_with('›'), "{strip:?}");
         let frame = drawn.iter().find(|r| r.starts_with("╭ ◆ SUPER ")).unwrap();
         assert!(frame.contains(" Goal ") && !frame.contains("Session"), "{frame:?}");
+    }
+
+    #[tokio::test]
+    async fn kubeconfig_offers_the_contexts_on_the_super_bar() {
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut app = app(Vec::new(), Vec::new());
+        // With nothing after it, the bar comes up on the contexts, the one in force lit:
+        // `auto`, the kubeconfig's own, until another is chosen.
+        app.command("/kubeconfig").await;
+        let bar = app.quick.as_ref().expect("the bar is up");
+        let (cmd, _) = bar.choosing().expect("on the choices");
+        assert_eq!(complete::COMMANDS[cmd].name, "/kubeconfig");
+        assert_eq!(bar.picked(), quick::Pick::Run("/kubeconfig auto".into()));
+        // Choosing it keeps it, and says what it means.
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none());
+        assert!(app.flash.as_ref().is_some_and(|(text, _)| text.starts_with("kubeconfig: auto")), "{:?}", app.flash);
+        assert_eq!((app.cfg.tui.kube_context.as_str(), crate::k8s::chosen()), ("", None));
+        // A context that is not there is said, and nothing changes.
+        app.command("/kubeconfig no-such-context-anywhere").await;
+        assert!(app.flash.as_ref().is_some_and(|(text, _)| text.contains("no context \"no-such-context-anywhere\"")), "{:?}", app.flash);
+        assert_eq!(crate::k8s::chosen(), None);
+        // The window answers to its new name, and to the one it had.
+        app.command("/kubenodes").await;
+        assert!(matches!(app.overlay, Overlay::K8s(_)));
+        app.overlay = Overlay::None;
+        app.command("/k8snodes").await;
+        assert!(matches!(app.overlay, Overlay::K8s(_)));
     }
 
     #[tokio::test]

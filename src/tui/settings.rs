@@ -58,7 +58,7 @@ pub struct ConfigView {
 fn at_start(path: &[String]) -> bool {
     match path.first().map(String::as_str) {
         Some("keys") => true,
-        Some("tui") => matches!(path.get(1).map(String::as_str), Some("mouse" | "show_thinking")),
+        Some("tui") => matches!(path.get(1).map(String::as_str), Some("mouse" | "show_thinking" | "kube_context")),
         _ => false,
     }
 }

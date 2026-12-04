@@ -1,8 +1,9 @@
-//! The Kubernetes cluster behind kubeconfig, for the /k8snodes window: which
+//! The Kubernetes cluster behind kubeconfig, for the /kubenodes window: which
 //! nodes it has, the accelerators attached to them, what each is using, and
 //! the pods placed on it. The cluster is read the way kubectl reads it — the
 //! current context of `KUBECONFIG` or `~/.kube/config` — so no kubectl has to
-//! be installed.
+//! be installed; /kubeconfig chooses another context for narsil to read
+//! through, and leaves the kubeconfig itself alone.
 //!
 //! This module is the seam: everything kube-rs touches stays in here, behind
 //! the `k8s` cargo feature, and what crosses it are the plain types in
@@ -30,8 +31,52 @@ impl std::fmt::Display for ReadError {
     }
 }
 
+/// The kubeconfig context narsil reads the cluster through, when one has
+/// been chosen with /kubeconfig: its name, and the kubeconfig file it is in
+/// when that is not the one kubectl would read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub context: String,
+    pub file: Option<std::path::PathBuf>,
+}
+
+/// What /kubeconfig is told to go back to whatever context the kubeconfig
+/// itself is on, as kubectl does.
+pub const AUTO: &str = "auto";
+
+/// The context chosen, for every tab: None follows the kubeconfig.
+static CHOSEN: std::sync::RwLock<Option<Choice>> = std::sync::RwLock::new(None);
+
+pub fn chosen() -> Option<Choice> {
+    CHOSEN.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg_attr(not(feature = "k8s"), allow(dead_code))]
+pub fn choose(choice: Option<Choice>) {
+    *CHOSEN.write().unwrap_or_else(|e| e.into_inner()) = choice;
+}
+
+/// The choice as it is written, offered and kept in config.toml: the
+/// context's name, with `@file` after it when it is in a kubeconfig of its
+/// own (by name alone for one in `~/.kube`), or `auto` for none.
+pub fn label(choice: Option<&Choice>) -> String {
+    let Some(choice) = choice else { return AUTO.to_string() };
+    match &choice.file {
+        None => choice.context.clone(),
+        Some(file) => {
+            let short = file.strip_prefix(kube_dir()).unwrap_or(file);
+            format!("{}@{}", choice.context, short.display())
+        }
+    }
+}
+
+/// Where kubeconfigs are kept.
+fn kube_dir() -> std::path::PathBuf {
+    crate::util::home().join(".kube")
+}
+
 #[cfg(feature = "k8s")]
-pub use enabled::{cluster, logs};
+pub use enabled::{cluster, contexts, logs, resolve};
 
 /// Everything kube-rs needs is behind the feature; without it there is only
 /// the question of whether it is there.
@@ -44,6 +89,7 @@ pub mod disabled {
 #[cfg(feature = "k8s")]
 mod enabled {
     use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use http::Request as HttpRequest;
@@ -51,7 +97,7 @@ mod enabled {
     use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
     use serde::Deserialize;
 
-    use super::ReadError;
+    use super::{Choice, ReadError};
     use crate::tui::k8sview::{
         Accelerators, Cluster, Container, Event, GpuStat, GpuStats, LogKey, Metrics, Node, NodeInfo, Pod, Taint, Usage, fmt_cores,
         fmt_mem, is_accelerator,
@@ -64,7 +110,97 @@ mod enabled {
     /// How many lines of a pod's logs are read.
     const LOG_TAIL: i64 = 200;
 
-    /// A client for kubeconfig's current context.
+    /// The kubeconfig files kubectl would read: those `KUBECONFIG` names, or `~/.kube/config`.
+    fn standard_files() -> Vec<PathBuf> {
+        match std::env::var_os("KUBECONFIG") {
+            Some(v) if !v.is_empty() => std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect(),
+            _ => vec![super::kube_dir().join("config")],
+        }
+    }
+
+    /// The names of the contexts in one kubeconfig file; none if it is not one.
+    fn contexts_of(file: &Path) -> Vec<String> {
+        kube::config::Kubeconfig::read_from(file).map(|k| k.contexts.into_iter().map(|c| c.name).collect()).unwrap_or_default()
+    }
+
+    /// Every context there is to choose, as it is written: those of the
+    /// kubeconfig kubectl would read, by name, then those of the other
+    /// kubeconfig files kept in `dir` (`~/.kube`), each as `context@file`.
+    /// `kind export kubeconfig --kubeconfig ~/.kube/kind` makes such a file.
+    fn contexts_in(standard: &[PathBuf], dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in standard.iter().flat_map(|file| contexts_of(file)) {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        let same = |a: &Path, b: &Path| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
+        let mut others: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            // Files only, and not the caches and locks kubectl keeps beside them.
+            .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20))
+            .filter(|p| !standard.iter().any(|s| same(s, p)))
+            .collect();
+        others.sort();
+        for file in others {
+            let short = file.strip_prefix(dir).unwrap_or(&file).display().to_string();
+            out.extend(contexts_of(&file).into_iter().map(|name| format!("{name}@{short}")));
+        }
+        out
+    }
+
+    /// Every context there is to choose, as /kubeconfig offers them.
+    pub fn contexts() -> Vec<String> {
+        contexts_in(&standard_files(), &super::kube_dir())
+    }
+
+    /// What `written` after /kubeconfig chooses: `auto` (or nothing) for
+    /// the kubeconfig's own current context, a context of the kubeconfig
+    /// kubectl would read by its name, one in another file as
+    /// `context@file`, or a kubeconfig file alone for the context it is on.
+    /// A file is looked for as written, then in `~/.kube`.
+    pub fn resolve(written: &str) -> Result<Option<Choice>, String> {
+        resolve_in(written, &standard_files(), &super::kube_dir())
+    }
+
+    fn resolve_in(written: &str, standard: &[PathBuf], dir: &Path) -> Result<Option<Choice>, String> {
+        let written = written.trim();
+        // A context's own name comes first, whatever it is: `auto`, or one with an @ in it.
+        if standard.iter().flat_map(|file| contexts_of(file)).any(|name| name == written) {
+            return Ok(Some(Choice { context: written.to_string(), file: None }));
+        }
+        if written.is_empty() || written == super::AUTO {
+            return Ok(None);
+        }
+        let find = |name: &str| -> Option<PathBuf> {
+            let given = crate::util::expand_tilde(name);
+            [given.clone(), dir.join(&given)].into_iter().find(|p| !name.is_empty() && p.is_file())
+        };
+        if let Some((context, name)) = written.rsplit_once('@')
+            && let Some(file) = find(name)
+        {
+            return match contexts_of(&file).iter().any(|c| c == context) {
+                true => Ok(Some(Choice { context: context.to_string(), file: Some(file) })),
+                false => Err(format!("there is no context {context:?} in {}", file.display())),
+            };
+        }
+        if let Some(file) = find(written) {
+            let config = kube::config::Kubeconfig::read_from(&file).map_err(|e| format!("{} is not a kubeconfig: {e}", file.display()))?;
+            let only = (config.contexts.len() == 1).then(|| config.contexts[0].name.clone());
+            return match config.current_context.or(only) {
+                Some(context) => Ok(Some(Choice { context, file: Some(file) })),
+                None => Err(format!("{} is on no context: say which, as context@{written}", file.display())),
+            };
+        }
+        Err(format!("there is no context {written:?} in kubeconfig: /kubeconfig lists them"))
+    }
+
+    /// A client for the context chosen with /kubeconfig, or else for
+    /// kubeconfig's current context.
     async fn client() -> anyhow::Result<kube::Client> {
         // rustls will not choose between the crypto providers when two are in
         // the tree (reqwest brings aws-lc-rs, kube here uses ring), so ring is
@@ -72,7 +208,18 @@ mod enabled {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
-        Ok(kube::Client::try_from(kube::Config::infer().await?)?)
+        let config = match super::chosen() {
+            None => kube::Config::infer().await?,
+            Some(choice) => {
+                let kubeconfig = match &choice.file {
+                    Some(file) => kube::config::Kubeconfig::read_from(file)?,
+                    None => kube::config::Kubeconfig::read()?,
+                };
+                let options = kube::config::KubeConfigOptions { context: Some(choice.context), ..Default::default() };
+                kube::Config::from_custom_kubeconfig(kubeconfig, &options).await?
+            }
+        };
+        Ok(kube::Client::try_from(config)?)
     }
 
     /// The cluster's nodes and their accelerators, as kubeconfig's current
@@ -689,9 +836,13 @@ mod enabled {
         (quantity(raw) / 1024.0).round() as i64
     }
 
-    /// The context kubeconfig is on, if it says one.
+    /// The context the cluster is read through: the one chosen, or else the
+    /// one kubeconfig is on, if it says one.
     fn current_context() -> Option<String> {
-        kube::config::Kubeconfig::read().ok().and_then(|k| k.current_context)
+        match super::chosen() {
+            Some(choice) => Some(choice.context),
+            None => kube::config::Kubeconfig::read().ok().and_then(|k| k.current_context),
+        }
     }
 
     /// A node is ready when its Ready condition says so.
@@ -747,6 +898,62 @@ mod enabled {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// A kubeconfig with these contexts, on the first unless `current` names another.
+        fn kubeconfig(file: &Path, contexts: &[&str], current: Option<&str>) {
+            let mut text = String::from("apiVersion: v1\nkind: Config\nclusters:\n");
+            for c in contexts {
+                text.push_str(&format!("- name: {c}\n  cluster:\n    server: https://{c}.example:6443\n"));
+            }
+            text.push_str("users:\n- name: me\n  user: {}\ncontexts:\n");
+            for c in contexts {
+                text.push_str(&format!("- name: {c}\n  context:\n    cluster: {c}\n    user: me\n"));
+            }
+            if let Some(current) = current {
+                text.push_str(&format!("current-context: {current}\n"));
+            }
+            std::fs::write(file, text).unwrap();
+        }
+
+        #[test]
+        fn contexts_are_offered_from_kubeconfig_and_the_files_beside_it() {
+            let dir = std::env::temp_dir().join(format!("narsil-kube-{}-{}", std::process::id(), crate::util::new_id()));
+            std::fs::create_dir_all(dir.join("cache")).unwrap();
+            let config = dir.join("config");
+            kubeconfig(&config, &["prod", "admin@staging"], Some("prod"));
+            kubeconfig(&dir.join("kind"), &["kind-dev", "kind-ci"], None);
+            kubeconfig(&dir.join("lab.yaml"), &["lab"], None);
+            std::fs::write(dir.join("notes.txt"), "not a kubeconfig").unwrap();
+            std::fs::write(dir.join(".lock"), "").unwrap();
+            let standard = vec![config.clone()];
+
+            // kubectl's own first, by name; then each other file's, saying which file.
+            assert_eq!(contexts_in(&standard, &dir), vec!["prod", "admin@staging", "kind-dev@kind", "kind-ci@kind", "lab@lab.yaml"]);
+            // With KUBECONFIG naming two files, both are kubectl's own and neither is listed again.
+            let both = vec![config.clone(), dir.join("kind")];
+            assert_eq!(contexts_in(&both, &dir), vec!["prod", "admin@staging", "kind-dev", "kind-ci", "lab@lab.yaml"]);
+            assert!(contexts_in(&[dir.join("nowhere")], &dir.join("nowhere")).is_empty());
+
+            let choice = |context: &str, file: Option<&str>| Some(Choice { context: context.into(), file: file.map(|f| dir.join(f)) });
+            let resolve = |written: &str| resolve_in(written, &standard, &dir);
+            assert_eq!(resolve("prod"), Ok(choice("prod", None)));
+            assert_eq!(resolve("admin@staging"), Ok(choice("admin@staging", None)), "a context's own name, @ and all");
+            assert_eq!(resolve("kind-dev@kind"), Ok(choice("kind-dev", Some("kind"))));
+            assert_eq!(resolve(&format!("kind-ci@{}", dir.join("kind").display())), Ok(choice("kind-ci", Some("kind"))), "the file in full");
+            assert_eq!(resolve("lab.yaml"), Ok(choice("lab", Some("lab.yaml"))), "a file alone, for its only context");
+            assert_eq!((resolve("auto"), resolve(""), resolve("  ")), (Ok(None), Ok(None), Ok(None)));
+            assert!(resolve("kind").unwrap_err().contains("is on no context"), "two contexts and no current one: which?");
+            assert!(resolve("nope@kind").unwrap_err().contains("no context \"nope\""));
+            assert!(resolve("nope").unwrap_err().contains("/kubeconfig lists them"));
+            assert!(resolve("notes.txt").is_err());
+
+            // As written back: by name, and by file name for one kept beside kubeconfig.
+            assert_eq!(super::super::label(None), "auto");
+            assert_eq!(super::super::label(choice("prod", None).as_ref()), "prod");
+            let kept = Choice { context: "kind-dev".into(), file: Some(super::super::kube_dir().join("kind")) };
+            assert_eq!(super::super::label(Some(&kept)), "kind-dev@kind");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         #[test]
         fn quantities_read_in_every_unit_kubernetes_writes() {

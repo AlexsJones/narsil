@@ -1,4 +1,4 @@
-//! The /k8snodes window: the cluster behind kubeconfig, drawn as a node a
+//! The /kubenodes window: the cluster behind kubeconfig, drawn as a node a
 //! box, each GPU inside it a cell coloured by how busy it is, and the whole
 //! cluster summed on a line over them. A node opens onto what it is, its
 //! GPUs one a row, its recent warnings and the pods running on it, which can
@@ -862,7 +862,7 @@ pub struct BoxHit {
     pub columns: std::ops::Range<usize>,
 }
 
-/// The /k8snodes window: the cluster behind kubeconfig, as it stands and as
+/// The /kubenodes window: the cluster behind kubeconfig, as it stands and as
 /// it was last read. The nodes arrive from `crate::k8s` off the UI thread.
 pub struct K8sView {
     /// The cluster as it was last read, once it has been.

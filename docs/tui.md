@@ -192,8 +192,9 @@ status line.
 
 ## Kubernetes
 
-`/k8snodes` opens a window on the cluster the kubeconfig in the environment points at, read the way
-kubectl reads it (kube-rs), so nothing else needs to be installed. It answers the question before
+`/kubenodes` opens a window on the cluster the kubeconfig in the environment points at, read the way
+kubectl reads it (kube-rs), so nothing else needs to be installed. (It was `/k8snodes`, and still
+answers to that.) It answers the question before
 running work on GPUs: how big the cluster is, how many nodes are ready, and what accelerators are
 attached to them — `nvidia.com/gpu`, `cloud.google.com/gpu`, or whatever the cluster counts.
 
@@ -256,13 +257,32 @@ asking. It reads the cluster every fifteen seconds, and only while it is on scre
 opens the window, already read. `[tui] cluster` in the config sets it: `"auto"` (the default) shows
 it when there is a kubeconfig, `"on"` always, `"off"` never.
 
-<p align="center"><img src="img/k8snodes.png" alt="The Kubernetes nodes window: a summary line over node boxes, each with its name, ready state, CPUs, memory, taints and a row of blocks per accelerator kind, one node drawn yellow as not ready" width="880"></p>
+<p align="center"><img src="img/kubenodes.png" alt="The Kubernetes nodes window: a summary line over node boxes, each with its name, ready state, CPUs, memory, taints and a row of blocks per accelerator kind, one node drawn yellow as not ready" width="880"></p>
 
-<p align="center"><sub><code>/k8snodes</code>: the cluster behind kubeconfig, a node a box; the yellow one is not ready.</sub></p>
+<p align="center"><sub><code>/kubenodes</code>: the cluster behind kubeconfig, a node a box; the yellow one is not ready.</sub></p>
 
 Kubernetes sits behind the `k8s` cargo feature, on by default. A build with
 `--no-default-features` keeps the window and says the build lacks it, so the key bindings stay the
 same either way.
+
+### Choosing the cluster
+
+`/kubeconfig` chooses which kubeconfig context the window and the side panel's strip read the
+cluster through. On its own it brings the contexts up on the super bar, the one in force lit:
+pick a kind cluster, look at its nodes with `/kubenodes`, and pick another to go back.
+`/kubeconfig <context>` chooses one by name.
+
+- The contexts of the kubeconfig kubectl would read (`KUBECONFIG`, or `~/.kube/config`) are offered
+  by name: `kind-dev`.
+- The contexts of other kubeconfig files kept in `~/.kube` are offered as `context@file`:
+  `kind-dev@kind` for one in `~/.kube/kind`, as `kind export kubeconfig --kubeconfig ~/.kube/kind`
+  writes. A file anywhere else is given by its path, `kind-dev@~/clusters/kind.yaml`, and a file
+  on its own (`/kubeconfig ~/clusters/kind.yaml`) means the context that file is on.
+- `auto` goes back to whatever context the kubeconfig itself is on, as kubectl does.
+
+The choice is narsil's own. It holds for every tab, is kept in `config.toml` (`kube_context` under
+`[tui]`) for the next time, and never changes the kubeconfig: `kubectl` in your shell, and in the
+agent's, goes on using the context it was on.
 
 ## Commands
 
@@ -272,7 +292,8 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal <objective>` `/goals`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/k8snodes` `/auto` `/ask`
+`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/kubenodes` `/kubeconfig [context]`
+`/auto` `/ask`
 `/reload` `/daemonrestart` `/title <text>` `/help`.
 
 ### The super bar
@@ -291,7 +312,7 @@ time:
 | 3 | Model | `/model` `/provider` `/auto` `/ask` `/voice` |
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
 | 5 | View | `/panel` `/files` `/theme` |
-| 6 | Inspect | `/trace` `/stats` `/usage` `/logs` `/k8snodes` |
+| 6 | Inspect | `/trace` `/stats` `/usage` `/logs` `/kubenodes` `/kubeconfig` |
 | 7 | System | `/config` `/reload` `/keys` `/mcp` `/daemonrestart` `/help` |
 
 Once you have run a command, a section `Recent` stands in front of them with the last six run,
@@ -308,7 +329,7 @@ there is more that way. Nothing is lit until you move the mouse or press a key.
 
 **Letters jump**, wherever the command is, and the section showing follows the light. Letters
 that spell the start of a name narrow to it: `k`, `e` goes to `/keys` and `k`, `8` to
-`/k8snodes`. The same first letter again goes to the next command starting with it. Where no name
+`/kubenodes`. The same first letter again goes to the next command starting with it. Where no name
 starts with what you typed, the letters are looked for at the start of the words that say what
 each command takes and does: `t`, `o`, `k` finds the tokens of `/stats`, and `e`, `r`, `r` the
 errors of `/logs`. Letters typed more than a second apart start a new word.
@@ -349,7 +370,7 @@ providers and MCP servers you added. `u` and `U` undo changes not yet saved, `/`
 and `s` saves: the changes are written to `config.toml` as it stands then, and the daemon reads it
 at once. A `*` marks a change not yet saved, and esc with changes not saved asks again before it
 closes. Saving writes the file afresh, as `narsil setup` does, so comments of your own in it are
-not kept. The key bindings, `mouse` and `show_thinking` are read when the TUI starts, so they take
+not kept. The key bindings, `mouse`, `show_thinking` and `kube_context` are read when the TUI starts, so they take
 effect in the next one.
 
 `/vault` shows how the Obsidian vault is reached and why it is away when it is, looks for it again,

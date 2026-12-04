@@ -131,7 +131,8 @@ pub fn sections(keys: &KeyMap) -> Vec<Section> {
         Section {
             title: "Kubernetes",
             rows: vec![
-                Row::new("/k8snodes", "the cluster behind kubeconfig: how many nodes it has, the accelerators attached to them, and which are ready"),
+                Row::new("/kubenodes", "the cluster behind kubeconfig: how many nodes it has, the accelerators attached to them, and which are ready"),
+                Row::new("/kubeconfig [context]", "choose the context the cluster is read through: a kind cluster, then back; `auto` follows the kubeconfig"),
             ],
         },
         Section {

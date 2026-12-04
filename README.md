@@ -78,13 +78,14 @@ You can see what it did, what it is doing, and whose work each line is.
   the agent knows and what there is to do are files, not rows in a database you cannot read.
 - Under the plan, an activity meter shows the last hour of calls to the model, files, the shell,
   the vault and MCP servers, so you can tell at a glance what it has been busy with.
-- `/k8snodes` opens a window on the cluster behind kubeconfig — read with kube-rs, so no kubectl
+- `/kubenodes` opens a window on the cluster behind kubeconfig — read with kube-rs, so no kubectl
   needed. One node a box, each GPU in it a bar coloured by how busy it is (from DCGM, where the
   node runs it); open a node for its GPUs, warnings and pods, searched, sorted and grouped by
   owner, and a pod for its containers, events and logs. The same cluster sits as a strip in the
-  side panel, and a click pops it out:
+  side panel, and a click pops it out. `/kubeconfig` chooses the context it is all read through
+  (a kind cluster, then back) without touching the kubeconfig:
 
-<p align="center"><sub><code>/k8snodes</code>: the cluster behind kubeconfig, a node a box; the yellow one is not ready.</sub></p>
+<p align="center"><sub><code>/kubenodes</code>: the cluster behind kubeconfig, a node a box; the yellow one is not ready.</sub></p>
 
 [Observability](docs/observability.md) · [The terminal UI](docs/tui.md#kubernetes)
 

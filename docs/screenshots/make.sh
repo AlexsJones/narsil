@@ -90,7 +90,7 @@ $here/k8s-fake.sh 8899 & fake=$!
 mkdir -p $demo/home/.kube
 printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: shared-gpu\n  cluster:\n    server: http://127.0.0.1:8899\ncontexts:\n- name: shared-gpu\n  context:\n    cluster: shared-gpu\n    user: shared-gpu\ncurrent-context: shared-gpu\nusers:\n- name: shared-gpu\n  user: {}\n' > $demo/home/.kube/config
 sleep 0.5
-say "/k8snodes"; sleep 2; shot k8snodes 1.2
+say "/kubenodes"; sleep 2; shot kubenodes 1.2
 keys Enter; sleep 1.5; shot k8snode 1.2
 keys Escape; sleep 0.3
 rm -rf $demo/home/.kube

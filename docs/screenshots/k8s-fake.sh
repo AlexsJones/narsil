@@ -1,5 +1,5 @@
 #!/bin/bash
-# A stand-in Kubernetes API server, for the /k8snodes screenshot: it serves
+# A stand-in Kubernetes API server, for the /kubenodes screenshot: it serves
 # an imaginary GPU cluster over plain HTTP — its nodes, the pods on them, a
 # metrics server and each node's DCGM exporter — so the window has something
 # to read, in colour, without a cluster. `k8s-fake.sh <port>`.
