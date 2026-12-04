@@ -247,6 +247,8 @@ enum Bg {
     Done { label: String, result: Result<Value, String> },
     Voice(Result<String, String>),
     Models { result: Result<Value, String>, view: PickerView },
+    /// What the providers offer, asked for by the super bar to put on its strip.
+    QuickModels(Result<Value, String>),
     /// The vault at `root` has been looked at: `full` when its drive and server were too, for /vault.
     Vault { root: std::path::PathBuf, link: crate::obsidian::Link, full: bool, real: Option<std::path::PathBuf> },
     /// The daemon's answer about MCP servers, for /mcp: the servers as they now
@@ -320,6 +322,8 @@ struct App {
     stream_thinking: String,
     input: InputBox,
     scroll: usize,
+    /// How many lines the conversation came to at the last draw, and how wide they were laid.
+    drawn: (usize, usize),
     view_h: usize,
     /// The `[Copy]` tags on screen at the last draw: (row, first column, end column, text to copy).
     copy_hits: Vec<(u16, u16, u16, String)>,
@@ -336,6 +340,14 @@ struct App {
     /// The quick bar of slash commands, while it is up, and where it was last drawn.
     quick: Option<quick::Bar>,
     quick_at: Rect,
+    /// The sections on the bar's frame, where each was last drawn, for the mouse.
+    quick_tabs: Vec<(Rect, usize)>,
+    /// The commands run last, the latest first: the bar's first section.
+    quick_recent: Vec<usize>,
+    /// The models the providers offer, once the bar has asked for them.
+    quick_models: Option<Vec<String>>,
+    /// The theme that was in force before the bar began trying others on.
+    quick_theme: Option<String>,
     /// The tab on the input's frame that the bar slides out of, where it was last drawn.
     quick_tab: Rect,
     /// When the bar began to slide out, and how long it takes: nothing in a test.
@@ -1163,6 +1175,11 @@ impl App {
             k8s_strip_at: None,
             quick: None,
             quick_at: Rect::default(),
+            quick_tabs: Vec::new(),
+            quick_recent: Vec::new(),
+            quick_models: None,
+            quick_theme: None,
+            drawn: (0, 0),
             quick_tab: Rect::default(),
             quick_since: Instant::now(),
             quick_slide: quick::SLIDE,
@@ -2050,6 +2067,26 @@ impl App {
                 match result {
                     Ok(v) => self.show_picker(v, view),
                     Err(e) => self.error(format!("could not list models: {e}")),
+                }
+            }
+            Bg::QuickModels(result) => {
+                let models = match result {
+                    Ok(v) => {
+                        let all: Vec<ProviderModels> = serde_json::from_value(v["providers"].clone()).unwrap_or_default();
+                        all.iter().flat_map(|p| p.models.iter().map(move |m| format!("{}/{m}", p.name))).collect()
+                    }
+                    Err(e) => {
+                        self.flash(format!("could not list models: {e}"));
+                        Vec::new()
+                    }
+                };
+                let width = self.quick_at.width.max(1) as usize;
+                if let (Some(bar), Some(cmd)) = (&mut self.quick, quick::find("/model")) {
+                    bar.arrived(width, cmd, models.clone());
+                }
+                // Kept for the next time, unless nothing came: then it is asked again.
+                if !models.is_empty() {
+                    self.quick_models = Some(models);
                 }
             }
             Bg::Vault { root, link, full, real } => {
@@ -3259,6 +3296,7 @@ impl App {
             }
             id
         };
+        quick::ran(&mut self.quick_recent, cmd);
         match cmd {
             "/help" | "/?" => {
                 self.overlay = Overlay::Help(help::Help::new());
@@ -3393,6 +3431,8 @@ impl App {
                         self.cfg = cfg;
                     }
                     self.check_vault();
+                    // The providers may be other ones now: the bar asks again what they offer.
+                    self.quick_models = None;
                     self.flash("configuration reloaded");
                 }
                 Err(e) => self.error(format!("{e:#}")),
@@ -3578,13 +3618,14 @@ impl App {
 
     // ---- input ------------------------------------------------------------
 
-    /// Bring up the quick bar. Not over a window or a question that is waiting for its own keys.
+    /// Bring up the super bar. Not over a window or a question that is waiting for its own keys.
     fn open_quick(&mut self) {
         if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || self.quick.is_some() {
             return;
         }
-        self.quick = Some(quick::Bar::open());
+        self.quick = Some(quick::Bar::open(&self.quick_recent));
         self.quick_since = Instant::now();
+        self.tell_quick();
         self.dirty = true;
     }
 
@@ -3597,41 +3638,191 @@ impl App {
         if self.quick.take().is_some() {
             // The key may still be down: what it goes on repeating is not typing.
             self.slashes.closed(Instant::now());
+            // A theme only tried on goes back.
+            self.preview_theme();
             self.dirty = true;
         }
     }
 
-    /// Pick the command lit in the quick bar. One that takes something is put in the input,
-    /// to be told what and sent with enter as if typed by hand; one that takes nothing runs.
-    async fn pick_quick(&mut self) {
-        let Some(index) = self.quick.as_ref().and_then(|bar| bar.sel) else { return };
-        self.close_quick();
-        let cmd = &complete::COMMANDS[index];
-        match quick::fills(cmd) {
-            Some(start) => self.input.set(start),
-            None => self.command(cmd.name).await,
+    /// Tell the bar which commands do not apply as things stand and why, and what state the
+    /// others are in, for the line under its strip.
+    fn tell_quick(&mut self) {
+        if self.quick.is_none() {
+            return;
+        }
+        let mut off: Vec<(&str, &str)> = Vec::new();
+        let running = self.run_state == "running";
+        let goal = self.goal.as_ref().map(|g| g.status.as_str()).unwrap_or_default();
+        match &self.session {
+            None => off.extend(["/continue", "/compact", "/title", "/pause"].map(|name| (name, "no session yet"))),
+            Some(_) => {
+                if !running && goal != "active" {
+                    off.push(("/pause", "nothing is running"));
+                }
+                if running && !matches!(goal, "paused" | "blocked") {
+                    off.push(("/continue", "already working"));
+                }
+            }
+        }
+        if !self.session.as_ref().is_some_and(|s| s.parent_id.is_some()) {
+            off.push(("/back", "only inside a subagent"));
+        }
+        let mode = match &self.session {
+            Some(s) => s.perm_mode.clone(),
+            None => self.pending_mode.clone().unwrap_or_else(|| self.cfg.permissions.mode.clone()),
+        };
+        let model = self.model_in_use();
+        let mut state: Vec<(&str, String)> = vec![
+            ("/model", format!("now {model}")),
+            ("/provider", format!("now {}", model.split('/').next().unwrap_or_default())),
+            ("/theme", format!("now {}", theme::current())),
+            ("/panel", if self.panel_hidden { "hidden now" } else { "showing now" }.to_string()),
+            ("/files", if self.files_visible { "showing now" } else { "hidden now" }.to_string()),
+            ("/cd", format!("now in {}", self.short_cwd(40))),
+            (if mode == "auto" { "/auto" } else { "/ask" }, "on now".to_string()),
+            ("/vault", match self.vault {
+                Some((true, _)) => "connected",
+                Some((false, _)) => "out of reach",
+                None => "none set",
+            }
+            .to_string()),
+        ];
+        if self.recorder.is_some() {
+            state.push(("/voice", "recording now".to_string()));
+        } else if self.transcribing {
+            state.push(("/voice", "writing down what was said".to_string()));
+        }
+        if let Some(s) = self.session.as_ref().filter(|s| !s.title.is_empty()) {
+            state.push(("/title", format!("now {}", first_line(&s.title, 40))));
+        }
+        let off = off.into_iter().filter_map(|(name, why)| Some((quick::find(name)?, why.to_string()))).collect();
+        let state = state.into_iter().filter_map(|(name, what)| Some((quick::find(name)?, what))).collect();
+        if let Some(bar) = &mut self.quick {
+            bar.told(off, state);
         }
     }
 
-    /// What the mouse and the keys do while the quick bar is up. True when the bar took the
+    /// While the bar shows the themes, the one lit is tried on; when it stops showing them
+    /// the one that was in force comes back, unless another was picked and kept meanwhile.
+    fn preview_theme(&mut self) {
+        let trying = self
+            .quick
+            .as_ref()
+            .and_then(|bar| bar.choosing())
+            .filter(|(cmd, _)| complete::COMMANDS[*cmd].name == "/theme")
+            .map(|(_, name)| name.map(str::to_string));
+        let want = match trying {
+            Some(name) => {
+                let before = self.quick_theme.get_or_insert_with(|| theme::current().to_string()).clone();
+                name.unwrap_or(before)
+            }
+            None => match self.quick_theme.take() {
+                Some(before) => before,
+                None => return,
+            },
+        };
+        if theme::current() != want {
+            theme::set(&want);
+            self.dirty = true;
+        }
+    }
+
+    /// Put the choices of command `cmd` on the bar's strip: the themes, the providers, the
+    /// models (asked for the first time, and kept), what /logs can open on.
+    fn quick_choices(&mut self, cmd: usize) {
+        let width = self.quick_at.width.max(1) as usize;
+        let in_use = self.model_in_use();
+        let (items, current, waiting): (Vec<String>, Option<String>, bool) = match complete::COMMANDS[cmd].name {
+            "/theme" => (theme::names().into_iter().map(str::to_string).collect(), Some(theme::current().to_string()), false),
+            "/logs" => (vec!["errors".into(), "warnings".into()], None, false),
+            "/provider" => (self.cfg.providers.keys().cloned().collect(), in_use.split('/').next().map(str::to_string), false),
+            "/model" => match &self.quick_models {
+                Some(models) => (models.clone(), Some(in_use), false),
+                None => {
+                    let tx = self.bg_tx.clone();
+                    let conn = self.conn.clone();
+                    tokio::spawn(async move {
+                        let result = conn.call(Command::Models).await.map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Bg::QuickModels(result));
+                    });
+                    (Vec::new(), Some(in_use), true)
+                }
+            },
+            _ => return,
+        };
+        if let Some(bar) = &mut self.quick {
+            bar.choose(width, cmd, items, current, waiting);
+        }
+    }
+
+    /// Pick what is lit in the bar. A command with choices of its own puts them on the strip;
+    /// one that takes something is put in the input, to be told what and sent with enter as
+    /// if typed by hand; one that takes nothing, and a choice, runs.
+    async fn pick_quick(&mut self) {
+        let Some(bar) = &self.quick else { return };
+        match bar.picked() {
+            quick::Pick::Nothing => {}
+            quick::Pick::Choices(cmd) => self.quick_choices(cmd),
+            quick::Pick::Fill(start) => {
+                self.close_quick();
+                self.input.set(start);
+            }
+            quick::Pick::Run(line) => {
+                self.close_quick();
+                self.command(&line).await;
+            }
+        }
+    }
+
+    /// What the mouse and the keys do while the bar is up. True when the bar took the
     /// event; anything it does not know closes it and goes on to where it would have gone.
     async fn quick_event(&mut self, ev: &TermEvent) -> bool {
+        if self.quick.is_none() {
+            return false;
+        }
+        self.tell_quick();
+        let took = self.quick_does(ev).await;
+        self.preview_theme();
+        took
+    }
+
+    async fn quick_does(&mut self, ev: &TermEvent) -> bool {
         let width = self.quick_at.width.max(1) as usize;
         let Some(bar) = &mut self.quick else { return false };
         match ev {
             TermEvent::Mouse(m) => {
+                let at = Position { x: m.column, y: m.row };
                 let col = m.column.saturating_sub(self.quick_at.x) as usize;
+                let tab = self.quick_tabs.iter().find(|(r, _)| r.contains(at)).map(|(_, g)| *g);
+                // The drawer whole: its frame as well as what is inside it.
+                let inner = self.quick_at;
+                let drawer = Rect { x: inner.x.saturating_sub(1), y: inner.y.saturating_sub(1), width: inner.width + 2, height: inner.height + 1 };
                 match m.kind {
                     MouseEventKind::Moved | MouseEventKind::Drag(_) => {
-                        let was = bar.sel;
-                        bar.point(width, col);
-                        self.dirty |= bar.sel != was;
+                        let was = bar.mark();
+                        match tab {
+                            // Over a section's name on the frame, that section shows.
+                            Some(g) if g != was.0 => bar.show_section(width, g),
+                            Some(_) => {}
+                            None => {
+                                bar.point(width, col);
+                            }
+                        }
+                        self.dirty |= bar.mark() != was;
                     }
-                    // A click on the bar runs what is under it; a click anywhere else puts the bar away.
-                    MouseEventKind::Down(MouseButton::Left) if self.quick_at.contains(Position { x: m.column, y: m.row }) => {
-                        bar.point(width, col);
-                        self.pick_quick().await;
+                    MouseEventKind::Down(MouseButton::Left) if tab.is_some() => {
+                        bar.show_section(width, tab.unwrap_or_default());
+                        self.dirty = true;
                     }
+                    // A click on the strip picks what is under it; on the rest of the drawer
+                    // it does nothing, and anywhere else it puts the bar away.
+                    MouseEventKind::Down(MouseButton::Left) if inner.contains(at) => {
+                        if bar.point(width, col) {
+                            self.pick_quick().await;
+                        }
+                        self.dirty = true;
+                    }
+                    MouseEventKind::Down(_) if drawer.contains(at) => {}
                     MouseEventKind::Down(_) => self.close_quick(),
                     MouseEventKind::Up(_) => {}
                     // The wheel still scrolls the conversation behind it.
@@ -3643,12 +3834,30 @@ impl App {
                 match key.code {
                     KeyCode::Left => bar.step(width, false),
                     KeyCode::Right => bar.step(width, true),
-                    KeyCode::Enter if bar.sel.is_some() => self.pick_quick().await,
-                    KeyCode::Esc => self.close_quick(),
+                    // Up and down go from section to section; from a command's choices, back
+                    // to the commands.
+                    KeyCode::Up | KeyCode::BackTab => {
+                        if !bar.back(width) {
+                            bar.turn(width, false);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        if !bar.back(width) {
+                            bar.turn(width, true);
+                        }
+                    }
+                    KeyCode::Enter if bar.sel().is_some() => self.pick_quick().await,
+                    KeyCode::Esc => {
+                        if !bar.back(width) {
+                            self.close_quick();
+                        }
+                    }
+                    KeyCode::Backspace if bar.choosing().is_some() => {
+                        bar.back(width);
+                    }
                     // The key is still down, and still repeating.
                     KeyCode::Char('/') => return true,
-                    // A letter jumps to the commands that start with it, and letters and digits
-                    // that spell a name on narrow to it.
+                    // A letter jumps to what it spells or finds, and a digit to its section.
                     KeyCode::Char(c)
                         if c.is_ascii_alphanumeric()
                             && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -5007,6 +5216,7 @@ impl App {
         let colour = Color::Magenta;
         let badge = Style::new().fg(Color::Black).bg(colour).add_modifier(Modifier::BOLD);
         // The tab, where the input's frame has room for it beside its own title.
+        self.tell_quick();
         let label = if self.quick.is_some() { quick::TAB_ACTIVE } else { quick::TAB_IDLE };
         let tab_w = label.chars().count() as u16;
         self.quick_tab = Rect::default();
@@ -5023,28 +5233,56 @@ impl App {
         let out = quick::slid(self.quick_since.elapsed(), self.quick_slide);
         let x = from - ((from - input.x) as f64 * out).round() as u16;
         let area = Rect { x, y: input.y - 3, width: input.x + input.width - x, height: 3 };
-        let keys = if self.cfg.tui.mouse { " click or enter picks · letters jump · ←/→ · esc " } else { " enter picks · letters jump · ←/→ · esc " };
+        let border = Style::new().fg(colour);
+        // The sections stand on the frame after the badge, the one showing lit.
+        let named = (area.width as usize).saturating_sub(2 + 10 + 6);
+        let mut title = vec![Span::styled(" ◆ SUPER ", badge), Span::styled("─", border)];
+        let mut tabs = Vec::new();
+        let mut x = area.x + 1 + 10;
+        for (text, section, showing) in bar.tabs(named) {
+            let w = text.chars().count() as u16;
+            tabs.push((Rect { x, y: area.y, width: w, height: 1 }, section));
+            title.push(Span::styled(text, if showing { badge } else { border }));
+            x += w;
+        }
         let mut block = UiBlock::new()
             .borders(ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::LEFT | ratatui::widgets::Borders::RIGHT)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::new().fg(colour))
-            .title(Span::styled(" ◆ SUPER ", badge));
-        // What the keys do, on the frame, where there is room beside the badge.
-        if area.width as usize >= keys.chars().count() + 16 {
-            block = block.title(Line::styled(keys, Style::new().fg(Color::DarkGray)).right_aligned());
+            .border_style(border)
+            .title(Line::from(title));
+        if area.width >= 24 {
+            block = block.title(Line::styled(" esc ", Style::new().fg(Color::DarkGray)).right_aligned());
         }
         let inner = block.inner(area);
         self.quick_at = inner;
+        self.quick_tabs = tabs;
         let width = inner.width as usize;
         let lit = Style::new().fg(Color::Black).bg(colour).add_modifier(Modifier::BOLD);
-        let strip: Vec<Span> = bar.pieces(width).into_iter().map(|(text, on)| if on { Span::styled(text, lit) } else { Span::raw(text) }).collect();
+        let dim = Style::new().fg(Color::DarkGray);
+        let strip: Vec<Span> = bar
+            .pieces(width)
+            .into_iter()
+            .map(|(text, look)| match look {
+                quick::Look::Plain => Span::raw(text),
+                quick::Look::Lit => Span::styled(text, lit),
+                quick::Look::Off => Span::styled(text, dim),
+                quick::Look::LitOff => Span::styled(text, Style::new().fg(Color::Black).bg(Color::DarkGray)),
+            })
+            .collect();
         // With the mouse off there is nothing to move across it.
         let idle = if self.cfg.tui.mouse { "move the mouse across, or type a letter" } else { "type a letter, or ←/→" };
-        let about = bar.about().unwrap_or_else(|| idle.to_string());
-        let under = Line::styled(format!(" {}", first_line(&about, width.saturating_sub(2))), Style::new().fg(colour));
+        let about = format!(" {}", first_line(&bar.about().unwrap_or_else(|| idle.to_string()), width.saturating_sub(2)));
+        // What the keys do, at the end of the line, where what is said leaves room for it.
+        let keys = bar.keys_hint();
+        let gap = width.saturating_sub(about.chars().count() + keys.chars().count() + 1);
+        let mut under = vec![Span::styled(about, border)];
+        if gap >= 3 {
+            under.push(Span::raw(" ".repeat(gap)));
+            under.push(Span::styled(keys, dim));
+        }
         let (left, right) = bar.more(width);
         f.render_widget(Clear, area);
-        f.render_widget(Paragraph::new(vec![Line::from(strip), under]).block(block), area);
+        f.render_widget(Paragraph::new(vec![Line::from(strip), Line::from(under)]).block(block), area);
         // Where the strip runs on out of sight, the frame beside it says so.
         if left && area.width > 2 {
             f.render_widget(Paragraph::new("‹").style(badge), Rect { x: area.x, y: inner.y, width: 1, height: 1 });
@@ -5154,6 +5392,12 @@ impl App {
         if all.is_empty() {
             all = self.welcome(width);
         }
+        // Scrolled back, the page being read holds still: what is written meanwhile at the end
+        // puts the end further off, and does not move what is on screen.
+        if self.scroll > 0 && self.drawn.1 == width {
+            self.scroll = (self.scroll + all.len()).saturating_sub(self.drawn.0).max(1);
+        }
+        self.drawn = (all.len(), width);
         let max_scroll = all.len().saturating_sub(height);
         if let (Some(_), Some((_, first, _))) = (jump, target) {
             // Put the target near the top of the view, with a line of context above it.
@@ -6093,7 +6337,7 @@ mod tests {
         assert!(app.quick.is_none() && app.input.is_empty(), "enter with nothing lit runs nothing");
         app.open_quick();
         app.on_term(mouse(MouseEventKind::Moved, 59, 3)).await;
-        assert!(about(&app).unwrap().starts_with("/quit "), "any row: only left and right count");
+        assert!(about(&app).unwrap().starts_with("/back "), "any row: only left and right count");
         // A click on the bar picks: a command that has to be told something waits in the input.
         app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), 0, 10)).await;
         assert!(app.quick.is_none());
@@ -6152,9 +6396,9 @@ mod tests {
         // Other typing puts it away and is typed.
         app.input.clear();
         app.open_quick();
-        app.on_term(key(KeyCode::Char('1'))).await;
+        app.on_term(key(KeyCode::Char('-'))).await;
         assert!(app.quick.is_none());
-        assert_eq!(app.input.text, "1");
+        assert_eq!(app.input.text, "-");
 
         // Not over a window that has the keys.
         app.input.clear();
@@ -6242,14 +6486,17 @@ mod tests {
         let drawn = rows(&term);
         assert!(drawn[input].ends_with("◆ SUPER ─┐"), "{:?}", drawn[input]);
         assert!(drawn[input - 3].starts_with("╭ ◆ SUPER ") && drawn[input - 3].ends_with("esc ╮"), "{:?}", drawn[input - 3]);
+        assert!(drawn[input - 3].contains("─ 1 Goal  2 Session  3 Model  4 Memory  5 View  6 Inspect  7 System ─"), "{:?}", drawn[input - 3]);
         assert!(drawn[input - 2].starts_with("│ /goal  /goals  /continue "), "{:?}", drawn[input - 2]);
-        assert!(drawn[input - 2].ends_with('›'), "more to the right, said on the frame: {:?}", drawn[input - 2]);
+        assert!(drawn[input - 2].ends_with('│'), "the section fits: nothing is out of sight: {:?}", drawn[input - 2]);
+        assert!(drawn[input - 1].contains("↑↓ sections · ←→ commands"), "{:?}", drawn[input - 1]);
         assert!(drawn[input - 1].starts_with("│ move the mouse across, or type a letter"), "{:?}", drawn[input - 1]);
         assert_eq!(app.quick_at, Rect::new(1, input as u16 - 2, 88, 2), "the mouse is read inside the frame");
 
         // The lit command is the one drawn lit, and said in full underneath.
         let width = app.quick_at.width as usize;
         app.quick.as_mut().unwrap().jump(width, 'k', Instant::now());
+        app.quick.as_mut().unwrap().jump(width, 'e', Instant::now());
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
         let at = col(&drawn[input - 2], "/keys");
@@ -6257,17 +6504,39 @@ mod tests {
         assert_eq!(buf[(at, input as u16 - 2)].bg, Color::Magenta);
         assert_ne!(buf[(at - 2, input as u16 - 2)].bg, Color::Magenta);
         assert!(drawn[input - 1].starts_with("│ /keys · the key bindings in force"));
-        // k, 8 spells on to /k8snodes, which was out of sight to the right: the strip slides to it.
-        app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE))).await;
+        // The section the lit command is in is the one showing, and lit on the frame.
+        assert!(drawn[input - 2].starts_with("│ /config  /reload  /keys "), "{:?}", drawn[input - 2]);
+        assert_eq!(buf[(col(&drawn[input - 3], "System"), input as u16 - 3)].bg, Color::Magenta);
+        assert_ne!(buf[(col(&drawn[input - 3], "Goal"), input as u16 - 3)].bg, Color::Magenta);
+        // k, 8 spells on to /k8snodes, in another section: the strip shows that one.
+        app.close_quick();
+        app.open_quick();
+        for c in ['k', '8'] {
+            app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))).await;
+        }
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
-        assert!(drawn[input - 2].contains(" /k8snodes ") && drawn[input - 2].starts_with('‹'), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 2].contains(" /k8snodes "), "{:?}", drawn[input - 2]);
         assert!(drawn[input - 1].starts_with("│ /k8snodes · "));
         assert!(app.input.is_empty(), "the 8 was not typed");
+        // A click on a section's name on the frame shows it; the mouse over one does too.
+        let mouse = |kind, column, row| TermEvent::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        let frame = input as u16 - 3;
+        app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), col(&drawn[frame as usize], "Session"), frame)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert!(drawn[input - 2].starts_with("│ /new  /clear  /sessions "), "{:?}", drawn[input - 2]);
+        app.on_term(mouse(MouseEventKind::Moved, col(&drawn[frame as usize], "View") + 1, frame)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert!(drawn[input - 2].starts_with("│ /panel  /files  /theme▾ "), "{:?}", drawn[input - 2]);
+        // A click on the frame beside the names does nothing, and does not put the bar away.
+        app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), 80, frame)).await;
+        assert!(app.quick.is_some());
 
         // With the mouse off it does not speak of one.
         app.cfg.tui.mouse = false;
-        app.quick = Some(quick::Bar::open());
+        app.quick = Some(quick::Bar::open(&[]));
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
         assert!(!drawn[input - 3..input].iter().any(|r| r.contains("mouse") || r.contains("click")), "{:?}", &drawn[input - 3..input]);
@@ -6298,6 +6567,157 @@ mod tests {
         let drawn = rows(&term);
         assert_eq!(app.quick_tab, Rect::default());
         assert!(drawn.iter().any(|r| r.starts_with("╭ ◆ SUPER ")) && !drawn.iter().any(|r| r.contains("hold /")));
+        // There a section does not fit: the frame says there is more of it to the right, and
+        // names only the section showing.
+        let strip = drawn.iter().find(|r| r.starts_with("│ /goal ")).unwrap();
+        assert!(strip.ends_with('›'), "{strip:?}");
+        let frame = drawn.iter().find(|r| r.starts_with("╭ ◆ SUPER ")).unwrap();
+        assert!(frame.contains(" Goal ") && !frame.contains("Session"), "{frame:?}");
+    }
+
+    #[tokio::test]
+    async fn the_super_bar_goes_by_sections_and_offers_choices() {
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let about = |app: &App| app.quick.as_ref().unwrap().about().unwrap_or_default();
+        let mut app = app(Vec::new(), Vec::new());
+        app.quick_at = Rect::new(0, 10, 80, 2);
+
+        // Down goes to the next section and up comes back; tab and a digit go the same way.
+        app.open_quick();
+        app.on_term(key(KeyCode::Down)).await;
+        assert!(about(&app).starts_with("/new "), "{}", about(&app));
+        app.on_term(key(KeyCode::Tab)).await;
+        assert!(about(&app).starts_with("/model "), "{}", about(&app));
+        app.on_term(key(KeyCode::Up)).await;
+        app.on_term(key(KeyCode::BackTab)).await;
+        assert!(about(&app).starts_with("/goal "), "{}", about(&app));
+        assert!(app.input.is_empty() && app.quick.is_some(), "none of it was typed, or moved anything else");
+        app.on_term(key(KeyCode::Char('3'))).await;
+        // What a command would change is said as it stands now.
+        assert!(about(&app).contains(&format!(" · now {} · enter for the choices", app.model_in_use())), "{}", about(&app));
+        app.on_term(key(KeyCode::Right)).await;
+        app.on_term(key(KeyCode::Right)).await;
+        app.on_term(key(KeyCode::Right)).await;
+        assert_eq!(about(&app), "/ask · ask before running tools · on now");
+        // With no session there is nothing to continue: it says so, is passed over, and enter
+        // on it does nothing.
+        app.on_term(key(KeyCode::Char('1'))).await;
+        app.on_term(key(KeyCode::Right)).await;
+        app.on_term(key(KeyCode::Right)).await;
+        assert!(about(&app).starts_with("/budget "), "/continue and /pause are passed over: {}", about(&app));
+        for c in "con".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        assert!(about(&app).ends_with(" · not now: no session yet"), "{}", about(&app));
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_some() && app.input.is_empty());
+
+        // Enter on a command with choices puts them on the strip; a choice runs the command with it.
+        for c in "lo".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_some() && app.logs.is_none());
+        assert_eq!(about(&app), "/logs [errors] · the log, filtered, in a window");
+        app.on_term(key(KeyCode::Right)).await;
+        assert_eq!(about(&app), "/logs errors");
+        // Esc there goes back to the commands, and the bar stays; enter comes back in.
+        app.on_term(key(KeyCode::Esc)).await;
+        assert!(app.quick.is_some() && about(&app).starts_with("/logs [errors] · "));
+        app.on_term(key(KeyCode::Enter)).await;
+        app.on_term(key(KeyCode::Char('e'))).await;
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none() && app.input.is_empty());
+        assert!(app.logs.as_ref().is_some_and(|l| l.min == 3), "/logs errors ran");
+        app.overlay = Overlay::None;
+        app.logs = None;
+
+        // The command itself, first among its choices, waits in the input to be told by hand.
+        app.open_quick();
+        assert!(app.quick.as_ref().unwrap().tabs(200)[0].0.contains("Recent"), "what was run last now comes first");
+        app.on_term(key(KeyCode::Right)).await;
+        assert!(about(&app).starts_with("/logs "));
+        app.on_term(key(KeyCode::Enter)).await;
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "/logs ");
+        app.input.clear();
+
+        // The providers come from the configuration; the models have to be asked for.
+        app.cfg.providers.insert("local".into(), Default::default());
+        app.open_quick();
+        for c in "pr".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        app.on_term(key(KeyCode::Enter)).await;
+        app.on_term(key(KeyCode::Char('l'))).await;
+        assert_eq!(about(&app), "/provider local");
+        app.on_term(key(KeyCode::Down)).await;
+        assert!(about(&app).starts_with("/provider [name]"), "down goes back to the commands too");
+        app.on_term(key(KeyCode::Left)).await;
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(about(&app).ends_with("asking for the choices…"), "{}", about(&app));
+        // They come: the one in use is lit, they are kept for the next time, and one picked
+        // is the model from then on.
+        let offered = serde_json::json!({ "providers": [{ "name": "local", "kind": "", "base_url": "", "error": "", "models": ["small", "large"] }] });
+        app.on_background(Bg::QuickModels(Ok(offered))).await;
+        assert_eq!(app.quick_models.as_deref(), Some(&["local/small".to_string(), "local/large".to_string()][..]));
+        for c in "la".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        assert_eq!(about(&app), "/model local/large");
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none());
+        assert_eq!(app.model_in_use(), "local/large");
+    }
+
+    #[test]
+    fn scrolled_back_the_page_holds_still_while_more_is_written() {
+        let mut app = app(Vec::new(), Vec::new());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
+        // The lines of the conversation on screen, without what is drawn beside or over them.
+        let page = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
+            let buf = term.backend().buffer();
+            let rows = (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>());
+            rows.filter(|r| r.trim_start().starts_with("line ")).map(|r| r.split_whitespace().take(2).collect::<Vec<_>>().join(" ")).collect()
+        };
+        let lines = |n: usize| (0..n).map(|i| format!("line {i}\n\n")).collect::<String>();
+        app.stream = lines(60);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert_eq!(page(&term).last().map(String::as_str), Some("line 59"), "at the end, the end shows");
+        // At the end it goes on following what is written.
+        app.stream = lines(70);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert_eq!(page(&term).last().map(String::as_str), Some("line 69"));
+
+        // Scrolled back to read, the page stays where it is however much more comes.
+        app.scroll_by(21);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let reading = page(&term);
+        let back = app.scroll;
+        assert!(!reading.contains(&"line 69".to_string()));
+        for n in [71, 90, 200] {
+            app.stream = lines(n);
+            term.draw(|f| app.draw(f, f.area())).unwrap();
+            assert_eq!(page(&term), reading, "with {n} lines written");
+        }
+        assert_eq!(app.scroll, back + 2 * 130, "and the end is that much further off");
+        // Scrolling still moves it, by as much as was asked.
+        app.scroll_by(-2);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert_ne!(page(&term), reading);
+        app.scroll_by(2);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert_eq!(page(&term), reading);
+        // What is written getting shorter (a line taken back) does not let go of the page either.
+        app.stream = lines(199);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert_eq!(page(&term), reading);
+        // Back at the end, it follows again.
+        app.scroll = 0;
+        app.stream = lines(210);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert_eq!(page(&term).last().map(String::as_str), Some("line 209"));
     }
 
     #[test]

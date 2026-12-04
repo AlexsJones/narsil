@@ -27,6 +27,10 @@ Every key in this table can be changed: see [Changing the keys](#changing-the-ke
 | f2 | voice input | `voice` |
 | ctrl+d | quit; the daemon and any running work continue | `quit` |
 
+Scrolled back to read, the page holds still while the agent goes on writing: what arrives is added
+out of sight below, and the mark at the foot (`↓ 40 more`) counts how far off the end now is.
+Scroll back down to the end and the conversation follows it again.
+
 Fixed, for typing: enter sends (while the agent works, the message is queued for its next step);
 alt+enter or ctrl+j is a new line; up and down walk through what you sent before; ctrl+a, ctrl+e,
 ctrl+w, ctrl+u and ctrl+k edit the line as a shell does; ctrl+c clears the input, then interrupts,
@@ -273,23 +277,64 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 
 ### The super bar
 
-Every command, one key away. A small tab on the right of the input's frame, `◆ super · hold /`, is
+Every command, a few keys away. A small tab on the right of the input's frame, `◆ super · hold /`, is
 always there to say so. Hold `/` down in an empty input (or click the tab) and the bar slides out
 of it: a drawer standing on the input, with the commands in a strip.
 
-Run the mouse left and right: the command under the pointer lights up, with what it does on the
-line below. A strip too long for the window slides under the pointer so that one pass crosses all
-of them, and a `›` or `‹` on the frame says there is more that way. From the keyboard, the left
-and right arrows move the light, and letters jump: `k`, `e` goes to `/keys` and `k`, `8` to
-`/k8snodes`, the same first letter again goes to the next command starting with it, and a letter
-no command starts with goes to the nearest that one does. Letters typed more than a second apart
-start a new word. Nothing is lit until you move the mouse or press a key.
+The commands stand in sections, named on the drawer's frame, and the strip shows one section at a
+time:
 
-A click or enter picks the lit command. One that takes something, whether it must (`/goal`) or
-may (`/memory`, `/model`), is put in the input with a space after it: type what it is to be told,
-or nothing, and press enter, as if you had typed the command by hand. One that takes nothing
-(`/trace`, `/panel`) runs at once. Esc, a click elsewhere, or typing anything else puts the bar
-away.
+| | Section | Commands |
+|---|---|---|
+| 1 | Goal | `/goal` `/goals` `/continue` `/pause` `/budget` `/cleargoal` `/agents` `/back` |
+| 2 | Session | `/new` `/clear` `/sessions` `/resume` `/title` `/cd` `/compact` `/quit` |
+| 3 | Model | `/model` `/provider` `/auto` `/ask` `/voice` |
+| 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
+| 5 | View | `/panel` `/files` `/theme` |
+| 6 | Inspect | `/trace` `/stats` `/usage` `/logs` `/k8snodes` |
+| 7 | System | `/config` `/reload` `/keys` `/mcp` `/daemonrestart` `/help` |
+
+Once you have run a command, a section `Recent` stands in front of them with the last six run,
+the latest first, and the bar opens on it. It is section 0; the others keep their numbers.
+
+**Getting about.** Up and down (or shift+tab and tab) go from section to section, round at the
+ends, and each section remembers where the light was left in it. Left and right move the light
+from command to command, and at the end of a section go on into the next, so holding right still
+crosses every command. A digit goes straight to the section it numbers. With the mouse, run the
+pointer across the strip and the command under it lights up; over a section's name on the frame,
+that section shows, and a click on the name does the same. A section too long for a narrow window
+slides under the pointer so that one pass crosses all of it, and a `›` or `‹` on the frame says
+there is more that way. Nothing is lit until you move the mouse or press a key.
+
+**Letters jump**, wherever the command is, and the section showing follows the light. Letters
+that spell the start of a name narrow to it: `k`, `e` goes to `/keys` and `k`, `8` to
+`/k8snodes`. The same first letter again goes to the next command starting with it. Where no name
+starts with what you typed, the letters are looked for at the start of the words that say what
+each command takes and does: `t`, `o`, `k` finds the tokens of `/stats`, and `e`, `r`, `r` the
+errors of `/logs`. Letters typed more than a second apart start a new word.
+
+**The line under the strip** says what the lit command does and how things stand now: the model
+and theme in use, whether the panel and the file explorer are showing, which of `/auto` and
+`/ask` is on, where the session is working. A command that does not apply as things stand is
+dimmed, the arrows pass over it, and the line says why: `/back` outside a subagent, `/pause`
+with nothing running, `/continue` while it is already working, and what needs a session before
+there is one.
+
+**Picking.** A click or enter picks the lit command. One that takes nothing (`/trace`, `/panel`)
+runs at once. One that takes something, whether it must (`/goal`) or may (`/memory`), is put in
+the input with a space after it: type what it is to be told, or nothing, and press enter, as if
+you had typed the command by hand.
+
+**Choices.** A command marked `▾` has choices the bar offers itself: `/theme` the themes,
+`/model` every model the providers offer, `/provider` the providers, `/logs` errors or warnings.
+Enter on one swaps the strip for its choices, with the one in use lit. Left, right, letters and
+the mouse move among them as among commands, and enter or a click runs the command with the
+choice lit. A theme is tried on as the light passes over it, and the one you had comes back if
+you leave without picking. The command itself stands first on the strip: picked, it waits in the
+input as before, for a filter or a name typed by hand. The models are asked for the first time
+they are wanted and kept until `/reload`. Esc, backspace, up or down goes back to the commands.
+
+Esc, a click elsewhere, or typing anything else puts the bar away.
 
 The bar stays up once the key is let go, so there is no need to keep holding it; and if the key
 is still down when the bar closes, what it goes on repeating is not typed anywhere. A `/` typed
