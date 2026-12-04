@@ -77,7 +77,11 @@ const RECENT: &str = "Recent";
 pub const RECENT_KEPT: usize = 6;
 
 /// The commands whose choices the bar offers itself: enter on one swaps the strip for them.
-const CHOOSERS: &[&str] = &["/theme", "/model", "/provider", "/logs", "/kubeconfig"];
+const CHOOSERS: &[&str] = &["/theme", "/model", "/provider", "/logs"];
+
+/// The commands that, run with nothing after them, open a window to choose in: picked on
+/// the bar they run so, instead of waiting in the input to be told what they could take.
+const WINDOWS: &[&str] = &["/kubeconfig"];
 
 /// Where a command is in `COMMANDS`, by its name.
 pub fn find(name: &str) -> Option<usize> {
@@ -551,6 +555,8 @@ impl Bar {
             Pick::Nothing
         } else if offers(i) {
             Pick::Choices(i)
+        } else if WINDOWS.contains(&COMMANDS[i].name) {
+            Pick::Run(COMMANDS[i].name.to_string())
         } else {
             fills(&COMMANDS[i]).map_or_else(|| Pick::Run(COMMANDS[i].name.to_string()), Pick::Fill)
         }

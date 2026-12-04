@@ -1429,15 +1429,6 @@ impl App {
         self.kube_at = (Rect { y: inner.y + 1, height: room as u16, ..inner }, offset);
     }
 
-    /// The contexts /kubeconfig offers: `auto`, then every one there is.
-    fn kube_choices(&self) -> Vec<String> {
-        #[cfg_attr(not(feature = "k8s"), allow(unused_mut))]
-        let mut items = vec![crate::k8s::AUTO.to_string()];
-        #[cfg(feature = "k8s")]
-        items.extend(crate::k8s::contexts().into_iter().filter(|c| c != crate::k8s::AUTO));
-        items
-    }
-
     /// Close the /kubenodes window; its view goes back to the strip, if the
     /// strip is wanted.
     fn close_k8s(&mut self) {
@@ -3862,7 +3853,6 @@ impl App {
         let (items, current, waiting): (Vec<String>, Option<String>, bool) = match complete::COMMANDS[cmd].name {
             "/theme" => (theme::names().into_iter().map(str::to_string).collect(), Some(theme::current().to_string()), false),
             "/logs" => (vec!["errors".into(), "warnings".into()], None, false),
-            "/kubeconfig" => (self.kube_choices(), Some(crate::k8s::label(crate::k8s::chosen().as_ref())), false),
             "/provider" => (self.cfg.providers.keys().cloned().collect(), in_use.split('/').next().map(str::to_string), false),
             "/model" => match &self.quick_models {
                 Some(models) => (models.clone(), Some(in_use), false),
@@ -6794,11 +6784,15 @@ mod tests {
         app.flash = None;
         app.on_term(key(KeyCode::Esc)).await;
         assert!(matches!(app.overlay, Overlay::None) && app.flash.is_none());
-        // On the super bar the same contexts are a command's choices.
+        // Picked on the super bar it opens the same window: the bar goes, the window comes.
         app.open_quick();
-        app.quick_choices(quick::find("/kubeconfig").unwrap());
-        assert_eq!(app.quick.as_ref().unwrap().picked(), quick::Pick::Run("/kubeconfig auto".into()));
-        app.close_quick();
+        for c in "kubec".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        assert_eq!(app.quick.as_ref().unwrap().picked(), quick::Pick::Run("/kubeconfig".into()));
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none() && matches!(app.overlay, Overlay::Kube { .. }));
+        app.overlay = Overlay::None;
         // A context that is not there is said, and nothing changes.
         app.command("/kubeconfig no-such-context-anywhere").await;
         assert!(app.flash.as_ref().is_some_and(|(text, _)| text.contains("no context \"no-such-context-anywhere\"")), "{:?}", app.flash);

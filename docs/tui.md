@@ -272,8 +272,8 @@ cluster through. On its own it opens a window listing the contexts, each with th
 the cluster it leads to and the kubeconfig file it is in, the one in force marked `●`: up and
 down move, enter (or a click on the row the cursor is on) chooses, esc closes. Pick a kind
 cluster, look at its nodes with `/kubenodes`, and pick another to go back.
-`/kubeconfig <context>` chooses one by name, and on the super bar enter on `/kubeconfig` puts
-the same contexts on the strip.
+`/kubeconfig <context>` chooses one by name, and picking `/kubeconfig` on the super bar opens
+the same window.
 
 - The contexts of the kubeconfig kubectl would read (`KUBECONFIG`, or `~/.kube/config`) are offered
   by name: `kind-dev`.

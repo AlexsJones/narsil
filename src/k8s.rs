@@ -87,7 +87,7 @@ fn kube_dir() -> std::path::PathBuf {
 }
 
 #[cfg(feature = "k8s")]
-pub use enabled::{cluster, contexts, listing, logs, own_context, resolve};
+pub use enabled::{cluster, listing, logs, own_context, resolve};
 
 /// Everything kube-rs needs is behind the feature; without it there is only
 /// the question of whether it is there.
@@ -159,6 +159,7 @@ mod enabled {
     /// kubeconfig kubectl would read, by name, then those of the other
     /// kubeconfig files kept in `dir` (`~/.kube`), each as `context@file`.
     /// `kind export kubeconfig --kubeconfig ~/.kube/kind` makes such a file.
+    #[cfg(test)]
     fn contexts_in(standard: &[PathBuf], dir: &Path) -> Vec<String> {
         listing_in(standard, dir).into_iter().map(|l| l.label).collect()
     }
@@ -191,11 +192,6 @@ mod enabled {
             out.extend(servers_of(&file).into_iter().map(|(name, server)| Listed { label: format!("{name}@{short}"), server, file: said(&file) }));
         }
         out
-    }
-
-    /// Every context there is to choose, as /kubeconfig offers them.
-    pub fn contexts() -> Vec<String> {
-        contexts_in(&standard_files(), &super::kube_dir())
     }
 
     /// Every context there is to choose, with where each leads and the file it is in.
