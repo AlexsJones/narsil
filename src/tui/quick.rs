@@ -206,9 +206,28 @@ impl Bar {
 }
 
 /// What picking `c` puts in the input instead of running it: a command that
-/// cannot run without being told something waits for it to be typed.
-pub fn needs_typing(c: &Cmd) -> Option<String> {
-    c.args.starts_with('<').then(|| format!("{} ", c.name))
+/// takes something, whether it must (`/goal`) or may (`/memory`), waits in
+/// the input for it to be typed and for enter. One that takes nothing runs.
+pub fn fills(c: &Cmd) -> Option<String> {
+    (!c.args.is_empty()).then(|| format!("{} ", c.name))
+}
+
+/// The always-there mark on the input's frame that the bar slides out of:
+/// what it says while the bar is away, and while it is up.
+pub const TAB_IDLE: &str = " ◆ super · hold / ";
+pub const TAB_ACTIVE: &str = " ◆ SUPER ";
+
+/// How long the bar takes to slide out of its tab.
+pub const SLIDE: Duration = Duration::from_millis(180);
+
+/// How far out the bar is, from 0 to 1, `since` it began to slide: quick at
+/// first and easing in to rest.
+pub fn slid(since: Duration, whole: Duration) -> f64 {
+    if whole.is_zero() || since >= whole {
+        return 1.0;
+    }
+    let left = 1.0 - since.as_secs_f64() / whole.as_secs_f64();
+    1.0 - left * left * left
 }
 
 #[cfg(test)]
@@ -407,10 +426,20 @@ mod tests {
     }
 
     #[test]
-    fn a_command_that_must_be_told_something_waits_in_the_input() {
+    fn a_command_that_takes_something_waits_in_the_input() {
         let by = |name: &str| COMMANDS.iter().find(|c| c.name == name).unwrap();
-        assert_eq!(needs_typing(by("/goal")).as_deref(), Some("/goal "));
-        assert_eq!(needs_typing(by("/theme")), None, "what it takes is optional: it opens its list");
-        assert_eq!(needs_typing(by("/trace")), None);
+        assert_eq!(fills(by("/goal")).as_deref(), Some("/goal "));
+        assert_eq!(fills(by("/memory")).as_deref(), Some("/memory "), "a query may follow: there has to be somewhere to type it");
+        assert_eq!(fills(by("/trace")), None, "it takes nothing: it runs");
+    }
+
+    #[test]
+    fn the_bar_slides_out_quickly_and_comes_to_rest() {
+        assert_eq!(slid(Duration::ZERO, SLIDE), 0.0);
+        assert_eq!(slid(SLIDE, SLIDE), 1.0);
+        assert_eq!(slid(SLIDE * 3, SLIDE), 1.0);
+        assert_eq!(slid(Duration::ZERO, Duration::ZERO), 1.0, "no slide at all is all the way out");
+        let (third, two) = (slid(SLIDE / 3, SLIDE), slid(SLIDE * 2 / 3, SLIDE));
+        assert!(third > 0.5 && two > third && two < 1.0, "most of the way in the first third: {third} {two}");
     }
 }

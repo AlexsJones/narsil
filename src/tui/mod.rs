@@ -336,6 +336,11 @@ struct App {
     /// The quick bar of slash commands, while it is up, and where it was last drawn.
     quick: Option<quick::Bar>,
     quick_at: Rect,
+    /// The tab on the input's frame that the bar slides out of, where it was last drawn.
+    quick_tab: Rect,
+    /// When the bar began to slide out, and how long it takes: nothing in a test.
+    quick_since: Instant,
+    quick_slide: Duration,
     /// The slashes as they arrive, to tell the key held down from the key typed.
     slashes: quick::Slashes,
     /// Set once the cluster read failed because there is no kubeconfig to
@@ -848,6 +853,9 @@ impl Tabs {
     ) -> Result<()> {
         let mut term_events = EventStream::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        // Drawn far more often, but only while the quick bar slides out.
+        let mut frames = tokio::time::interval(Duration::from_millis(16));
+        frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if self.dirty || self.app().dirty {
                 let started = Instant::now();
@@ -893,6 +901,7 @@ impl Tabs {
                         next = pushes.try_recv().ok();
                     }
                 }
+                _ = frames.tick(), if self.app().sliding() => self.app().dirty = true,
                 Some((id, msg)) = background.recv() => {
                     if let Some((_, app)) = self.tabs.iter_mut().find(|(tab, _)| *tab == id) {
                         app.on_background(msg).await;
@@ -1154,6 +1163,9 @@ impl App {
             k8s_strip_at: None,
             quick: None,
             quick_at: Rect::default(),
+            quick_tab: Rect::default(),
+            quick_since: Instant::now(),
+            quick_slide: quick::SLIDE,
             slashes: quick::Slashes::default(),
             k8s_no_config: false,
             run_state: "idle".into(),
@@ -3572,7 +3584,13 @@ impl App {
             return;
         }
         self.quick = Some(quick::Bar::open());
+        self.quick_since = Instant::now();
         self.dirty = true;
+    }
+
+    /// The quick bar is still sliding out, and wants drawing again before anything happens.
+    fn sliding(&self) -> bool {
+        self.quick.is_some() && self.quick_since.elapsed() < self.quick_slide
     }
 
     fn close_quick(&mut self) {
@@ -3583,13 +3601,13 @@ impl App {
         }
     }
 
-    /// Run the command lit in the quick bar; one that has to be told something is put in the
-    /// input to be finished there.
+    /// Pick the command lit in the quick bar. One that takes something is put in the input,
+    /// to be told what and sent with enter as if typed by hand; one that takes nothing runs.
     async fn pick_quick(&mut self) {
         let Some(index) = self.quick.as_ref().and_then(|bar| bar.sel) else { return };
         self.close_quick();
         let cmd = &complete::COMMANDS[index];
-        match quick::needs_typing(cmd) {
+        match quick::fills(cmd) {
             Some(start) => self.input.set(start),
             None => self.command(cmd.name).await,
         }
@@ -3694,6 +3712,11 @@ impl App {
             // The cluster strip in the side panel pops out into the window.
             if self.k8s_strip_at.is_some_and(|r| r.contains(ratatui::layout::Position { x: column, y: row })) {
                 self.open_k8s();
+                return;
+            }
+            // The super tab on the input's frame brings the quick bar up, as holding `/` does.
+            if self.quick_tab.contains(Position { x: column, y: row }) {
+                self.open_quick();
                 return;
             }
             self.click_copy(column, row);
@@ -4968,49 +4991,66 @@ impl App {
         }
         self.draw_input(f, input, &input_lines, cursor);
         self.draw_status(f, status);
-        self.draw_quick(f, Rect { y: input.y.saturating_sub(2).max(area.y), height: 2.min(input.y - area.y), ..input });
+        self.draw_quick(f, input, input.y - area.y);
         self.draw_overlay(f, area);
     }
 
-    /// The quick bar, on the two lines above the input: the strip of commands with the one
-    /// under the pointer lit, and under it what that one does.
-    fn draw_quick(&mut self, f: &mut Frame, area: Rect) {
+    /// The quick bar and the tab it lives in. The tab is always there, on the right of the
+    /// input's frame: it says the bar exists and how to call it up. Called up, the bar slides
+    /// out of the tab to the left as a drawer standing on the input: its own frame with what
+    /// the keys do, the strip of commands with the one chosen lit, and what that one does.
+    fn draw_quick(&mut self, f: &mut Frame, input: Rect, above: u16) {
         // A window or a question that came up meanwhile has the screen and the keys.
-        if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || area.height < 2 {
+        if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || above < 3 {
             self.close_quick();
         }
+        let colour = Color::Magenta;
+        let badge = Style::new().fg(Color::Black).bg(colour).add_modifier(Modifier::BOLD);
+        // The tab, where the input's frame has room for it beside its own title.
+        let label = if self.quick.is_some() { quick::TAB_ACTIVE } else { quick::TAB_IDLE };
+        let tab_w = label.chars().count() as u16;
+        self.quick_tab = Rect::default();
+        if input.width >= tab_w + 50 {
+            let tab = Rect { x: input.x + input.width - 2 - tab_w, y: input.y, width: tab_w, height: 1 };
+            let style = if self.quick.is_some() { badge } else { Style::new().fg(colour) };
+            f.render_widget(Paragraph::new(label).style(style), tab);
+            self.quick_tab = tab;
+        }
         let Some(bar) = &self.quick else { return };
-        self.quick_at = area;
-        let width = area.width as usize;
-        let lit = Style::new().fg(Color::Black).bg(Color::LightBlue).add_modifier(Modifier::BOLD);
+        // The drawer's right edge stays over the tab; its left edge runs out to the left edge of
+        // the input as it slides.
+        let from = if self.quick_tab.width > 0 { self.quick_tab.x.saturating_sub(1) } else { input.x };
+        let out = quick::slid(self.quick_since.elapsed(), self.quick_slide);
+        let x = from - ((from - input.x) as f64 * out).round() as u16;
+        let area = Rect { x, y: input.y - 3, width: input.x + input.width - x, height: 3 };
+        let keys = if self.cfg.tui.mouse { " click or enter picks · letters jump · ←/→ · esc " } else { " enter picks · letters jump · ←/→ · esc " };
+        let mut block = UiBlock::new()
+            .borders(ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::LEFT | ratatui::widgets::Borders::RIGHT)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::new().fg(colour))
+            .title(Span::styled(" ◆ SUPER ", badge));
+        // What the keys do, on the frame, where there is room beside the badge.
+        if area.width as usize >= keys.chars().count() + 16 {
+            block = block.title(Line::styled(keys, Style::new().fg(Color::DarkGray)).right_aligned());
+        }
+        let inner = block.inner(area);
+        self.quick_at = inner;
+        let width = inner.width as usize;
+        let lit = Style::new().fg(Color::Black).bg(colour).add_modifier(Modifier::BOLD);
         let strip: Vec<Span> = bar.pieces(width).into_iter().map(|(text, on)| if on { Span::styled(text, lit) } else { Span::raw(text) }).collect();
-        // With the mouse off there is nothing to move across it or click.
-        let (keys, idle) = if self.cfg.tui.mouse {
-            ("click or enter runs · a letter jumps · ←/→ · esc closes ", "move the mouse across, or type a letter")
-        } else {
-            ("enter runs · a letter jumps · ←/→ · esc closes ", "type a letter, or ←/→")
-        };
+        // With the mouse off there is nothing to move across it.
+        let idle = if self.cfg.tui.mouse { "move the mouse across, or type a letter" } else { "type a letter, or ←/→" };
         let about = bar.about().unwrap_or_else(|| idle.to_string());
-        let about = format!(" {}", first_line(&about, width.saturating_sub(2)));
-        // What the lit command does comes first; the keys are said in what room that leaves.
-        let room = width.saturating_sub(about.chars().count() + 2);
-        let keys = [keys, "esc closes "].into_iter().find(|k| k.chars().count() <= room).unwrap_or("");
-        let gap = width.saturating_sub(about.chars().count() + keys.chars().count());
-        let under = Line::from(vec![
-            Span::styled(about, Style::new().fg(Color::LightBlue)),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(keys, Style::new().fg(Color::DarkGray)),
-        ]);
+        let under = Line::styled(format!(" {}", first_line(&about, width.saturating_sub(2))), Style::new().fg(colour));
         let (left, right) = bar.more(width);
         f.render_widget(Clear, area);
-        f.render_widget(Paragraph::new(vec![Line::from(strip), under]), area);
-        // Where the strip runs on out of sight, its edge says so.
-        let more = Style::new().fg(Color::Black).bg(Color::DarkGray).add_modifier(Modifier::BOLD);
-        if left && width > 2 {
-            f.render_widget(Paragraph::new("‹").style(more), Rect { width: 1, height: 1, ..area });
+        f.render_widget(Paragraph::new(vec![Line::from(strip), under]).block(block), area);
+        // Where the strip runs on out of sight, the frame beside it says so.
+        if left && area.width > 2 {
+            f.render_widget(Paragraph::new("‹").style(badge), Rect { x: area.x, y: inner.y, width: 1, height: 1 });
         }
-        if right && width > 2 {
-            f.render_widget(Paragraph::new("›").style(more), Rect { x: area.x + area.width - 1, width: 1, height: 1, ..area });
+        if right && area.width > 2 {
+            f.render_widget(Paragraph::new("›").style(badge), Rect { x: area.x + area.width - 1, y: inner.y, width: 1, height: 1 });
         }
     }
 
@@ -5204,7 +5244,8 @@ impl App {
         };
         // While a command is being typed, the title lists what fits instead.
         let typed = self.completing.as_ref().map(|(typed, _)| typed.as_str()).unwrap_or(&self.input.text);
-        let room = area.width.saturating_sub(6) as usize;
+        // The super tab has the right end of the frame.
+        let room = (area.width.saturating_sub(6) as usize).saturating_sub(self.quick_tab.width as usize + 1);
         let fits = complete::hint(typed, room).or_else(|| complete::cd_typed(typed).and_then(|part| complete::cd_hint(part, std::path::Path::new(&self.here()), room)));
         let (title, color) = match fits {
             Some(hint) if self.approvals.is_empty() => (format!(" {hint} "), Color::LightBlue),
@@ -5928,6 +5969,7 @@ mod tests {
         );
         app.work = Overview { items: work };
         app.goals = goals;
+        app.quick_slide = Duration::ZERO;
         app
     }
 
@@ -6072,6 +6114,30 @@ mod tests {
         app.on_term(key(KeyCode::Enter)).await;
         assert_eq!(app.input.text, "/goal ");
 
+        // One that may be told something waits there too: there has to be somewhere to say it.
+        app.input.clear();
+        app.open_quick();
+        for c in "mem".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        assert!(about(&app).unwrap().starts_with("/memory [query]"));
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.quick.is_none() && matches!(app.overlay, Overlay::None));
+        assert_eq!(app.input.text, "/memory ");
+        for c in "alex".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        assert_eq!(app.input.text, "/memory alex", "and what is typed next is the query");
+        // One that takes nothing runs.
+        app.input.clear();
+        app.open_quick();
+        for c in "pan".chars() {
+            app.on_term(key(KeyCode::Char(c))).await;
+        }
+        let hidden = app.panel_hidden;
+        app.on_term(key(KeyCode::Enter)).await;
+        assert!(app.input.is_empty() && app.panel_hidden != hidden, "/panel ran");
+
         // Letters jump to the command they spell, and enter runs or fills as a click does.
         app.input.clear();
         app.open_quick();
@@ -6150,38 +6216,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_quick_bar_is_drawn_on_the_two_lines_above_the_input() {
+    async fn the_quick_bar_is_a_drawer_that_slides_out_of_its_tab() {
         let mut app = app(Vec::new(), Vec::new());
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
         let rows = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
             let buf = term.backend().buffer();
             (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
         };
-        app.open_quick();
+        let col = |row: &str, what: &str| row.split(what).next().unwrap().chars().count() as u16;
+
+        // Away, its tab is on the input's frame, saying how to call it up.
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
         let input = drawn.iter().position(|r| r.contains("enter send")).unwrap();
-        assert_eq!(app.quick_at, Rect::new(0, input as u16 - 2, 70, 2));
-        assert!(drawn[input - 2].starts_with(" /goal  /goals  /continue "), "{:?}", drawn[input - 2]);
-        assert!(drawn[input - 2].ends_with('›') && !drawn[input - 2].starts_with('‹'), "more to the right only: {:?}", drawn[input - 2]);
-        assert!(drawn[input - 1].starts_with(" move the mouse across, or type a letter"), "{:?}", drawn[input - 1]);
-        assert!(drawn[input - 1].trim_end().ends_with("  esc closes"), "what does not fit of the keys is left out: {:?}", drawn[input - 1]);
+        assert!(drawn[input].ends_with("◆ super · hold / ─┐"), "{:?}", drawn[input]);
+        assert!(!drawn[input - 1].contains("/goal"));
+        // A click on the tab calls it up.
+        let tab = app.quick_tab;
+        assert_eq!((tab.y, tab.x), (input as u16, col(&drawn[input], "◆") - 1));
+        app.click(tab.x + 2, tab.y);
+        assert!(app.quick.is_some());
 
-        // The lit command is the one drawn lit, and said in full underneath.
-        app.quick.as_mut().unwrap().jump(70, 'k', Instant::now());
+        // Up, it stands on the input with a frame of its own, and the tab says it is on.
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
-        let at = drawn[input - 2].split("/keys").next().unwrap().chars().count() as u16;
+        assert!(drawn[input].ends_with("◆ SUPER ─┐"), "{:?}", drawn[input]);
+        assert!(drawn[input - 3].starts_with("╭ ◆ SUPER ") && drawn[input - 3].ends_with("esc ╮"), "{:?}", drawn[input - 3]);
+        assert!(drawn[input - 2].starts_with("│ /goal  /goals  /continue "), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 2].ends_with('›'), "more to the right, said on the frame: {:?}", drawn[input - 2]);
+        assert!(drawn[input - 1].starts_with("│ move the mouse across, or type a letter"), "{:?}", drawn[input - 1]);
+        assert_eq!(app.quick_at, Rect::new(1, input as u16 - 2, 88, 2), "the mouse is read inside the frame");
+
+        // The lit command is the one drawn lit, and said in full underneath.
+        let width = app.quick_at.width as usize;
+        app.quick.as_mut().unwrap().jump(width, 'k', Instant::now());
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        let at = col(&drawn[input - 2], "/keys");
         let buf = term.backend().buffer();
-        assert_eq!(buf[(at, input as u16 - 2)].bg, Color::LightBlue);
-        assert_ne!(buf[(at - 2, input as u16 - 2)].bg, Color::LightBlue);
-        assert!(drawn[input - 1].starts_with(" /keys · the key bindings in force"));
+        assert_eq!(buf[(at, input as u16 - 2)].bg, Color::Magenta);
+        assert_ne!(buf[(at - 2, input as u16 - 2)].bg, Color::Magenta);
+        assert!(drawn[input - 1].starts_with("│ /keys · the key bindings in force"));
         // k, 8 spells on to /k8snodes, which was out of sight to the right: the strip slides to it.
         app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE))).await;
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
         assert!(drawn[input - 2].contains(" /k8snodes ") && drawn[input - 2].starts_with('‹'), "{:?}", drawn[input - 2]);
-        assert!(drawn[input - 1].starts_with(" /k8snodes · "));
+        assert!(drawn[input - 1].starts_with("│ /k8snodes · "));
         assert!(app.input.is_empty(), "the 8 was not typed");
 
         // With the mouse off it does not speak of one.
@@ -6189,12 +6270,34 @@ mod tests {
         app.quick = Some(quick::Bar::open());
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
-        assert!(!drawn[input - 1].contains("mouse") && !drawn[input - 1].contains("click"), "{:?}", drawn[input - 1]);
+        assert!(!drawn[input - 3..input].iter().any(|r| r.contains("mouse") || r.contains("click")), "{:?}", &drawn[input - 3..input]);
+        app.cfg.tui.mouse = true;
 
-        // A window that opens meanwhile has the screen: the bar is gone.
+        // Sliding out, it starts at the tab and its left edge runs out to the left.
+        app.quick_slide = Duration::from_secs(3600);
+        app.quick_since = Instant::now();
+        assert!(app.sliding());
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        let edge = col(&drawn[input - 3], "╭");
+        assert!(edge > 60 && edge < app.quick_tab.x, "barely out, it is a stub over the tab: {:?}", drawn[input - 3]);
+        assert!(drawn[input - 2][..40].trim().is_empty(), "and the conversation still shows to its left");
+        app.quick_slide = Duration::ZERO;
+        assert!(!app.sliding());
+
+        // A window that opens meanwhile has the screen: the bar is gone, and so is the tab's light.
         app.overlay = Overlay::Trace;
         term.draw(|f| app.draw(f, f.area())).unwrap();
         assert!(app.quick.is_none());
+
+        // A window too narrow for the tab goes without it; the bar still comes up, full width.
+        app.overlay = Overlay::None;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(48, 20)).unwrap();
+        app.open_quick();
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert_eq!(app.quick_tab, Rect::default());
+        assert!(drawn.iter().any(|r| r.starts_with("╭ ◆ SUPER ")) && !drawn.iter().any(|r| r.contains("hold /")));
     }
 
     #[test]

@@ -271,19 +271,25 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/k8snodes` `/auto` `/ask`
 `/reload` `/daemonrestart` `/title <text>` `/help`.
 
-### The quick bar
+### The super bar
 
-Hold `/` down in an empty input and the commands come up as a strip above the input, as soon as
-the key starts to repeat. Run the mouse left and right: the command under the pointer lights up,
-with what it does on the line below, and a strip too long for the window slides under the pointer
-so that one pass crosses all of them; a `›` or `‹` at its edge says there is more that way. A click on the bar runs the lit command; one that has to be
-told something (`/goal`, `/cd`) is put in the input for you to finish. Nothing is lit until you
-move the mouse or press a key, so enter cannot run a command you did not choose.
+Every command, one key away. A small tab on the right of the input's frame, `◆ super · hold /`, is
+always there to say so. Hold `/` down in an empty input (or click the tab) and the bar slides out
+of it: a drawer standing on the input, with the commands in a strip.
 
-From the keyboard, the left and right arrows move the light and enter runs it, and letters jump:
-`k`, `e` goes to `/keys` and `k`, `8` to `/k8snodes`, the same first letter again goes to the next command starting with it,
-and a letter no command starts with goes to the nearest that one does. Letters typed more than a
-second apart start a new word. Esc, a click elsewhere, or typing anything else puts the bar away.
+Run the mouse left and right: the command under the pointer lights up, with what it does on the
+line below. A strip too long for the window slides under the pointer so that one pass crosses all
+of them, and a `›` or `‹` on the frame says there is more that way. From the keyboard, the left
+and right arrows move the light, and letters jump: `k`, `e` goes to `/keys` and `k`, `8` to
+`/k8snodes`, the same first letter again goes to the next command starting with it, and a letter
+no command starts with goes to the nearest that one does. Letters typed more than a second apart
+start a new word. Nothing is lit until you move the mouse or press a key.
+
+A click or enter picks the lit command. One that takes something, whether it must (`/goal`) or
+may (`/memory`, `/model`), is put in the input with a space after it: type what it is to be told,
+or nothing, and press enter, as if you had typed the command by hand. One that takes nothing
+(`/trace`, `/panel`) runs at once. Esc, a click elsewhere, or typing anything else puts the bar
+away.
 
 The bar stays up once the key is let go, so there is no need to keep holding it; and if the key
 is still down when the bar closes, what it goes on repeating is not typed anywhere. A `/` typed
