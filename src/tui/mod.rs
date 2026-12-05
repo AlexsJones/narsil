@@ -1371,9 +1371,19 @@ impl App {
                 self.overlay = Overlay::None;
                 self.open_k8s();
             }
+            // The agent's shell follows the choice when it is set to: the daemon reads it afresh.
+            let agent = if self.cfg.tui.kube_agent { ", and the agent's kubectl is on it too" } else { "" };
+            if saved.is_ok() && self.cfg.tui.kube_agent {
+                let (tx, conn) = (self.bg_tx.clone(), self.conn.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = conn.call(Command::Reload).await {
+                        let _ = tx.send(Bg::Done { label: "the agent's shell has not heard of the new context (/reload tells it)".into(), result: Err(format!("{e:#}")) });
+                    }
+                });
+            }
             match saved {
-                Ok(()) if choice.is_some() => self.flash(format!("kubeconfig: {label} · /kubenodes shows its nodes")),
-                Ok(()) => self.flash("kubeconfig: auto, the context the kubeconfig itself is on"),
+                Ok(()) if choice.is_some() => self.flash(format!("kubeconfig: {label} · /kubenodes shows its nodes{agent}")),
+                Ok(()) => self.flash(format!("kubeconfig: auto, the context the kubeconfig itself is on{agent}")),
                 Err(e) => self.error(format!("the cluster is read through {label} for now, but that could not be saved: {e:#}")),
             }
         }
@@ -4044,6 +4054,16 @@ impl App {
                 }
                 true
             }
+            // The bar's own key again puts it away; a plain one is then typed, so that twice
+            // is the character itself.
+            TermEvent::Key(key) if key.kind != KeyEventKind::Release && self.keys.action(key) == Some(Action::Super) => {
+                self.close_quick();
+                if let (true, KeyCode::Char(c)) = (plain_key(key), key.code) {
+                    let mut buf = [0u8; 4];
+                    self.input.insert(c.encode_utf8(&mut buf));
+                }
+                true
+            }
             TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 match key.code {
                     KeyCode::Left => bar.step(width, false),
@@ -4281,6 +4301,12 @@ impl App {
                 } else if self.run_state == "running" {
                     self.interrupt().await;
                 }
+                return;
+            }
+            // The super bar's key. A plain key, such as `, is that only in an empty input:
+            // with something typed it is a character like any other.
+            Some(Action::Super) if self.input.is_empty() || !plain_key(&key) => {
+                self.open_quick();
                 return;
             }
             Some(Action::Panel) => {
@@ -5480,7 +5506,12 @@ impl App {
         let badge = Style::new().fg(Color::Black).bg(colour).add_modifier(Modifier::BOLD);
         // The tab, where the input's frame has room for it beside its own title.
         self.tell_quick();
-        let label = if self.quick.is_some() { quick::TAB_ACTIVE } else { quick::TAB_IDLE };
+        // Away, the tab says how the bar is called up: its key, where it has one, and the slash.
+        let idle = match self.keys.label(Action::Super).as_str() {
+            "unbound" => quick::TAB_IDLE.to_string(),
+            key => format!(" ◆ super · {} or hold / ", key.split(" / ").next().unwrap_or(key)),
+        };
+        let label = if self.quick.is_some() { quick::TAB_ACTIVE } else { idle.as_str() };
         let tab_w = label.chars().count() as u16;
         self.quick_tab = Rect::default();
         if input.width >= tab_w + 50 {
@@ -6367,6 +6398,11 @@ fn fit_rule(name: &str, w: usize) -> String {
 /// Whether there is a kubeconfig to read: one `KUBECONFIG` names that
 /// exists, or `~/.kube/config`. Checked once; a kubeconfig made while narsil
 /// runs shows the strip after a restart, or at once with `[tui] cluster = "on"`.
+/// Whether a key is a character on its own, with no ctrl or alt held: one that would be typed.
+fn plain_key(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_)) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 fn kubeconfig_exists() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| match std::env::var_os("KUBECONFIG") {
@@ -6742,7 +6778,7 @@ mod tests {
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
         let input = drawn.iter().position(|r| r.contains("enter send")).unwrap();
-        assert!(drawn[input].ends_with("◆ super · hold / ─┐"), "{:?}", drawn[input]);
+        assert!(drawn[input].ends_with("◆ super · ` or hold / ─┐"), "{:?}", drawn[input]);
         assert!(!drawn[input - 1].contains("/goal"));
         // A click on the tab calls it up.
         let tab = app.quick_tab;
@@ -6842,6 +6878,42 @@ mod tests {
         assert!(strip.ends_with('›'), "{strip:?}");
         let frame = drawn.iter().find(|r| r.starts_with("╭ ◆ SUPER ")).unwrap();
         assert!(frame.contains(" Goal ") && !frame.contains("Session"), "{frame:?}");
+    }
+
+    #[tokio::test]
+    async fn the_super_bar_has_a_key_of_its_own_that_can_still_be_typed() {
+        let key = |c| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        let mut app = app(Vec::new(), Vec::new());
+        // In an empty input it brings the bar up, and types nothing.
+        app.on_term(key('`')).await;
+        assert!(app.quick.is_some() && app.input.is_empty());
+        // The bar works as ever from there.
+        for c in "doc".chars() {
+            app.on_term(key(c)).await;
+        }
+        assert_eq!(app.quick.as_ref().unwrap().picked(), quick::Pick::Run("/doctor".into()));
+        // Again, it puts the bar away and is typed: twice is the character itself.
+        app.on_term(key('`')).await;
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "`");
+        // With something typed it is a character like any other.
+        for c in "ls` and `pwd`".chars() {
+            app.on_term(key(c)).await;
+        }
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "`ls` and `pwd`");
+        // A key with a modifier, bound in its place, works with text there too, and is never typed.
+        let mut keys = KeysConfig::default();
+        keys.super_bar = "ctrl+p".into();
+        app.keys = Arc::new(KeyMap::from_config(&keys));
+        let ctrl_p = || TermEvent::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        app.on_term(ctrl_p()).await;
+        assert!(app.quick.is_some());
+        app.on_term(ctrl_p()).await;
+        assert!(app.quick.is_none());
+        assert_eq!(app.input.text, "`ls` and `pwd`");
+        app.on_term(key('`')).await;
+        assert_eq!(app.input.text, "`ls` and `pwd``", "and the old key is only a character now");
     }
 
     #[tokio::test]

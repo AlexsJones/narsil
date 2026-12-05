@@ -215,6 +215,9 @@ pub struct KeysConfig {
     pub scroll_down: String,
     pub files: String,
     pub clear_objective: String,
+    /// Brings up the super bar. A plain key does so only in an empty input,
+    /// and pressed again types itself, so it can still be typed.
+    pub super_bar: String,
     pub quit: String,
 }
 
@@ -239,6 +242,7 @@ impl Default for KeysConfig {
             scroll_down: "pagedown".into(),
             files: "tab".into(),
             clear_objective: "x".into(),
+            super_bar: "`".into(),
             quit: "ctrl+d".into(),
         }
     }
@@ -263,6 +267,7 @@ impl KeysConfig {
             "scroll_down" => &self.scroll_down,
             "files" => &self.files,
             "clear_objective" => &self.clear_objective,
+            "super_bar" => &self.super_bar,
             "quit" => &self.quit,
             _ => "",
         }
@@ -616,11 +621,14 @@ pub struct TuiConfig {
     /// The kubeconfig context the cluster is read through, as /kubeconfig
     /// keeps it: empty follows the kubeconfig's own current context.
     pub kube_context: String,
+    /// Whether the agent's shell reads the cluster through that context too:
+    /// `kubectl` there is given a kubeconfig of narsil's own that is on it.
+    pub kube_agent: bool,
 }
 
 impl Default for TuiConfig {
     fn default() -> Self {
-        TuiConfig { mouse: true, show_thinking: true, theme: "terminal".into(), cluster: "auto".into(), kube_context: String::new() }
+        TuiConfig { mouse: true, show_thinking: true, theme: "terminal".into(), cluster: "auto".into(), kube_context: String::new(), kube_agent: false }
     }
 }
 
@@ -849,7 +857,11 @@ pub fn render_config(c: &Config) -> String {
     s.push_str("# The kubeconfig context the cluster is read through. Empty follows the kubeconfig's own current\n");
     s.push_str("# context, as kubectl does. /kubeconfig in the TUI lists the contexts and saves your choice here;\n");
     s.push_str("# the kubeconfig itself is never changed. \"kind-dev\", or \"kind-dev@kind\" for one in ~/.kube/kind.\n");
-    s.push_str(&format!("kube_context = {}\n\n", q(&c.tui.kube_context)));
+    s.push_str(&format!("kube_context = {}\n", q(&c.tui.kube_context)));
+    s.push_str("# Whether the agent follows that choice: with true, kubectl (and anything else that reads\n");
+    s.push_str("# KUBECONFIG) in the agent's shell is on the chosen context too, through a copy of the kubeconfig\n");
+    s.push_str("# that narsil keeps for it. Your own kubeconfig is still never changed.\n");
+    s.push_str(&format!("kube_agent = {}\n\n", c.tui.kube_agent));
 
     s.push_str("[obsidian]\n");
     s.push_str("# Path of an Obsidian vault. Empty: no integration. With a vault set, the agent can\n");
@@ -947,6 +959,9 @@ pub fn render_config(c: &Config) -> String {
     ] {
         s.push_str(&format!("{name} = {}\n", q(c.keys.get(name))));
     }
+    s.push_str("# super_bar brings up the super bar of commands (so does holding / down). A plain key such as `\n");
+    s.push_str("# does so only in an empty input, and pressed twice types itself; \"ctrl+space\" works anywhere.\n");
+    s.push_str(&format!("super_bar = {}\n", q(&c.keys.super_bar)));
     s.push_str("# goto_tab is pressed before a digit: ctrl+g then 3 goes to tab 3 (also left/right, t new, w close).\n");
     s.push_str("# goto_tab_with is a modifier that, held with a digit, does the same in one stroke: \"alt\" or \"ctrl\".\n");
     s.push_str("# It is off because many terminals (Ptyxis, GNOME Terminal, Ghostty) keep alt+digit for their own tabs.\n");

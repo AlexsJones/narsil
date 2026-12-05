@@ -87,7 +87,7 @@ fn kube_dir() -> std::path::PathBuf {
 }
 
 #[cfg(feature = "k8s")]
-pub use enabled::{cluster, listing, logs, own_context, resolve};
+pub use enabled::{agent_kubeconfig, cluster, listing, logs, own_context, resolve};
 
 /// Everything kube-rs needs is behind the feature; without it there is only
 /// the question of whether it is there.
@@ -181,8 +181,9 @@ mod enabled {
             .flatten()
             .flatten()
             .map(|e| e.path())
-            // Files only, and not the caches and locks kubectl keeps beside them.
-            .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            // Files only, and not the caches and locks kubectl keeps beside them, nor the
+            // copies people leave of a kubeconfig before changing it.
+            .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || is_backup(&n.to_string_lossy())))
             .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20))
             .filter(|p| !standard.iter().any(|s| same(s, p)))
             .collect();
@@ -192,6 +193,70 @@ mod enabled {
             out.extend(servers_of(&file).into_iter().map(|(name, server)| Listed { label: format!("{name}@{short}"), server, file: said(&file) }));
         }
         out
+    }
+
+    /// Whether a file's name says it is a copy kept of another: `config.bak`,
+    /// `config.bak.1792676832`, `config.before-kind-20260908`, `config~`. Such
+    /// a file is not offered, though it can still be chosen by naming it.
+    fn is_backup(name: &str) -> bool {
+        let name = name.to_lowercase();
+        name.ends_with('~')
+            || [".bak", ".backup", ".old", ".orig", ".before", ".save", ".prev", ".tmp", ".swp"].iter().any(|mark| {
+                // The mark as a whole part of the name: `.bak`, `.bak.3`, `.before-x`, not `.oldtown`.
+                name.match_indices(mark).any(|(at, _)| !name[at + mark.len()..].starts_with(|c: char| c.is_ascii_alphabetic()))
+            })
+    }
+
+    /// The kubeconfig the agent's shell is given so that it is on the context
+    /// `written` (as /kubeconfig keeps it): a copy of the kubeconfig that
+    /// context is in, with it as the current one, kept in `dir` for narsil
+    /// alone to read. None when nothing was chosen, and the shell is left
+    /// with the kubeconfig it had. The copy is written afresh whenever what
+    /// it would hold has changed, so it follows the kubeconfig it is made from.
+    pub fn agent_kubeconfig(written: &str, dir: &Path) -> Result<Option<PathBuf>, String> {
+        agent_kubeconfig_in(written, &standard_files(), &super::kube_dir(), dir)
+    }
+
+    fn agent_kubeconfig_in(written: &str, standard: &[PathBuf], kube: &Path, dir: &Path) -> Result<Option<PathBuf>, String> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let Some(choice) = resolve_in(written, standard, kube)? else { return Ok(None) };
+        // Read as kubectl would: every file it names, merged, their own paths made whole.
+        let mut merged: Option<kube::config::Kubeconfig> = None;
+        for file in choice.file.as_ref().map_or(standard.to_vec(), |f| vec![f.clone()]) {
+            let Ok(next) = kube::config::Kubeconfig::read_from(&file) else { continue };
+            merged = Some(match merged {
+                Some(have) => have.merge(next).map_err(|e| format!("{}: {e}", file.display()))?,
+                None => next,
+            });
+        }
+        let mut config = merged.ok_or_else(|| "there is no kubeconfig to read".to_string())?;
+        config.current_context = Some(choice.context);
+        // JSON is YAML: kubectl reads it as it reads any kubeconfig.
+        let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+        let path = dir.join("agent-kubeconfig.json");
+        if std::fs::read_to_string(&path).is_ok_and(|have| have == text) {
+            return Ok(Some(path));
+        }
+        // It holds what the kubeconfig holds, keys and tokens too: for its owner only, from
+        // the moment it exists, and put in place whole.
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let fresh = dir.join(format!("agent-kubeconfig.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&fresh);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&fresh)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+            .and_then(|()| std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o600)))
+            .and_then(|()| std::fs::rename(&fresh, &path));
+        match written {
+            Ok(()) => Ok(Some(path)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&fresh);
+                Err(format!("{}: {e}", path.display()))
+            }
+        }
     }
 
     /// Every context there is to choose, with where each leads and the file it is in.
@@ -995,6 +1060,42 @@ mod enabled {
             assert!(resolve("nope@kind").unwrap_err().contains("no context \"nope\""));
             assert!(resolve("nope").unwrap_err().contains("/kubeconfig lists them"));
             assert!(resolve("notes.txt").is_err());
+
+            // Copies kept of a kubeconfig are not offered, though they can be named.
+            kubeconfig(&dir.join("config.bak.1792676832"), &["prod-then"], None);
+            kubeconfig(&dir.join("config.before-kind-20260908"), &["older"], None);
+            kubeconfig(&dir.join("oldtown.yaml"), &["oldtown"], None);
+            let offered = contexts_in(&standard, &dir);
+            assert!(!offered.iter().any(|c| c.contains("prod-then") || c.contains("older")), "{offered:?}");
+            assert!(offered.contains(&"oldtown@oldtown.yaml".to_string()), "a name that only looks like one: {offered:?}");
+            assert_eq!(resolve("config.bak.1792676832"), Ok(choice("prod-then", Some("config.bak.1792676832"))));
+            for (name, backup) in [("config.bak", true), ("config~", true), ("kind.yaml.orig", true), ("config.OLD", true), ("config", false), ("kind.yaml", false), ("backup-cluster", false)] {
+                assert_eq!(is_backup(name), backup, "{name}");
+            }
+
+            // The agent's shell is given a kubeconfig that is on the context chosen: a copy,
+            // for its owner alone, of the kubeconfig that context is in.
+            use std::os::unix::fs::PermissionsExt;
+            let run = dir.join("run");
+            let agent = |written: &str| agent_kubeconfig_in(written, &standard, &dir, &run);
+            assert_eq!(agent("auto"), Ok(None), "nothing chosen: the shell keeps the kubeconfig it had");
+            let path = agent("staging-not-there");
+            assert!(path.is_err());
+            let path = agent("admin@staging").unwrap().unwrap();
+            let copy = kube::config::Kubeconfig::read_from(&path).unwrap();
+            assert_eq!(copy.current_context.as_deref(), Some("admin@staging"));
+            assert_eq!(copy.contexts.len(), 2, "the whole kubeconfig, so the context's cluster and user are there");
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+            assert_eq!(agent("admin@staging").unwrap().unwrap(), path);
+            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before, "unchanged, it is not written again");
+            // Another choice, from a file of its own, takes its place; the user's files are as they were.
+            let config_before = std::fs::read_to_string(&config).unwrap();
+            let path = agent("kind-dev@kind").unwrap().unwrap();
+            let copy = kube::config::Kubeconfig::read_from(&path).unwrap();
+            assert_eq!((copy.current_context.as_deref(), copy.contexts.len()), (Some("kind-dev"), 2));
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), config_before);
+            assert_eq!(std::fs::read_dir(&run).unwrap().count(), 1, "one copy, and nothing left beside it");
 
             // As written back: by name, and by file name for one kept beside kubeconfig.
             assert_eq!(super::super::label(None), "auto");

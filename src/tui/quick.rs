@@ -138,6 +138,14 @@ fn search(keys: &[(String, String)], typed: &str) -> Vec<usize> {
     (0..keys.len()).filter(|i| words(&keys[*i].1).any(|w| w.starts_with(typed))).collect()
 }
 
+/// The name the letters `typed` are in, where they start no name and no word: the first
+/// that holds them, together, anywhere (`nod` is in kubenodes). Only from three letters on,
+/// and only together: two letters, or letters scattered, are in almost every name, and
+/// would take the first letter of the next command wanted for more of the last one.
+fn fuzzy(keys: &[(String, String)], typed: &str) -> Option<usize> {
+    (typed.chars().count() >= 3).then(|| keys.iter().position(|k| k.0.contains(typed))).flatten()
+}
+
 /// A command said in full: its name, what it takes, what it does.
 fn said(c: &Cmd) -> String {
     if c.args.is_empty() { format!("{} · {}", c.name, c.does) } else { format!("{} {} · {}", c.name, c.args, c.does) }
@@ -443,7 +451,8 @@ impl Bar {
     /// A letter or a digit was typed: jump to what it means. Letters that go on spelling the
     /// start of a name narrow to it (`c`, `o`, `m` is /compact); where no name starts so,
     /// they are looked for at the start of the words that say what each command takes and
-    /// does (`t`, `o`, `k` finds the tokens of /stats). A letter that finds nothing that way, or
+    /// does (`t`, `o`, `k` finds the tokens of /stats), and from three letters on anywhere in
+    /// a name (`n`, `o`, `d` is in /kubenodes). A letter that finds nothing that way, or
     /// one typed after a pause, is a first letter again, and the same first letter again
     /// walks through the commands that start with it; a letter no command starts with
     /// walks those with a word that does. A digit counts as a letter where it spells on
@@ -456,7 +465,11 @@ impl Bar {
         if spelling {
             let longer = format!("{}{letter}", self.typed);
             let again = self.typed.chars().eq([letter]);
-            let found = keys.iter().position(|k| k.0.starts_with(&longer)).or_else(|| if again { None } else { search(&keys, &longer).first().copied() });
+            let found = keys
+                .iter()
+                .position(|k| k.0.starts_with(&longer))
+                .or_else(|| if again { None } else { search(&keys, &longer).first().copied() })
+                .or_else(|| fuzzy(&keys, &longer));
             if let Some(k) = found {
                 self.typed = longer;
                 self.typed_at = Some(now);
@@ -943,6 +956,16 @@ mod tests {
             bar.jump(width, letter, now);
             assert_eq!(name(&bar), lands, "after {letter}");
         }
+        // From three letters on they are looked for anywhere in a name, together.
+        let mut found = Bar::open(&[]);
+        for letter in "nod".chars() {
+            found.jump(width, letter, now);
+        }
+        assert_eq!(name(&found), "/kubenodes", "nod is in the middle of it");
+        let at = fuzzy(&found.keys(), "monrest").expect("in the middle of daemonrestart");
+        assert_eq!(found.keys()[at].0, "daemonrestart");
+        assert_eq!(fuzzy(&found.keys(), "od"), None, "two letters are in too many names to mean one");
+        assert_eq!(fuzzy(&found.keys(), "kbn"), None, "and letters scattered through a name do not find it");
         // One that neither spells on nor finds anything is a first letter again.
         bar.jump(width, 't', now);
         assert_eq!(name(&bar), "/title");

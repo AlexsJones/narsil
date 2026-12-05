@@ -23,6 +23,7 @@ pub enum Action {
     ScrollDown,
     Files,
     ClearObjective,
+    Super,
 }
 
 /// One key with its modifiers.
@@ -134,7 +135,7 @@ pub struct KeyMap {
 }
 
 /// Every rebindable action: its name in `[keys]`, what it does, and the group it is listed under.
-const ACTIONS: [(Action, &str, &str, &str); 16] = [
+const ACTIONS: [(Action, &str, &str, &str); 17] = [
     (Action::NewTab, "new_tab", "open a new tab with a fresh session", "Tabs"),
     (Action::CloseTab, "close_tab", "close this tab (its work carries on)", "Tabs"),
     (Action::NextTab, "next_tab", "next tab", "Tabs"),
@@ -150,6 +151,7 @@ const ACTIONS: [(Action, &str, &str, &str); 16] = [
     (Action::ScrollDown, "scroll_down", "scroll the conversation down", "Session"),
     (Action::Files, "files", "complete a command; else pop the file explorer in and out", "Session"),
     (Action::ClearObjective, "clear_objective", "hide the focused objective from the panel (non-destructive)", "Session"),
+    (Action::Super, "super_bar", "bring up the super bar of commands (a plain key: in an empty input; twice types it)", "Session"),
     (Action::Quit, "quit", "leave narsil (work carries on)", "Session"),
 ];
 

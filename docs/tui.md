@@ -25,6 +25,7 @@ Every key in this table can be changed: see [Changing the keys](#changing-the-ke
 | ctrl+o | expand or fold tool output | `expand_tools` |
 | alt+t | show or hide the model's thinking | `thinking` |
 | f2 | voice input | `voice` |
+| ` | bring up the super bar of commands: in an empty input, and pressed twice it types itself | `super_bar` |
 | ctrl+d | quit; the daemon and any running work continue | `quit` |
 
 Scrolled back to read, the page holds still while the agent goes on writing: what arrives is added
@@ -283,9 +284,20 @@ the same window.
   on its own (`/kubeconfig ~/clusters/kind.yaml`) means the context that file is on.
 - `auto` goes back to whatever context the kubeconfig itself is on, as kubectl does.
 
+Copies kept of a kubeconfig (`config.bak`, `config.before-…`, `config~`) are not offered; one can
+still be chosen by naming it.
+
 The choice is narsil's own. It holds for every tab, is kept in `config.toml` (`kube_context` under
-`[tui]`) for the next time, and never changes the kubeconfig: `kubectl` in your shell, and in the
-agent's, goes on using the context it was on.
+`[tui]`) for the next time, and never changes the kubeconfig: `kubectl` in your shell goes on
+using the context it was on.
+
+So does `kubectl` in the agent's shell, unless you set `kube_agent = true` under `[tui]` (or switch
+it on in `/config`). Then the agent follows the choice: every command it runs is given a
+`KUBECONFIG` that is a copy of the kubeconfig the chosen context is in, with that context as the
+current one, so `kubectl`, `helm` and whatever else reads `KUBECONFIG` are on the cluster you are
+looking at. The copy is narsil's, kept beside its socket and readable only by you, and is made
+afresh when the kubeconfig it comes from changes. With `auto` chosen, or a `KUBECONFIG` of your
+own under `[shell] env`, the agent's shell is left as it was.
 
 ## Commands
 
@@ -301,9 +313,14 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 
 ### The super bar
 
-Every command, a few keys away. A small tab on the right of the input's frame, `◆ super · hold /`, is
-always there to say so. Hold `/` down in an empty input (or click the tab) and the bar slides out
-of it: a drawer standing on the input, with the commands in a strip.
+Every command, a few keys away. A small tab on the right of the input's frame, `` ◆ super · ` or hold / ``, is
+always there to say so. Press `` ` `` in an empty input, hold `/` down there, or click the tab,
+and the bar slides out of it: a drawer standing on the input, with the commands in a strip.
+
+The backtick is the bar's key only while the input is empty: with something typed it is a
+character like any other, and pressed twice in an empty input it puts the bar away and types
+itself, so a message can still start with one. `super_bar` under `[keys]` names another key;
+one with a modifier, such as `ctrl+space`, brings the bar up whatever is typed.
 
 The commands stand in sections, named on the drawer's frame, and the strip shows one section at a
 time:
@@ -335,7 +352,9 @@ that spell the start of a name narrow to it: `k`, `e` goes to `/keys` and `k`, `
 `/kubenodes`. The same first letter again goes to the next command starting with it. Where no name
 starts with what you typed, the letters are looked for at the start of the words that say what
 each command takes and does: `t`, `o`, `k` finds the tokens of `/stats`, and `e`, `r`, `r` the
-errors of `/logs`. Letters typed more than a second apart start a new word.
+errors of `/logs`. From three letters on, letters that start nothing are looked for anywhere in
+a name, together: `n`, `o`, `d` finds `/kubenodes`. Letters typed more than a second apart start
+a new word.
 
 **The line under the strip** says what the lit command does and how things stand now: the model
 and theme in use, whether the panel and the file explorer are showing, which of `/auto` and

@@ -58,7 +58,24 @@ pub async fn bash(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
         let state = orphan_state(pgid, &marker);
         let _ = ctx.engine.store.tool_call_set_state(&ctx.session.id, ctx.call, &state);
     };
-    run_command(&cfg.shell, command, &cwd, Duration::from_secs(timeout), ctx.cancel, &marker, &journal).await
+    // With `[tui] kube_agent`, kubectl here is on the context chosen with /kubeconfig, through a
+    // kubeconfig of narsil's own; one set for the shell in the config stands.
+    #[cfg_attr(not(feature = "k8s"), allow(unused_mut))]
+    let mut shell = cfg.shell.clone();
+    #[cfg(feature = "k8s")]
+    if cfg.tui.kube_agent && !shell.env.contains_key("KUBECONFIG") {
+        let dir = ctx.engine.paths.runtime_dir.clone();
+        let chosen = cfg.tui.kube_context.clone();
+        match tokio::task::spawn_blocking(move || crate::k8s::agent_kubeconfig(&chosen, &dir)).await {
+            Ok(Ok(Some(path))) => {
+                shell.env.insert("KUBECONFIG".into(), path.to_string_lossy().into_owned());
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(why)) => tracing::warn!(session = ctx.session.id.as_str(), "the agent's shell keeps its own kubeconfig: {why}"),
+            Err(e) => tracing::warn!(session = ctx.session.id.as_str(), "the agent's shell keeps its own kubeconfig: {e}"),
+        }
+    }
+    run_command(&shell, command, &cwd, Duration::from_secs(timeout), ctx.cancel, &marker, &journal).await
 }
 
 /// What the journal keeps about a running command so that recovery can find
