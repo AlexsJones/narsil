@@ -242,7 +242,7 @@ impl Default for KeysConfig {
             scroll_down: "pagedown".into(),
             files: "tab".into(),
             clear_objective: "x".into(),
-            super_bar: "`".into(),
+            super_bar: "/".into(),
             quit: "ctrl+d".into(),
         }
     }
@@ -959,8 +959,8 @@ pub fn render_config(c: &Config) -> String {
     ] {
         s.push_str(&format!("{name} = {}\n", q(c.keys.get(name))));
     }
-    s.push_str("# super_bar brings up the super bar of commands (so does holding / down). A plain key such as `\n");
-    s.push_str("# does so only in an empty input, and pressed twice types itself; \"ctrl+space\" works anywhere.\n");
+    s.push_str("# super_bar brings up the super bar of commands. A plain key such as / does so\n");
+    s.push_str("# only in an empty input, and pressed twice types itself; \"ctrl+space\" works anywhere.\n");
     s.push_str(&format!("super_bar = {}\n", q(&c.keys.super_bar)));
     s.push_str("# goto_tab is pressed before a digit: ctrl+g then 3 goes to tab 3 (also left/right, t new, w close).\n");
     s.push_str("# goto_tab_with is a modifier that, held with a digit, does the same in one stroke: \"alt\" or \"ctrl\".\n");

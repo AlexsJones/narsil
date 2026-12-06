@@ -313,11 +313,11 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 
 ### The super bar
 
-Every command, a few keys away. A small tab on the right of the input's frame, `` ◆ super · ` or hold / ``, is
-always there to say so. Press `` ` `` in an empty input, hold `/` down there, or click the tab,
-and the bar slides out of it: a drawer standing on the input, with the commands in a strip.
+Every command, a few keys away. A small tab on the right of the input's frame, `◆ super · /`, is
+always there to say so. Tap `/` in an empty input, or click the tab, and the bar slides out of
+it: a drawer standing on the input, with the commands in a strip.
 
-The backtick is the bar's key only while the input is empty: with something typed it is a
+The slash is the bar's key only while the input is empty: with something typed it is a
 character like any other, and pressed twice in an empty input it puts the bar away and types
 itself, so a message can still start with one. `super_bar` under `[keys]` names another key;
 one with a modifier, such as `ctrl+space`, brings the bar up whatever is typed.
@@ -380,9 +380,9 @@ they are wanted and kept until `/reload`. Esc, backspace, up or down goes back t
 Esc, a click elsewhere, or typing anything else puts the bar away.
 
 The bar stays up once the key is let go, so there is no need to keep holding it; and if the key
-is still down when the bar closes, what it goes on repeating is not typed anywhere. A `/` typed
-once is still the start of a command typed by hand, and `//` typed at the start of a message is
-two slashes: it takes the third, close behind, that only a held key sends.
+is still down when the bar closes, what it goes on repeating is not typed anywhere. A `/` with
+text already in the input, or with ctrl or alt held, is an ordinary character; so is one pasted
+in, which never comes through as a key.
 
 `/config` lists every setting in `config.toml`, in the file's order, with the comment that says what
 it is for. Enter switches a true/false setting or starts typing a new value (a list as words and
