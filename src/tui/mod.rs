@@ -365,6 +365,13 @@ struct App {
     /// When the bar began to slide out, and how long it takes: nothing in a test.
     quick_since: Instant,
     quick_slide: Duration,
+    /// What has been typed into the bar since it came up, to be put in the input if the
+    /// typing turns out to be a command written by hand; None once the bar has been moved
+    /// about in, when what was typed was for the bar. And the plain key that brought it up.
+    quick_raw: Option<String>,
+    quick_key: Option<char>,
+    /// Added to the clock that times the slashes: nothing, outside a test.
+    clock: Duration,
     /// The slashes as they arrive, to tell the key held down from the key typed.
     slashes: quick::Slashes,
     /// Set once the cluster read failed because there is no kubeconfig to
@@ -1205,6 +1212,9 @@ impl App {
             quick_tab: Rect::default(),
             quick_since: Instant::now(),
             quick_slide: quick::SLIDE,
+            quick_raw: None,
+            quick_key: None,
+            clock: Duration::ZERO,
             slashes: quick::Slashes::default(),
             k8s_no_config: false,
             run_state: "idle".into(),
@@ -3846,6 +3856,8 @@ impl App {
             return;
         }
         self.quick = Some(quick::Bar::open(&self.quick_recent));
+        self.quick_raw = Some(String::new());
+        self.quick_key = None;
         self.quick_since = Instant::now();
         self.tell_quick();
         self.dirty = true;
@@ -3859,7 +3871,7 @@ impl App {
     fn close_quick(&mut self) {
         if self.quick.take().is_some() {
             // The key may still be down: what it goes on repeating is not typing.
-            self.slashes.closed(Instant::now());
+            self.slashes.closed(self.now());
             // A theme only tried on goes back.
             self.preview_theme();
             self.dirty = true;
@@ -4010,6 +4022,27 @@ impl App {
         took
     }
 
+    /// The time, for telling a key held down from a key tapped twice.
+    fn now(&self) -> Instant {
+        Instant::now() + self.clock
+    }
+
+    /// What goes back into the input when a key the bar does not know puts it away: the key
+    /// that brought the bar up and the letters typed into it since. `/goal fix the tests`
+    /// typed straight through opens the bar on its slash and jumps about in it on `goal`,
+    /// and at the space is a command written by hand after all. Nothing once the bar has
+    /// been moved about in, or while it shows a command's choices; and with nothing typed
+    /// into it, only where `typing` says the key that follows is itself a character.
+    fn quick_restore(&self, typing: bool) -> Option<String> {
+        let raw = self.quick_raw.as_ref()?;
+        if self.quick.as_ref().is_none_or(|bar| bar.choosing().is_some()) || (raw.is_empty() && !(typing && self.quick_key.is_some())) {
+            return None;
+        }
+        let mut written: String = self.quick_key.into_iter().collect();
+        written.push_str(raw);
+        Some(written)
+    }
+
     async fn quick_does(&mut self, ev: &TermEvent) -> bool {
         let width = self.quick_at.width.max(1) as usize;
         let Some(bar) = &mut self.quick else { return false };
@@ -4057,15 +4090,30 @@ impl App {
             // The bar's own key again puts it away; a plain one is then typed, so that twice
             // is the character itself. What goes on after it is typing, not a held key.
             TermEvent::Key(key) if key.kind != KeyEventKind::Release && self.keys.action(key) == Some(Action::Super) => {
+                // The key held down, still repeating under the open bar, is not a second tap.
+                if key.code == KeyCode::Char('/') && plain_key(key) && self.slashes.repeating() {
+                    return true;
+                }
+                // With letters typed into the bar this is more of something written by hand,
+                // `/etc/hosts`: they go back into the input ahead of it.
+                let written = self.quick_restore(false);
                 self.close_quick();
                 if let (true, KeyCode::Char(c)) = (plain_key(key), key.code) {
                     self.slashes.typed();
+                    if let Some(written) = written {
+                        self.input.set(written);
+                    }
                     let mut buf = [0u8; 4];
                     self.input.insert(c.encode_utf8(&mut buf));
                 }
                 true
             }
             TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
+                // Moved about in with the arrows, the bar is being used as a bar: what was
+                // typed into it was for it.
+                if matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab) {
+                    self.quick_raw = None;
+                }
                 match key.code {
                     KeyCode::Left => bar.step(width, false),
                     KeyCode::Right => bar.step(width, true),
@@ -4090,16 +4138,32 @@ impl App {
                     KeyCode::Backspace if bar.choosing().is_some() => {
                         bar.back(width);
                     }
-                    // The key is still down, and still repeating.
-                    KeyCode::Char('/') => return true,
                     // A letter jumps to what it spells or finds, and a digit to its section.
                     KeyCode::Char(c)
                         if c.is_ascii_alphanumeric()
                             && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                            && bar.jump(width, c, Instant::now()) => {}
-                    // Anything else goes on as if the bar had not been there.
+                            && bar.jump(width, c, Instant::now()) =>
+                    {
+                        // Kept as typed, in case this is a command being written by hand; a
+                        // digit went to a section, which is the bar being used as a bar.
+                        match (&mut self.quick_raw, c.is_ascii_alphabetic()) {
+                            (Some(raw), true) => raw.push(c),
+                            _ => self.quick_raw = None,
+                        }
+                    }
+                    // Anything else goes on as if the bar had not been there: what was typed
+                    // into it is put in the input, and this key after it.
                     _ => {
+                        let typing = plain_key(key);
+                        let written = self.quick_restore(typing);
                         self.close_quick();
+                        if typing {
+                            // It is typing, and no key held down: the next slash is a slash.
+                            self.slashes.typed();
+                        }
+                        if let Some(written) = written {
+                            self.input.set(written);
+                        }
                         return false;
                     }
                 }
@@ -4121,9 +4185,15 @@ impl App {
             && key.kind != KeyEventKind::Release
             && key.code == KeyCode::Char('/')
             && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            && self.slashes.seen(Instant::now())
+            && self.slashes.seen(self.now())
         {
             return;
+        }
+        if let TermEvent::Key(key) = &ev
+            && key.kind != KeyEventKind::Release
+            && key.code != KeyCode::Char('/')
+        {
+            self.slashes.other();
         }
         if self.quick_event(&ev).await {
             return;
@@ -4308,6 +4378,19 @@ impl App {
             // with something typed it is a character like any other.
             Some(Action::Super) if self.input.is_empty() || !plain_key(&key) => {
                 self.open_quick();
+                if let (true, KeyCode::Char(c)) = (plain_key(&key), key.code) {
+                    self.quick_key = Some(c);
+                }
+                return;
+            }
+            // The slash held down. Its first repeat, coming after the keyboard's wait, looked
+            // like a second tap: it put the bar away and was typed. This one, right behind
+            // it, shows the key never came up: the slash is taken back and the bar is up
+            // again, to stay up under the repeats that follow.
+            Some(Action::Super) if key.code == KeyCode::Char('/') && self.slashes.repeating() && self.input.text == "/" => {
+                self.input.clear();
+                self.open_quick();
+                self.quick_key = Some('/');
                 return;
             }
             Some(Action::Panel) => {
@@ -6880,8 +6963,15 @@ mod tests {
             app.on_term(key(c)).await;
         }
         assert_eq!(app.quick.as_ref().unwrap().picked(), quick::Pick::Run("/doctor".into()));
-        // Again, it puts the bar away and is typed: a tap opens the bar without typing, so the
-        // second tap alone is what writes the slash.
+        app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))).await;
+        assert!(app.quick.is_none() && app.input.is_empty(), "esc leaves nothing behind");
+        // Tapped again, it puts the bar away and is typed: a tap opens the bar without
+        // typing, so the second tap alone is what writes the slash. (A moment passes between
+        // the taps, as it does between two presses of a key.)
+        app.clock += Duration::from_millis(400);
+        app.on_term(key('/')).await;
+        assert!(app.quick.is_some());
+        app.clock += Duration::from_millis(150);
         app.on_term(key('/')).await;
         assert!(app.quick.is_none());
         assert_eq!(app.input.text, "/");
@@ -6906,6 +6996,109 @@ mod tests {
         app.slashes = quick::Slashes::default();
         app.on_term(key('/')).await;
         assert_eq!(app.input.text, "/a/ and /b/", "and the old key is only a character now");
+    }
+
+    #[tokio::test]
+    async fn a_command_typed_by_hand_goes_through_the_bar_and_arrives_whole() {
+        let key = |c| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        // Typed straight through, the slash brings the bar up, the letters of the name jump
+        // about in it, and the key that is no letter shows it was a command written by hand:
+        // all of it is in the input, as if the bar had never been there.
+        for text in [
+            "/goal fix the tests",
+            "/cd ~/Code/narsil",
+            "/model son",
+            "/remember buy milk",
+            "/etc/hosts is wrong",
+            "/ a slash and a space",
+            "/./run.sh",
+            "/Users/me/notes.md",
+            "//goal",
+            "/zzz",
+        ] {
+            let mut app = app(Vec::new(), Vec::new());
+            for c in text.chars() {
+                // Someone typing: a key every so often, none on the heels of the last.
+                app.clock += Duration::from_millis(120);
+                app.on_term(key(c)).await;
+            }
+            // What is still in the bar is a name only half typed: nothing is lost, it is there to pick.
+            let (want, up) = match text {
+                "//goal" => ("/goal", false),
+                "/zzz" => ("", true),
+                other => (other, false),
+            };
+            assert_eq!((app.input.text.as_str(), app.quick.is_some()), (want, up), "typed {text:?}");
+        }
+        // And as fast as keys can come, with no time between them, nothing is lost either.
+        let mut a1 = app(Vec::new(), Vec::new());
+        for c in "/cd ~/Code".chars() {
+            a1.on_term(key(c)).await;
+        }
+        assert_eq!(a1.input.text, "/cd ~/Code");
+
+        // Used as a bar, it is one: moved about in with the arrows, what was typed was for it.
+        let mut a2 = app(Vec::new(), Vec::new());
+        for c in "/go".chars() {
+            a2.on_term(key(c)).await;
+        }
+        a2.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))).await;
+        a2.on_term(key(' ')).await;
+        assert_eq!((a2.input.text.as_str(), a2.quick.is_some()), (" ", false));
+        // Brought up by a click on its tab there is no slash to put back, only what was typed.
+        let mut a3 = app(Vec::new(), Vec::new());
+        a3.open_quick();
+        for c in "hello there".chars() {
+            a3.on_term(key(c)).await;
+        }
+        assert_eq!(a3.input.text, "hello there");
+    }
+
+    #[tokio::test]
+    async fn the_slash_held_down_keeps_the_bar_up_and_types_nothing() {
+        let slash = || TermEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        let mut app = app(Vec::new(), Vec::new());
+        // The press, the keyboard's wait before it repeats, then a repeat every 30 ms.
+        app.on_term(slash()).await;
+        assert!(app.quick.is_some());
+        app.clock += Duration::from_millis(500);
+        app.on_term(slash()).await;
+        for _ in 0..20 {
+            app.clock += Duration::from_millis(30);
+            app.on_term(slash()).await;
+            assert!(app.quick.is_some() && app.input.is_empty(), "the bar is up, and nothing is typed, however long it is held");
+        }
+        // Let go, the bar is still there to be used, and a tap later puts it away as ever.
+        app.clock += Duration::from_millis(800);
+        app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))).await;
+        assert!(app.quick.is_some());
+        app.clock += Duration::from_millis(300);
+        app.on_term(slash()).await;
+        assert_eq!((app.input.text.as_str(), app.quick.is_some()), ("/g/", false));
+    }
+
+    #[test]
+    fn a_config_kept_by_the_release_with_the_backtick_has_the_slash() {
+        let dir = std::env::temp_dir().join(format!("narsil-keys-{}-{}", std::process::id(), crate::util::new_id()));
+        let paths = Paths { config_dir: dir.join("config"), data_dir: dir.join("data"), state_dir: dir.join("state"), runtime_dir: dir.join("run") };
+        paths.ensure().unwrap();
+        let write = |key: &str| std::fs::write(paths.config_file(), format!("[keys]\nsuper_bar = \"{key}\"\n")).unwrap();
+        let slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
+        let tick = KeyEvent::new(KeyCode::Char('`'), KeyModifiers::NONE);
+        // What 0.19.0 wrote into every config it saved is read as the key that took its place.
+        write("`");
+        let cfg = Config::load(&paths).unwrap();
+        assert_eq!(cfg.keys.super_bar, "/");
+        let map = KeyMap::from_config(&cfg.keys);
+        assert_eq!((map.action(&slash), map.action(&tick)), (Some(Action::Super), None));
+        // The backtick is still there for a config that asks for it by name, and any other key as it was.
+        write("backtick");
+        let map = KeyMap::from_config(&Config::load(&paths).unwrap().keys);
+        assert_eq!((map.action(&slash), map.action(&tick)), (None, Some(Action::Super)));
+        assert!(map.problems.is_empty(), "{:?}", map.problems);
+        write("ctrl+space");
+        assert_eq!(Config::load(&paths).unwrap().keys.super_bar, "ctrl+space");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

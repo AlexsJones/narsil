@@ -25,7 +25,7 @@ Every key in this table can be changed: see [Changing the keys](#changing-the-ke
 | ctrl+o | expand or fold tool output | `expand_tools` |
 | alt+t | show or hide the model's thinking | `thinking` |
 | f2 | voice input | `voice` |
-| ` | bring up the super bar of commands: in an empty input, and pressed twice it types itself | `super_bar` |
+| / | bring up the super bar of commands: in an empty input, and pressed twice it types itself | `super_bar` |
 | ctrl+d | quit; the daemon and any running work continue | `quit` |
 
 Scrolled back to read, the page holds still while the agent goes on writing: what arrives is added
@@ -320,7 +320,15 @@ it: a drawer standing on the input, with the commands in a strip.
 The slash is the bar's key only while the input is empty: with something typed it is a
 character like any other, and pressed twice in an empty input it puts the bar away and types
 itself, so a message can still start with one. `super_bar` under `[keys]` names another key;
-one with a modifier, such as `ctrl+space`, brings the bar up whatever is typed.
+one with a modifier, such as `ctrl+space`, brings the bar up whatever is typed. (A `` ` `` there
+is read as `/`: it was the key for one release, and was written into every config that release
+saved. `backtick` means the key itself.)
+
+A command can still be typed by hand, straight through. `/goal fix the tests` brings the bar up
+on its slash and jumps about in it on `goal`; the space, which the bar has no use for, shows it
+was a command being written, and the bar goes away leaving `/goal ` in the input for the rest.
+Anything typed that way arrives whole, `/etc/hosts` too. Only once you have moved about in the
+bar with the arrows is what you typed taken to have been for the bar alone.
 
 The commands stand in sections, named on the drawer's frame, and the strip shows one section at a
 time:
@@ -379,10 +387,11 @@ they are wanted and kept until `/reload`. Esc, backspace, up or down goes back t
 
 Esc, a click elsewhere, or typing anything else puts the bar away.
 
-The bar stays up once the key is let go, so there is no need to keep holding it; and if the key
-is still down when the bar closes, what it goes on repeating is not typed anywhere. A `/` with
-text already in the input, or with ctrl or alt held, is an ordinary character; so is one pasted
-in, which never comes through as a key.
+A tap is enough, and the bar stays up once the key is let go. Held down, the key does no harm:
+its repeats, which come faster than any finger can tap, are not taken for a second tap, the
+bar stays up under them, and none of them is typed; nor is what it goes on repeating if it is
+still down when the bar closes. A `/` with text already in the input, or with ctrl or alt held,
+is an ordinary character; so is one pasted in, which never comes through as a key.
 
 `/config` lists every setting in `config.toml`, in the file's order, with the comment that says what
 it is for. Enter switches a true/false setting or starts typing a new value (a list as words and
