@@ -639,7 +639,13 @@ impl Config {
             return Ok(Config::default());
         }
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-        let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
+        let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
+        // 0.19.0 had ` for the super bar's key, and wrote it into every config it saved. It was
+        // nobody's choice, so it is read as the key that took its place; a config that does
+        // want the backtick says so by name, "backtick".
+        if cfg.keys.super_bar.trim() == "`" {
+            cfg.keys.super_bar = KeysConfig::default().super_bar;
+        }
         crate::obsidian::set_wait(cfg.obsidian.timeout_secs);
         Ok(cfg)
     }
@@ -961,6 +967,7 @@ pub fn render_config(c: &Config) -> String {
     }
     s.push_str("# super_bar brings up the super bar of commands. A plain key such as / does so\n");
     s.push_str("# only in an empty input, and pressed twice types itself; \"ctrl+space\" works anywhere.\n");
+    s.push_str("# (A ` here is read as /: it was the default for one release. \"backtick\" means the key itself.)\n");
     s.push_str(&format!("super_bar = {}\n", q(&c.keys.super_bar)));
     s.push_str("# goto_tab is pressed before a digit: ctrl+g then 3 goes to tab 3 (also left/right, t new, w close).\n");
     s.push_str("# goto_tab_with is a modifier that, held with a digit, does the same in one stroke: \"alt\" or \"ctrl\".\n");

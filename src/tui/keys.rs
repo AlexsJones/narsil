@@ -53,6 +53,8 @@ pub fn parse_chord(text: &str) -> Result<Chord, String> {
         "esc" | "escape" => KeyCode::Esc,
         "tab" => KeyCode::Tab,
         "space" => KeyCode::Char(' '),
+        // By name, for a config that would rather not write the character itself.
+        "backtick" | "grave" => KeyCode::Char('`'),
         "up" => KeyCode::Up,
         "down" => KeyCode::Down,
         "left" => KeyCode::Left,

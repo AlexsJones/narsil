@@ -13,6 +13,10 @@ const REPEAT: Duration = Duration::from_millis(200);
 /// Letters further apart than this no longer spell the same word.
 const SPELLING: Duration = Duration::from_secs(1);
 
+/// Slashes one after the other closer together than this are one key held down, and never
+/// a key tapped twice: keyboards repeat faster than this, and fingers cannot.
+const HELD: Duration = Duration::from_millis(90);
+
 /// The slashes as they arrive, to tell a key still held down from one tapped
 /// again. No terminal says when a key comes up, but every one repeats a key
 /// held down; these are told by their coming close behind the one before.
@@ -24,6 +28,11 @@ pub struct Slashes {
     /// The bar closed with the key still down: what it goes on repeating is
     /// nobody's typing.
     draining: bool,
+    /// The key before the slash that just arrived was a slash too.
+    running: bool,
+    /// The slash that just arrived is the key held down and repeating: it came straight
+    /// after another, sooner than a finger could press again.
+    repeating: bool,
 }
 
 impl Slashes {
@@ -31,6 +40,8 @@ impl Slashes {
     /// down from a bar that has since closed.
     pub fn seen(&mut self, now: Instant) -> bool {
         self.rapid = self.last.is_some_and(|at| now.duration_since(at) < REPEAT);
+        self.repeating = self.running && self.last.is_some_and(|at| now.duration_since(at) < HELD);
+        self.running = true;
         self.last = Some(now);
         self.draining &= self.rapid;
         self.draining
@@ -45,6 +56,16 @@ impl Slashes {
     /// is typing, not a key still held down from before.
     pub fn typed(&mut self) {
         self.draining = false;
+    }
+
+    /// Some other key was pressed: the next slash does not follow a slash.
+    pub fn other(&mut self) {
+        self.running = false;
+    }
+
+    /// Whether the slash that just arrived is the key held down, repeating, and not a tap.
+    pub fn repeating(&self) -> bool {
+        self.repeating
     }
 }
 
@@ -687,6 +708,34 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_key_held_down_is_told_from_a_key_tapped_twice() {
+        let t0 = Instant::now();
+        // Held: the press, the keyboard's wait, then the repeats one close behind another.
+        let mut s = Slashes::default();
+        s.seen(t0);
+        assert!(!s.repeating(), "the press");
+        s.seen(t0 + 500 * MS);
+        assert!(!s.repeating(), "the first repeat comes after the wait, and could be a second tap");
+        s.seen(t0 + 530 * MS);
+        assert!(s.repeating(), "the next, right behind it, cannot be");
+        s.seen(t0 + 560 * MS);
+        assert!(s.repeating());
+        // Tapped twice, as fast as fingers go, and again later.
+        let mut s = Slashes::default();
+        s.seen(t0);
+        s.seen(t0 + 130 * MS);
+        assert!(!s.repeating());
+        s.seen(t0 + 900 * MS);
+        assert!(!s.repeating());
+        // With another key between them two slashes are typing, however fast.
+        let mut s = Slashes::default();
+        s.seen(t0);
+        s.other();
+        s.seen(t0 + 20 * MS);
+        assert!(!s.repeating());
+    }
 
     #[test]
     fn a_key_still_down_when_the_bar_closes_types_nothing() {
