@@ -13,8 +13,9 @@ const REPEAT: Duration = Duration::from_millis(200);
 /// Letters further apart than this no longer spell the same word.
 const SPELLING: Duration = Duration::from_secs(1);
 
-/// The slashes as they arrive, to tell `/` held down from `/` typed. No
-/// terminal says when a key comes up, but every one repeats a key held down.
+/// The slashes as they arrive, to tell a key still held down from one tapped
+/// again. No terminal says when a key comes up, but every one repeats a key
+/// held down; these are told by their coming close behind the one before.
 #[derive(Default)]
 pub struct Slashes {
     last: Option<Instant>,
@@ -40,11 +41,10 @@ impl Slashes {
         self.draining = self.last.is_some_and(|at| now.duration_since(at) < REPEAT);
     }
 
-    /// Whether the slash that just arrived is the key held down: the third
-    /// in a row at the start of the input, on the heels of the second. Two
-    /// are left alone, so that a message can start with `//`.
-    pub fn held(&self, input: &str) -> bool {
-        self.rapid && input == "//"
+    /// The key was pressed again on purpose, to put the bar away and be typed: what follows it
+    /// is typing, not a key still held down from before.
+    pub fn typed(&mut self) {
+        self.draining = false;
     }
 }
 
@@ -666,7 +666,7 @@ pub fn fills(c: &Cmd) -> Option<String> {
 
 /// The always-there mark on the input's frame that the bar slides out of:
 /// what it says while the bar is away, and while it is up.
-pub const TAB_IDLE: &str = " ◆ super · hold / ";
+pub const TAB_IDLE: &str = " ◆ super ";
 pub const TAB_ACTIVE: &str = " ◆ SUPER ";
 
 /// How long the bar takes to slide out of its tab.
@@ -687,26 +687,6 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
-
-    #[test]
-    fn a_slash_held_down_is_told_from_slashes_typed() {
-        let t0 = Instant::now();
-        // Held: the first, the keyboard's wait, then the repeats close together.
-        let mut s = Slashes::default();
-        assert!(!s.seen(t0) && !s.held(""), "the first slash is typing");
-        assert!(!s.seen(t0 + 500 * MS) && !s.held("/"), "so is the second: after the wait it could be a second press");
-        assert!(!s.seen(t0 + 530 * MS) && s.held("//"), "the third, right behind it, is the key held down");
-        // Typed: `//` to start a message, even quickly, and a third slash at a finger's pace.
-        let mut s = Slashes::default();
-        s.seen(t0);
-        s.seen(t0 + 120 * MS);
-        assert!(!s.held("/"));
-        s.seen(t0 + 400 * MS);
-        assert!(!s.held("//"));
-        // Only at the start of the input.
-        s.seen(t0 + 410 * MS);
-        assert!(!s.held("a//") && !s.held("see //") && !s.held("/"));
-    }
 
     #[test]
     fn a_key_still_down_when_the_bar_closes_types_nothing() {

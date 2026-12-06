@@ -4055,10 +4055,11 @@ impl App {
                 true
             }
             // The bar's own key again puts it away; a plain one is then typed, so that twice
-            // is the character itself.
+            // is the character itself. What goes on after it is typing, not a held key.
             TermEvent::Key(key) if key.kind != KeyEventKind::Release && self.keys.action(key) == Some(Action::Super) => {
                 self.close_quick();
                 if let (true, KeyCode::Char(c)) = (plain_key(key), key.code) {
+                    self.slashes.typed();
                     let mut buf = [0u8; 4];
                     self.input.insert(c.encode_utf8(&mut buf));
                 }
@@ -4380,12 +4381,6 @@ impl App {
                 if !self.complete_command(true) {
                     self.toggle_panel();
                 }
-            }
-            // A third slash on the heels of the second is the key held down: the commands come
-            // up in the quick bar, and the slashes that led to it are taken back.
-            KeyCode::Char('/') if !ctrl && !alt && self.slashes.held(&self.input.text) => {
-                self.input.clear();
-                self.open_quick();
             }
             KeyCode::Char(c) if !ctrl && !alt => {
                 let mut buf = [0u8; 4];
@@ -5506,10 +5501,10 @@ impl App {
         let badge = Style::new().fg(Color::Black).bg(colour).add_modifier(Modifier::BOLD);
         // The tab, where the input's frame has room for it beside its own title.
         self.tell_quick();
-        // Away, the tab says how the bar is called up: its key, where it has one, and the slash.
+        // Away, the tab says how the bar is called up: its key, where it has one.
         let idle = match self.keys.label(Action::Super).as_str() {
             "unbound" => quick::TAB_IDLE.to_string(),
-            key => format!(" ◆ super · {} or hold / ", key.split(" / ").next().unwrap_or(key)),
+            key => format!(" ◆ super · {} ", key.split(" / ").next().unwrap_or(key)),
         };
         let label = if self.quick.is_some() { quick::TAB_ACTIVE } else { idle.as_str() };
         let tab_w = label.chars().count() as u16;
@@ -6713,23 +6708,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn holding_the_slash_brings_the_quick_bar_up_and_types_nothing() {
+    async fn a_tap_of_the_slash_calls_up_the_bar_and_types_nothing() {
         let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
         let slash = || TermEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        let ctrl = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::CONTROL));
         let mut app = app(Vec::new(), Vec::new());
         app.quick_at = Rect::new(0, 10, 60, 2);
 
-        // Two slashes are typing: a message can start with them. (Keys arrive here with no
-        // time between them, as a held key's repeats do.)
+        // A tap of `/` on an empty input brings the bar up, and nothing is typed.
         app.on_term(slash()).await;
-        app.on_term(slash()).await;
-        assert!(app.quick.is_none());
-        assert_eq!(app.input.text, "//");
-        // The third is the key held down: the bar comes up, the slashes are taken back, and
-        // the key repeating on under the open bar types nothing.
-        for _ in 0..6 {
-            app.on_term(slash()).await;
-        }
         assert!(app.quick.is_some() && app.input.is_empty());
 
         // Picked with the key still down: its repeats do not land in the input after the command.
@@ -6741,27 +6728,28 @@ mod tests {
         assert!(app.quick.is_none());
         assert_eq!(app.input.text, "/goal ", "no slashes after it");
 
-        // Nor does esc with the key still down bring the bar straight back.
+        // A second tap with the bar up puts the bar away and types the slash. Holding the key
+        // down goes on repeating: esc with it still down, what it repeats is not typed.
         app.input.clear();
         app.slashes = quick::Slashes::default();
-        for _ in 0..4 {
-            app.on_term(slash()).await;
-        }
-        assert!(app.quick.is_some());
+        app.on_term(slash()).await;
+        assert!(app.quick.is_some() && app.input.is_empty());
         app.on_term(key(KeyCode::Esc)).await;
         for _ in 0..6 {
             app.on_term(slash()).await;
         }
         assert!(app.quick.is_none() && app.input.is_empty());
 
-        // Once the key has come up (time has passed), a slash is a slash again, and slashes
-        // further on in what is typed never bring the bar up.
+        // With text already in the input, a slash is a character like any other.
         app.slashes = quick::Slashes::default();
-        for c in "a///".chars() {
+        for c in "a/".chars() {
             app.on_term(key(KeyCode::Char(c))).await;
         }
-        assert!(app.quick.is_none());
-        assert_eq!(app.input.text, "a///");
+        assert!(app.quick.is_none() && app.input.text == "a/");
+        // So is one with ctrl or alt held: it is no command's tap, and no character either.
+        app.input.clear();
+        app.on_term(ctrl(KeyCode::Char('/'))).await;
+        assert!(app.quick.is_none() && app.input.is_empty());
     }
 
     #[tokio::test]
@@ -6778,7 +6766,7 @@ mod tests {
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
         let input = drawn.iter().position(|r| r.contains("enter send")).unwrap();
-        assert!(drawn[input].ends_with("◆ super · ` or hold / ─┐"), "{:?}", drawn[input]);
+        assert!(drawn[input].ends_with("◆ super · / ─┐"), "{:?}", drawn[input]);
         assert!(!drawn[input - 1].contains("/goal"));
         // A click on the tab calls it up.
         let tab = app.quick_tab;
@@ -6885,23 +6873,24 @@ mod tests {
         let key = |c| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         let mut app = app(Vec::new(), Vec::new());
         // In an empty input it brings the bar up, and types nothing.
-        app.on_term(key('`')).await;
+        app.on_term(key('/')).await;
         assert!(app.quick.is_some() && app.input.is_empty());
         // The bar works as ever from there.
         for c in "doc".chars() {
             app.on_term(key(c)).await;
         }
         assert_eq!(app.quick.as_ref().unwrap().picked(), quick::Pick::Run("/doctor".into()));
-        // Again, it puts the bar away and is typed: twice is the character itself.
-        app.on_term(key('`')).await;
+        // Again, it puts the bar away and is typed: a tap opens the bar without typing, so the
+        // second tap alone is what writes the slash.
+        app.on_term(key('/')).await;
         assert!(app.quick.is_none());
-        assert_eq!(app.input.text, "`");
+        assert_eq!(app.input.text, "/");
         // With something typed it is a character like any other.
-        for c in "ls` and `pwd`".chars() {
+        for c in "a/ and /b".chars() {
             app.on_term(key(c)).await;
         }
         assert!(app.quick.is_none());
-        assert_eq!(app.input.text, "`ls` and `pwd`");
+        assert_eq!(app.input.text, "/a/ and /b");
         // A key with a modifier, bound in its place, works with text there too, and is never typed.
         let mut keys = KeysConfig::default();
         keys.super_bar = "ctrl+p".into();
@@ -6911,9 +6900,12 @@ mod tests {
         assert!(app.quick.is_some());
         app.on_term(ctrl_p()).await;
         assert!(app.quick.is_none());
-        assert_eq!(app.input.text, "`ls` and `pwd`");
-        app.on_term(key('`')).await;
-        assert_eq!(app.input.text, "`ls` and `pwd``", "and the old key is only a character now");
+        assert_eq!(app.input.text, "/a/ and /b");
+        // The old key, a plain slash with the input not empty, is only a character now. (The
+        // drain is cleared by hand: in the test no time passes between the key events.)
+        app.slashes = quick::Slashes::default();
+        app.on_term(key('/')).await;
+        assert_eq!(app.input.text, "/a/ and /b/", "and the old key is only a character now");
     }
 
     #[tokio::test]
