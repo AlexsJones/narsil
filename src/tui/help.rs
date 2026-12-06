@@ -95,7 +95,7 @@ pub fn sections(keys: &KeyMap) -> Vec<Section> {
             title: "Goals",
             rows: vec![
                 Row::new("/goal <text>", "start a goal here"),
-                Row::new("/goals", "list goals"),
+                Row::new("/goal", "list goals"),
                 Row::new("/pause", "pause this goal"),
                 Row::new("/continue", "resume it"),
             ],

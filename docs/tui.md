@@ -304,7 +304,7 @@ own under `[shell] env`, the agent's shell is left as it was.
 Slash commands complete as you type: the rest of the best match shows dimmed, tab or the right arrow
 takes it, and more tabs walk through the others. After `/cd`, tab completes folder names the same way.
 
-`/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal <objective>` `/goals`
+`/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal [objective]`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
 `/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/doctor` `/kubenodes`
@@ -335,7 +335,7 @@ time:
 
 | | Section | Commands |
 |---|---|---|
-| 1 | Goal | `/goal` `/goals` `/continue` `/pause` `/budget` `/cleargoal` `/agents` `/back` |
+| 1 | Goal | `/goal` `/continue` `/pause` `/budget` `/cleargoal` `/agents` `/back` |
 | 2 | Session | `/new` `/clear` `/sessions` `/resume` `/title` `/cd` `/compact` `/quit` |
 | 3 | Model | `/model` `/provider` `/auto` `/ask` `/voice` |
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
@@ -372,9 +372,10 @@ with nothing running, `/continue` while it is already working, and what needs a 
 there is one.
 
 **Picking.** A click or enter picks the lit command. One that takes nothing (`/trace`, `/panel`)
-runs at once. One that takes something, whether it must (`/goal`) or may (`/memory`), is put in
+runs at once. One that takes something, whether it must (`/remember`) or may (`/memory`), is put in
 the input with a space after it: type what it is to be told, or nothing, and press enter, as if
-you had typed the command by hand.
+you had typed the command by hand. `/goal` opens the list of goals, where `n` starts a new one;
+with no goals yet it waits in the input to be told what to achieve.
 
 **Choices.** A command marked `▾` has choices the bar offers itself: `/theme` the themes,
 `/model` every model the providers offer, `/provider` the providers, `/logs` errors or warnings.

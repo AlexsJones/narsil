@@ -15,8 +15,7 @@ const fn cmd(name: &'static str, args: &'static str, does: &'static str) -> Cmd 
 /// Every command, in the order they are offered when several fit what was
 /// typed: the ones reached for most come first.
 pub const COMMANDS: &[Cmd] = &[
-    cmd("/goal", "<what to achieve>", "start a goal here"),
-    cmd("/goals", "", "list goals"),
+    cmd("/goal", "[what to achieve]", "start a goal here, or list the goals"),
     cmd("/continue", "", "pick up where it stopped"),
     cmd("/compact", "", "summarize and start a fresh context"),
     cmd("/cd", "<directory>", "move this session to another directory"),
@@ -65,7 +64,7 @@ pub fn typing_command(text: &str) -> bool {
 }
 
 /// The commands that begin with what was typed. One typed in full comes
-/// first, so `/goal` offers `/goal` before `/goals`.
+/// first, ahead of any longer name that begins with it.
 pub fn matches(typed: &str) -> Vec<&'static Cmd> {
     if !typing_command(typed) {
         return Vec::new();
@@ -189,9 +188,8 @@ mod tests {
 
     #[test]
     fn what_was_typed_picks_the_commands_that_fit() {
-        assert_eq!(names("/go"), vec!["/goal", "/goals"]);
-        assert_eq!(names("/goals"), vec!["/goals"]);
-        assert_eq!(names("/goal"), vec!["/goal", "/goals"], "the one typed in full comes first");
+        assert_eq!(names("/go"), vec!["/goal"]);
+        assert!(names("/goals").is_empty(), "the old name of the list still runs, but is no longer offered");
         assert_eq!(names("/TR"), vec!["/trace"]);
         assert_eq!(names("/s"), vec!["/sessions", "/stats"]);
         assert_eq!(names("/").len(), COMMANDS.len());
@@ -205,7 +203,7 @@ mod tests {
         assert_eq!(ghost("/go").as_deref(), Some("al"));
         assert_eq!(ghost("/tr").as_deref(), Some("ace"));
         assert_eq!(ghost("/goal"), None, "nothing more to add to a full name");
-        assert_eq!(ghost("/goal ").as_deref(), Some("<what to achieve>"));
+        assert_eq!(ghost("/goal ").as_deref(), Some("[what to achieve]"));
         assert_eq!(ghost("/trace "), None, "it takes nothing");
         assert_eq!(ghost("/goal fix"), None);
         assert_eq!(ghost("/zz"), None);
@@ -215,12 +213,14 @@ mod tests {
     #[test]
     fn completing_adds_a_space_only_when_the_choice_is_settled() {
         let goal = matches("/go")[0];
-        assert_eq!(completed(goal, false), "/goal", "/goals may still be meant");
+        assert_eq!(completed(goal, false), "/goal", "another may still be meant");
         let title = matches("/ti")[0];
         assert_eq!(completed(title, true), "/title ");
         let trace = matches("/tr")[0];
         assert_eq!(completed(trace, true), "/trace");
-        assert_eq!(hint("/go", 80).as_deref(), Some("tab: /goal start a goal here · /goals"));
+        assert_eq!(hint("/go", 80).as_deref(), Some("tab: /goal start a goal here, or list the goals"));
+        let two = hint("/s", 80).unwrap();
+        assert!(two.starts_with("tab: /sessions ") && two.ends_with(" · /stats"), "{two}");
         assert!(hint("/", 40).unwrap().ends_with(" · …"));
         assert_eq!(hint("/zz", 80), None);
     }

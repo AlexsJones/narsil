@@ -374,6 +374,9 @@ struct App {
     clock: Duration,
     /// The slashes as they arrive, to tell the key held down from the key typed.
     slashes: quick::Slashes,
+    /// A second slash under the open bar, and when it came: a second tap, to put the bar away
+    /// and be typed, or the first repeat of the key held down. What follows it tells which.
+    quick_second: Option<Instant>,
     /// Set once the cluster read failed because there is no kubeconfig to
     /// infer; the strip then stays away rather than complain, until a read
     /// succeeds (through the /kubenodes window) or narsil restarts.
@@ -932,7 +935,11 @@ impl Tabs {
                         next = pushes.try_recv().ok();
                     }
                 }
-                _ = frames.tick(), if self.app().sliding() => self.app().dirty = true,
+                _ = frames.tick(), if self.app().sliding() || self.app().quick_second.is_some() => {
+                    let app = self.app();
+                    app.second_tap_due();
+                    app.dirty = true;
+                }
                 Some((id, msg)) = background.recv() => {
                     if let Some((_, app)) = self.tabs.iter_mut().find(|(tab, _)| *tab == id) {
                         app.on_background(msg).await;
@@ -1216,6 +1223,7 @@ impl App {
             quick_key: None,
             clock: Duration::ZERO,
             slashes: quick::Slashes::default(),
+            quick_second: None,
             k8s_no_config: false,
             run_state: "idle".into(),
             overlay: Overlay::None,
@@ -3482,7 +3490,13 @@ impl App {
 
     fn open_goals(&mut self) {
         match self.store.goal_list(true) {
-            Ok(list) if list.is_empty() => self.flash("no goals yet; start one with /goal <objective>"),
+            Ok(list) if list.is_empty() => {
+                // Nothing to list: the command waits in the input to be told what to achieve.
+                self.flash("no goals yet: say what to achieve");
+                if self.input.is_empty() {
+                    self.input.set("/goal ".to_string());
+                }
+            }
             Ok(list) => self.overlay = Overlay::Goals { list, sel: 0 },
             Err(e) => self.error(format!("{e:#}")),
         }
@@ -3586,12 +3600,10 @@ impl App {
                     self.error(format!("{e:#}"));
                 }
             }
+            // With nothing to achieve it lists the goals there are. `/goals` is its old name.
             "/goals" => self.open_goals(),
+            "/goal" if arg.is_empty() => self.open_goals(),
             "/goal" => {
-                if arg.is_empty() {
-                    self.flash("usage: /goal <what the agent should achieve>");
-                    return;
-                }
                 let added = self.conn.call(Command::GoalAdd { objective: arg.to_string(), cwd: self.cwd.clone(), model: None }).await;
                 match added {
                     Ok(v) => {
@@ -3858,6 +3870,7 @@ impl App {
         self.quick = Some(quick::Bar::open(&self.quick_recent));
         self.quick_raw = Some(String::new());
         self.quick_key = None;
+        self.quick_second = None;
         self.quick_since = Instant::now();
         self.tell_quick();
         self.dirty = true;
@@ -3868,7 +3881,34 @@ impl App {
         self.quick.is_some() && self.quick_since.elapsed() < self.quick_slide
     }
 
+    /// The slash that came under the open bar has had nothing on its heels: it was a second
+    /// tap, and no key held down.
+    fn second_tap_due(&mut self) {
+        if self.quick_second.is_some_and(|at| self.now().saturating_duration_since(at) >= quick::HELD) {
+            self.second_tap();
+        }
+    }
+
+    /// The slash tapped a second time puts the bar away and is typed, so that twice is the
+    /// character itself. With letters typed into the bar this is more of something written
+    /// by hand, `/etc/hosts`: they go back into the input ahead of it.
+    fn second_tap(&mut self) {
+        if self.quick_second.take().is_none() {
+            return;
+        }
+        let written = self.quick_restore(false);
+        self.close_quick();
+        // What goes on after it is typing, not a held key.
+        self.slashes.typed();
+        if let Some(written) = written {
+            self.input.set(written);
+        }
+        self.input.insert("/");
+        self.dirty = true;
+    }
+
     fn close_quick(&mut self) {
+        self.quick_second = None;
         if self.quick.take().is_some() {
             // The key may still be down: what it goes on repeating is not typing.
             self.slashes.closed(self.now());
@@ -4091,7 +4131,13 @@ impl App {
             // is the character itself. What goes on after it is typing, not a held key.
             TermEvent::Key(key) if key.kind != KeyEventKind::Release && self.keys.action(key) == Some(Action::Super) => {
                 // The key held down, still repeating under the open bar, is not a second tap.
-                if key.code == KeyCode::Char('/') && plain_key(key) && self.slashes.repeating() {
+                if key.code == KeyCode::Char('/') && plain_key(key) {
+                    // A slash is not acted on at once. The first repeat of a key held down
+                    // comes after the keyboard's wait and looks like a second tap: taken for
+                    // one, it put the bar away, and the repeat behind it brought the bar up
+                    // again. So it waits a moment for that repeat, which shows the key never
+                    // came up; with none, it was a tap.
+                    self.quick_second = (!self.slashes.repeating()).then(|| self.now());
                     return true;
                 }
                 // With letters typed into the bar this is more of something written by hand,
@@ -4194,6 +4240,12 @@ impl App {
             && key.code != KeyCode::Char('/')
         {
             self.slashes.other();
+        }
+        // A key after the slash that was waiting to be told from a held one: unless it is that
+        // key repeating, the slash was a tap, and comes first.
+        let held = matches!(&ev, TermEvent::Key(key) if key.code == KeyCode::Char('/') && self.slashes.repeating());
+        if !held && matches!(&ev, TermEvent::Paste(_) | TermEvent::Key(KeyEvent { kind: KeyEventKind::Press | KeyEventKind::Repeat, .. })) {
+            self.second_tap();
         }
         if self.quick_event(&ev).await {
             return;
@@ -4706,6 +4758,7 @@ impl App {
         let page = self.view_h.saturating_sub(4).max(1);
         let mut open: Option<String> = None;
         let mut goal_action: Option<(String, &'static str)> = None;
+        let mut new_goal = false;
         let agent_ids: Vec<String> = self.my_agents().iter().map(|a| a.id.clone()).collect();
         let mut open_agent: Option<String> = None;
         let mut open_provider: Option<String> = None;
@@ -4741,6 +4794,7 @@ impl App {
                     }
                 }
                 KeyCode::Char('x') => goal_action = list.get(*sel).map(|g| (g.id.clone(), "cancel")),
+                KeyCode::Char('n') => new_goal = true,
                 _ => {}
             },
             Overlay::Text { scroll, lines, .. } => match code {
@@ -4784,6 +4838,11 @@ impl App {
                 data.seek_current();
                 self.overlay = Overlay::Models(data);
             }
+        }
+        if new_goal {
+            // A new one, from the list of them: the command waits in the input for what to achieve.
+            self.overlay = Overlay::None;
+            self.input.set("/goal ".to_string());
         }
         if let Some((id, action)) = goal_action {
             match self.conn.call(Command::GoalAction { id, action: action.into() }).await {
@@ -6317,7 +6376,7 @@ impl App {
                     .map(|g| format!("{}  {:<9} turn {:<4} {}", g.id, g.status, g.iterations, first_line(&g.objective, 60)))
                     .collect(),
                 Some(*sel),
-                "enter open · p pause/resume · x cancel · esc close",
+                "enter open · n new · p pause/resume · x cancel · esc close",
             ),
             Overlay::Agents { sel } => {
                 let clock = now();
@@ -6863,7 +6922,7 @@ mod tests {
         assert!(drawn[input].ends_with("◆ SUPER ─┐"), "{:?}", drawn[input]);
         assert!(drawn[input - 3].starts_with("╭ ◆ SUPER ") && drawn[input - 3].ends_with("esc ╮"), "{:?}", drawn[input - 3]);
         assert!(drawn[input - 3].contains("─ 1 Goal  2 Session  3 Model  4 Memory  5 View  6 Inspect  7 System ─"), "{:?}", drawn[input - 3]);
-        assert!(drawn[input - 2].starts_with("│ /goal  /goals  /continue "), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 2].starts_with("│ /goal  /continue  /pause "), "{:?}", drawn[input - 2]);
         assert!(drawn[input - 2].ends_with('│'), "the section fits: nothing is out of sight: {:?}", drawn[input - 2]);
         assert!(drawn[input - 1].contains("↑↓ sections · ←→ commands"), "{:?}", drawn[input - 1]);
         assert!(drawn[input - 1].starts_with("│ move the mouse across, or type a letter"), "{:?}", drawn[input - 1]);
@@ -6973,6 +7032,8 @@ mod tests {
         assert!(app.quick.is_some());
         app.clock += Duration::from_millis(150);
         app.on_term(key('/')).await;
+        app.clock += quick::HELD;
+        app.second_tap_due();
         assert!(app.quick.is_none());
         assert_eq!(app.input.text, "/");
         // With something typed it is a character like any other.
@@ -7055,6 +7116,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_with_nothing_to_achieve_lists_the_goals() {
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        // Picked on the bar it runs as it stands, and is not left in the input to be finished.
+        let mut bar = quick::Bar::open(&[]);
+        bar.step(100, true);
+        assert_eq!(bar.picked(), quick::Pick::Run("/goal".into()));
+        // With no goals there is no list to show: the command waits to be told what to achieve.
+        let mut app = app(Vec::new(), Vec::new());
+        app.command("/goal").await;
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.input.text, "/goal ");
+        // From the list, n starts a new one the same way. The old name of the list still runs.
+        for line in ["/goal", "/goals"] {
+            app.input.clear();
+            app.overlay = Overlay::Goals { list: Vec::new(), sel: 0 };
+            app.on_term(key(KeyCode::Char('n'))).await;
+            assert!(matches!(app.overlay, Overlay::None), "{line}");
+            assert_eq!(app.input.text, "/goal ", "{line}");
+            app.input.clear();
+            app.command(line).await;
+            assert_eq!(app.input.text, "/goal ", "{line}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_slash_held_down_keeps_the_bar_up_and_types_nothing() {
         let slash = || TermEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         let mut app = app(Vec::new(), Vec::new());
@@ -7063,6 +7149,9 @@ mod tests {
         assert!(app.quick.is_some());
         app.clock += Duration::from_millis(500);
         app.on_term(slash()).await;
+        // The first repeat could be a second tap. The bar does not go away and come back
+        // while that is found out: it stays where it is.
+        assert!(app.quick.is_some() && app.input.is_empty(), "the bar is not put away on the first repeat");
         for _ in 0..20 {
             app.clock += Duration::from_millis(30);
             app.on_term(slash()).await;
@@ -7074,6 +7163,11 @@ mod tests {
         assert!(app.quick.is_some());
         app.clock += Duration::from_millis(300);
         app.on_term(slash()).await;
+        // A tap is known for one when nothing has come on its heels.
+        app.second_tap_due();
+        assert!(app.quick.is_some(), "not yet: a repeat could still follow");
+        app.clock += quick::HELD;
+        app.second_tap_due();
         assert_eq!((app.input.text.as_str(), app.quick.is_some()), ("/g/", false));
     }
 
@@ -7250,7 +7344,6 @@ mod tests {
         // With no session there is nothing to continue: it says so, is passed over, and enter
         // on it does nothing.
         app.on_term(key(KeyCode::Char('1'))).await;
-        app.on_term(key(KeyCode::Right)).await;
         app.on_term(key(KeyCode::Right)).await;
         assert!(about(&app).starts_with("/budget "), "/continue and /pause are passed over: {}", about(&app));
         for c in "con".chars() {

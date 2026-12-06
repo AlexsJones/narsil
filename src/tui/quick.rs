@@ -15,7 +15,7 @@ const SPELLING: Duration = Duration::from_secs(1);
 
 /// Slashes one after the other closer together than this are one key held down, and never
 /// a key tapped twice: keyboards repeat faster than this, and fingers cannot.
-const HELD: Duration = Duration::from_millis(90);
+pub const HELD: Duration = Duration::from_millis(90);
 
 /// The slashes as they arrive, to tell a key still held down from one tapped
 /// again. No terminal says when a key comes up, but every one repeats a key
@@ -82,7 +82,7 @@ const fn section(name: &'static str, commands: &'static [&'static str]) -> Secti
 /// Every command, in the section it is found under. The order they are
 /// offered in when typed by hand is `COMMANDS`' own, and is not this one.
 pub const SECTIONS: &[Section] = &[
-    section("Goal", &["/goal", "/goals", "/continue", "/pause", "/budget", "/cleargoal", "/agents", "/back"]),
+    section("Goal", &["/goal", "/continue", "/pause", "/budget", "/cleargoal", "/agents", "/back"]),
     section("Session", &["/new", "/clear", "/sessions", "/resume", "/title", "/cd", "/compact", "/quit"]),
     section("Model", &["/model", "/provider", "/auto", "/ask", "/voice"]),
     section("Memory", &["/memory", "/remember", "/forget", "/vault"]),
@@ -102,7 +102,7 @@ const CHOOSERS: &[&str] = &["/theme", "/model", "/provider", "/logs"];
 
 /// The commands that, run with nothing after them, open a window to choose in: picked on
 /// the bar they run so, instead of waiting in the input to be told what they could take.
-const WINDOWS: &[&str] = &["/kubeconfig"];
+const WINDOWS: &[&str] = &["/goal", "/kubeconfig"];
 
 /// Where a command is in `COMMANDS`, by its name.
 pub fn find(name: &str) -> Option<usize> {
@@ -795,18 +795,18 @@ mod tests {
         let width = 100;
         let mut bar = Bar::open(&[]);
         assert_eq!((bar.sel(), lit(&bar, width).len()), (None, 0), "nothing is lit until the pointer or a key says so");
-        assert_eq!(shown(&bar, width), " /goal  /goals  /continue  /pause  /budget  /cleargoal  /agents  /back ");
+        assert_eq!(shown(&bar, width), " /goal  /continue  /pause  /budget  /cleargoal  /agents  /back ");
         assert_eq!(bar.more(width), (false, false));
         // A strip that fits holds still under the pointer.
         assert!(bar.point(width, 0));
         assert_eq!(lit(&bar, width), vec![" /goal "]);
         assert!(bar.point(width, 8));
-        assert_eq!(lit(&bar, width), vec![" /goals "]);
-        assert!(bar.point(width, 70));
+        assert_eq!(lit(&bar, width), vec![" /continue "]);
+        assert!(bar.point(width, 62));
         assert_eq!(name(&bar), "/back");
         assert!(shown(&bar, width).starts_with(" /goal "));
         // Past its end the pointer is over nothing, and nothing is lit.
-        assert!(!bar.point(width, 71) && !bar.point(width, 500));
+        assert!(!bar.point(width, 63) && !bar.point(width, 500));
         assert_eq!((bar.sel(), bar.picked()), (None, Pick::Nothing));
         bar.point(0, 3); // no room at all: nothing to do, and nothing to divide by
         assert!(bar.point(1, 0));
@@ -859,11 +859,11 @@ mod tests {
         let mut bar = Bar::open(&[]);
         bar.told(vec![(at("/back"), "only inside a subagent".into()), (at("/goal"), "for the test".into())], vec![(at("/auto"), "on now".into())]);
         bar.step(width, true);
-        assert_eq!(name(&bar), "/goals", "the first that applies");
+        assert_eq!(name(&bar), "/continue", "the first that applies");
         bar.step(width, false);
         assert_eq!((name(&bar), bar.section()), ("/help", "System"));
         bar.step(width, true);
-        for _ in 0..5 {
+        for _ in 0..4 {
             bar.step(width, true);
         }
         assert_eq!(name(&bar), "/agents");
@@ -871,7 +871,7 @@ mod tests {
         assert_eq!((name(&bar), bar.section()), ("/new", "Session"), "past /back and on into the next section");
         // The pointer can still rest on it, to be told why not.
         bar.show_section(100, 0);
-        assert!(bar.point(100, 70));
+        assert!(bar.point(100, 62));
         assert_eq!(bar.about().as_deref(), Some("/back · return from a subagent · not now: only inside a subagent"));
         assert_eq!(bar.picked(), Pick::Nothing);
         assert_eq!(bar.pieces(100).last().unwrap(), &(" /back ".to_string(), Look::LitOff));
