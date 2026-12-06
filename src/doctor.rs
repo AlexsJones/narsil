@@ -97,13 +97,6 @@ async fn daemon(paths: &Paths) -> Check {
     let active = status["running"].as_array().map(|a| a.len()).unwrap_or(0);
     let version = status["version"].as_str().unwrap_or("?");
     let text = format!("running, pid {}, version {version}, {active} session(s) active", status["pid"]);
-    if version != env!("CARGO_PKG_VERSION") {
-        return Check::new("daemon", Level::Warn, text).with(format!(
-            "it is not the version this narsil is ({}): `narsil restart`, or /daemonrestart, starts the daemon as this one; \
-             sessions and work in flight are kept",
-            env!("CARGO_PKG_VERSION")
-        ));
-    }
     match service::outdated(&status) {
         Some(why) => Check::new("daemon", Level::Warn, text).with(why),
         None => Check::new("daemon", Level::Good, text),

@@ -285,11 +285,11 @@ async fn handle(
         tracing::debug!(session, goal, command = name.split([' ', '{', '(']).next().unwrap_or(""), "request from a client");
     }
     match cmd {
-        Command::Ping => Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id() })),
+        Command::Ping => Ok(json!({ "version": crate::VERSION, "pid": std::process::id() })),
         Command::Status => {
             let cfg = engine.cfg();
             Ok(json!({
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::VERSION,
                 "pid": std::process::id(),
                 "uptime_secs": started.elapsed().as_secs(),
                 "model": cfg.model.default,

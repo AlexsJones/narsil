@@ -279,7 +279,20 @@ pub async fn update(paths: &Paths, opts: Opts) -> Result<()> {
     if !restarted.success() {
         bail!("narsil was updated, but the daemon did not restart: run `narsil restart`");
     }
+    // A restart that brought back another program has not put the update to work.
+    let running = crate::service::ping(paths).await;
+    let running = running.as_ref().and_then(|s| s["version"].as_str());
+    if let Some(why) = still_another(now.strip_prefix("narsil ").unwrap_or(&now), running, crate::service::unit_runs_other_than(&launcher).as_deref()) {
+        bail!("{why}");
+    }
     Ok(())
+}
+
+/// What went wrong if, after the update and the restart, the daemon is not the version the
+/// program now is. `updated` is empty when the program would not say, and nothing is known.
+fn still_another(updated: &str, running: Option<&str>, unit: Option<&Path>) -> Option<String> {
+    let running = running.filter(|r| !updated.is_empty() && *r != updated)?;
+    Some(format!("narsil was updated, but the restart did not put it to work: {}", crate::service::another_version(running, updated, unit)))
 }
 
 #[cfg(test)]
@@ -307,6 +320,16 @@ mod tests {
         std::fs::write(root.join(".crates2.json"), r#"{"installs":{"ripgrep 14.0.0 (registry+x)":{}}}"#).unwrap();
         assert_eq!(detect(&exe), Install::Standalone { exe: exe.clone() }, "cargo put other things here, but not narsil");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_update_fails_when_the_old_daemon_comes_back() {
+        let unit = Path::new("/home/me/.cargo/bin/narsil");
+        let said = still_another("0.20.0", Some("0.15.0"), Some(unit)).expect("the old daemon is still running");
+        assert!(said.contains("0.15.0") && said.contains("/home/me/.cargo/bin/narsil") && said.contains("narsil service install"), "{said}");
+        assert_eq!(still_another("0.20.0", Some("0.20.0"), Some(unit)), None, "the daemon is the new version, whoever runs it");
+        assert_eq!(still_another("0.20.0", None, None), None, "a daemon that does not answer is another matter");
+        assert_eq!(still_another("", Some("0.15.0"), None), None, "nothing to compare with");
     }
 
     #[test]

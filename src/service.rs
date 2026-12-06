@@ -56,11 +56,19 @@ fn running_managed() -> bool {
 /// The program the unit runs, when it is not the one running now: `narsil restart` from a new
 /// build then starts the old one, since the unit names its program in full.
 fn unit_runs_another() -> Option<PathBuf> {
+    unit_runs_other_than(&std::env::current_exe().ok()?)
+}
+
+/// The program the unit runs, when it is not `ours`. After an update the program to ask about
+/// is the new one, which is not the file this process runs from.
+pub fn unit_runs_other_than(ours: &std::path::Path) -> Option<PathBuf> {
+    if !managed() {
+        return None;
+    }
     let unit = std::fs::read_to_string(unit_path()).ok()?;
     let theirs = if MAC { plist_program(&unit)? } else { PathBuf::from(unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?.strip_suffix(" daemon")?) };
-    let ours = std::env::current_exe().ok()?;
-    let same = |a: &PathBuf, b: &PathBuf| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
-    (!same(&theirs, &ours)).then_some(theirs)
+    let same = theirs.canonicalize().ok().zip(ours.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    (!same).then_some(theirs)
 }
 
 fn systemctl(args: &[&str]) -> Result<bool> {
@@ -127,11 +135,34 @@ pub fn program() -> std::path::PathBuf {
     if started_as.components().count() > 1 && started_as.exists() { started_as } else { "narsil".into() }
 }
 
-/// What to say if the running daemon was started before the narsil program
-/// on disk was last replaced (an upgrade, a rebuild): it is still the old
-/// version, and none of what is new is in force until it is restarted.
+/// What to say when the daemon is one version of narsil and the program talking to it another.
+/// A restart only helps if it starts this program: a unit that names another one (a second
+/// install, say Homebrew's beside cargo's) starts that one again, however often it is restarted.
+pub fn another_version(daemon: &str, ours: &str, unit: Option<&std::path::Path>) -> String {
+    match unit {
+        Some(theirs) => format!(
+            "the daemon is narsil {daemon} and this program is narsil {ours}. The {} unit runs {}, not this program, \
+             so `narsil restart` starts that one again: update it, or run `narsil service install` and then `narsil restart` \
+             to run the daemon from here. Sessions and work in flight are kept.",
+            manager(),
+            theirs.display()
+        ),
+        None => format!(
+            "the daemon is narsil {daemon} and this program is narsil {ours}. Run `narsil restart` (or /daemonrestart in the TUI) \
+             to start the daemon as this one: sessions and work in flight are kept."
+        ),
+    }
+}
+
+/// What to say if the running daemon is not the narsil program on disk: it
+/// is another version, or it was started before the program was last replaced
+/// (an upgrade, a rebuild) and is still the old one. None of what is new is in
+/// force until the daemon is this program.
 /// `status` is what the daemon answered to a status request.
 pub fn outdated(status: &serde_json::Value) -> Option<String> {
+    if let Some(daemon) = status["version"].as_str().filter(|v| *v != crate::VERSION) {
+        return Some(another_version(daemon, crate::VERSION, unit_runs_another().as_deref()));
+    }
     let up = Duration::from_secs(status["uptime_secs"].as_u64()?);
     let started = std::time::SystemTime::now().checked_sub(up)?;
     let replaced = std::env::current_exe().ok()?.metadata().ok()?.modified().ok()?;
@@ -391,5 +422,22 @@ mod tests {
         let job = plist(&exe, std::path::Path::new("/tmp/narsil.log"), "/opt/homebrew/bin:/usr/bin");
         assert_eq!(plist_program(&job), Some(exe));
         assert!(job.contains("<string>/Users/a &amp; b/.cargo/bin/narsil</string>\n<string>daemon</string>"));
+    }
+
+    #[test]
+    fn a_daemon_of_another_version_is_reported_whenever_it_started() {
+        // Started a moment ago, so by the clock alone it would pass for current.
+        let status = serde_json::json!({ "version": "0.0.1", "uptime_secs": 1 });
+        let said = outdated(&status).expect("another version is outdated");
+        assert!(said.contains("the daemon is narsil 0.0.1"), "{said}");
+        assert!(said.contains(crate::VERSION), "{said}");
+    }
+
+    #[test]
+    fn a_unit_that_runs_another_program_is_named_since_a_restart_would_not_help() {
+        let said = another_version("0.15.0", "0.20.0", Some(std::path::Path::new("/home/me/.cargo/bin/narsil")));
+        assert!(said.contains("/home/me/.cargo/bin/narsil") && said.contains("narsil service install"), "{said}");
+        let said = another_version("0.15.0", "0.20.0", None);
+        assert!(said.contains("narsil restart") && !said.contains("service install"), "{said}");
     }
 }
