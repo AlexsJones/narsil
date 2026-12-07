@@ -83,6 +83,10 @@ needs ffmpeg as well.
 `docs/screenshots/vault.sh` films the `/vault` window for `docs/img/vault.gif`, with a vault whose
 drive goes away and comes back.
 
+`docs/screenshots/packs.sh` makes the pack screenshots (`pack-*.png` and `packs.png`): it adds the
+[demo pack](https://github.com/AlexsJones/narsil-demo-pack) through the `/packs` window and opens
+its `/sites` window. The pack's data is made up, so the pictures come out the same each time.
+
 ## Releasing
 
 The git tag is the version. Pushing one releases it:

@@ -11,6 +11,16 @@ brew install AlexsJones/narsil/narsil
 narsil pack add acme/narsil-acme       # owner/repo on GitHub, cloned over SSH; or any git url or path
 ```
 
+To see one before writing one, add the [demo pack](https://github.com/AlexsJones/narsil-demo-pack),
+a made-up inventory of sites, racks and machines. It is public, small enough to read in a few
+minutes, and meant to be copied: see [Make your own](#make-your-own).
+
+```sh
+narsil pack add https://github.com/AlexsJones/narsil-demo-pack
+```
+
+<p align="center"><img src="img/pack-view.png" alt="The demo pack's /sites window: five sites in a table, each with its city, stage, racks, machines and a mark for how its machines stand" width="880"></p>
+
 `narsil pack add` clones the pack and shows what it will run on your machine: its build command, its
 MCP servers, its slash commands, and its context files with roughly what they add to every call.
 Nothing is kept until you say yes.
@@ -58,6 +68,8 @@ the two are both there, so that its commands never call a server it did not brin
 `/packs` (in the super bar under System) is the same in a window. It lists the packs with what the
 selected one brings, or why it is not in use.
 
+<p align="center"><img src="img/packs.png" alt="The /packs window: the demo pack listed as on, at its commit, with the server, the two commands and the context file it brings" width="880"></p>
+
 | | |
 | --- | --- |
 | `a`, or enter on the last row | Add a pack: type where to clone it from, then a branch or tag if not the default |
@@ -67,7 +79,11 @@ selected one brings, or why it is not in use.
 | `r` | Read the packs again |
 
 Adding and updating show what the pack will run, as on the command line, and ask in the window:
-`y` trusts it, and `n` or esc does not. The window stays while a clone or a build is under way. A
+`y` trusts it, and `n` or esc does not.
+
+<p align="center"><img src="img/pack-trust.png" alt="The /packs window adding the demo pack: its MCP server, its two commands and its context file are listed above the question whether to trust it" width="880"></p>
+
+The window stays while a clone or a build is under way. A
 repository that asks for a password or passphrase cannot be reached from here, as there is nowhere
 to type it: add that one with `narsil pack add` in a terminal. To move a pack to another branch or
 tag, use `narsil pack update <name> --rev`.
@@ -170,6 +186,8 @@ carrying `"narsil.view": 1`, the window draws it as a table. Otherwise it shows 
   osl1`). A page can return another view, so a pack can follow its own links as far as it likes.
 - `/` filters the rows, and `r` calls the tool again.
 
+<p align="center"><img src="img/pack-open.png" alt="A rack of the demo pack's site osl1, opened from the sites window: its machines with their role, CPUs, GPUs and state, and the trail Sites, osl1, r02 in the title" width="880"></p>
+
 Return text alongside the view (in `content`) so that the agent, which reads text, gets something
 useful when it calls the same tool. A view is for you; the text is for the model.
 
@@ -180,6 +198,40 @@ declined, because nobody is in a session to answer it. Keep the tools behind com
 Only a pack's own servers are called this way, and only the tools the pack lets them offer
 (`tools`). A window waits on one call at a time: calling again (`r`, another page, another
 command) stops the call before, as does closing narsil.
+
+## Make your own
+
+The quickest way is to copy the [demo pack](https://github.com/AlexsJones/narsil-demo-pack): a
+`pack.toml`, a server of under 200 lines of Python with no dependencies, the JSON it reads, and a
+page of context. Its README walks through each file.
+
+1. **Copy it and rename it.** Set `name` in `pack.toml` to your own. The server becomes
+   `<name>-<server>` and its tools `mcp__<name>-<server>__*`.
+2. **Write the tools** over what your organisation has: an inventory API, a CLI, a database. See
+   [Writing the server](#writing-the-server). If the server needs compiling or installing, give
+   `pack.toml` a `[build]` command.
+3. **Return a view** from the tools behind slash commands, with text beside it for the agent: see
+   [Drawing a view](#drawing-a-view). Mark the tools that only read with `readOnlyHint`.
+4. **Add the commands** to `pack.toml`: a name, the tool it calls, and how what is typed fills the
+   tool's input.
+5. **Write the context**: what your organisation's words mean and which tool answers which
+   question. It is carried on every call, so keep it short.
+6. **Try it from your checkout.** A pack is pinned to a commit, so commit first:
+
+   ```sh
+   git commit -am "my pack"
+   narsil pack add ~/code/my-pack
+   narsil pack update my-pack          # after each further commit
+   ```
+
+   Start narsil again to see its commands. They are in completion, in `/help`, and in a section of
+   the super bar named after the pack:
+
+   <p align="center"><img src="img/pack-super.png" alt="The super bar with a Demo section after narsil's own, holding the demo pack's /sites and /site commands" width="880"></p>
+
+7. **Push it to a private repository** on your own git host. Colleagues add it with
+   `narsil pack add your-org/your-pack`, and move to a new version with `narsil pack update`,
+   which shows what changed and asks again.
 
 ## Writing the server
 

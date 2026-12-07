@@ -28,7 +28,8 @@ brew install AlexsJones/narsil/narsil && narsil setup
 - **Your organisation's own functionality, kept private.** A [pack](docs/packs.md) is a private git
   repository that adds your own tools, slash commands and context to the same narsil everyone
   installs: `narsil pack add your-org/narsil-pack`. Whoever can read the repository can add it, and
-  none of it ships in narsil.
+  none of it ships in narsil. The [demo pack](https://github.com/AlexsJones/narsil-demo-pack) is
+  one to try and to copy.
 - **More engine, less weight.** Pi leaves out subagents and plans; narsil ships both, with MCP
   sign-in and unattended goals. Hermes runs on a Python stack; narsil is one Rust binary with
   nothing else to install. Claude Code carries 25 to 30 thousand tokens on every call; narsil
