@@ -92,6 +92,7 @@ fn a_pack_is_added_trusted_used_updated_and_removed() {
     assert!(!fine && said.contains("pass --yes"), "{said}");
     assert!(said.contains("acme-inv") && said.contains("/sites <stage>") && said.contains("context/acme.md"), "what it will run is shown first: {said}");
     assert!(!clone.exists(), "a pack not trusted is not kept");
+    assert!(said.contains(&format!("{}/server.sh", clone.display())) && !said.contains(".adding-"), "paths as they will be once kept: {said}");
 
     let added = narsil.ok(&cwd, &["pack", "add", &source, "--yes"]);
     assert!(added.contains("added the acme pack"), "{added}");
