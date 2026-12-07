@@ -159,3 +159,94 @@ fn a_pack_is_added_trusted_used_updated_and_removed() {
     assert!(narsil.ok(&cwd, &["pack", "list"]).contains("no packs added"));
     narsil.stop();
 }
+
+/// A pack with no server of its own to run: a command, and a build that copies `version` to
+/// `built`, so what was last built can be read back.
+fn make_small_pack(base: &Path, name: &str, command: &str) -> std::path::PathBuf {
+    let src = base.join(format!("{name}-pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    let manifest = format!(
+        "name = \"{name}\"\n[build]\ncommand = [\"sh\", \"build.sh\"]\n[mcp.servers.inv]\ncommand = \"/bin/cat\"\n[[commands]]\nname = \"{command}\"\ntool = \"t\"\n"
+    );
+    std::fs::write(src.join("pack.toml"), manifest).unwrap();
+    std::fs::write(src.join("build.sh"), "cp version built\n").unwrap();
+    std::fs::write(src.join("version"), "one\n").unwrap();
+    std::fs::write(src.join(".gitignore"), "built\n").unwrap();
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "--quiet", "-m", "first"]);
+    src
+}
+
+#[test]
+fn what_goes_wrong_with_a_pack_leaves_the_others_and_what_was_trusted_as_they_were() {
+    let narsil = Narsil::new();
+    let cwd = narsil.dir("work");
+    let base = narsil.home().parent().unwrap().to_path_buf();
+    let packs = narsil.home().join("data/packs");
+    let registry = narsil.home().join("config/packs.toml");
+    let on = |name: &str, rev: &str| format!("{name}  on  {}", &rev[..10]);
+
+    let acme = make_small_pack(&base, "acme", "/sites");
+    narsil.ok(&cwd, &["pack", "add", &acme.to_string_lossy(), "--yes"]);
+    let first = git(&acme, &["rev-parse", "HEAD"]);
+    assert_eq!(std::fs::read_to_string(packs.join("acme/built")).unwrap(), "one\n");
+
+    // An update nobody could be asked about leaves the pack in use, at what was trusted.
+    std::fs::write(acme.join("version"), "two\n").unwrap();
+    git(&acme, &["commit", "--quiet", "-am", "two"]);
+    let (fine, said) = narsil.try_run(&cwd, &["pack", "update", "acme"]);
+    assert!(!fine && said.contains("pass --yes") && said.contains("left at"), "{said}");
+    let listed = narsil.ok(&cwd, &["pack", "list"]);
+    assert!(listed.contains(&on("acme", &first)) && !listed.contains("not in use"), "{listed}");
+
+    // A build that fails on update leaves what the trusted commit built, built again from it.
+    std::fs::write(acme.join("build.sh"), "cp version built\nexit 1\n").unwrap();
+    git(&acme, &["commit", "--quiet", "-am", "a build that fails"]);
+    let (fine, said) = narsil.try_run(&cwd, &["pack", "update", "acme", "--yes"]);
+    assert!(!fine && said.contains("build failed") && said.contains("not updated: acme"), "{said}");
+    assert!(narsil.ok(&cwd, &["pack", "list"]).contains(&on("acme", &first)));
+    assert_eq!(std::fs::read_to_string(packs.join("acme/built")).unwrap(), "one\n", "not what the failed build left");
+
+    // A packs.toml that cannot be read is not written over, and with it the packs it names.
+    let good = std::fs::read_to_string(&registry).unwrap();
+    let beta = make_small_pack(&base, "beta", "/racks");
+    std::fs::write(&registry, format!("{good}\nrev = oops\n")).unwrap();
+    for args in [&["pack", "add", &beta.to_string_lossy(), "--yes"][..], &["pack", "remove", "acme"], &["pack", "disable", "acme"], &["pack", "update", "--yes"]] {
+        let (fine, said) = narsil.try_run(&cwd, args);
+        assert!(!fine && said.contains("mend it"), "{args:?}: {said}");
+    }
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), format!("{good}\nrev = oops\n"));
+    assert!(!packs.join("beta").exists());
+    std::fs::write(&registry, &good).unwrap();
+
+    // What an add that was cut short left behind does not stand in the way of adding it.
+    std::fs::create_dir_all(packs.join("beta")).unwrap();
+    std::fs::write(packs.join("beta/half"), "an add that never finished").unwrap();
+    narsil.ok(&cwd, &["pack", "add", &beta.to_string_lossy(), "--yes"]);
+    assert!(!packs.join("beta/half").exists() && packs.join("beta/built").exists());
+
+    // A pack whose build fails as it is added is not kept, and can be added once mended.
+    let gamma = make_small_pack(&base, "gamma", "/pools");
+    std::fs::write(gamma.join("build.sh"), "exit 1\n").unwrap();
+    git(&gamma, &["commit", "--quiet", "-am", "a build that fails"]);
+    let (fine, said) = narsil.try_run(&cwd, &["pack", "add", &gamma.to_string_lossy(), "--yes"]);
+    assert!(!fine && said.contains("build failed"), "{said}");
+    assert!(!packs.join("gamma").exists());
+
+    // Two packs may not bring the same command: the second is refused before it is trusted.
+    let delta = make_small_pack(&base, "delta", "/sites");
+    let (fine, said) = narsil.try_run(&cwd, &["pack", "add", &delta.to_string_lossy(), "--yes"]);
+    assert!(!fine && said.contains("/sites is also the acme pack's"), "{said}");
+    assert!(!packs.join("delta").exists());
+
+    // One pack that cannot be updated does not hold up the ones after it.
+    std::fs::write(beta.join("version"), "two\n").unwrap();
+    git(&beta, &["commit", "--quiet", "-am", "two"]);
+    let second = git(&beta, &["rev-parse", "HEAD"]);
+    let (fine, said) = narsil.try_run(&cwd, &["pack", "update", "--yes"]);
+    assert!(!fine && said.contains("not updated: acme"), "{said}");
+    let listed = narsil.ok(&cwd, &["pack", "list"]);
+    assert!(listed.contains(&on("acme", &first)) && listed.contains(&on("beta", &second)), "{listed}");
+    assert_eq!(std::fs::read_to_string(packs.join("beta/built")).unwrap(), "two\n");
+}

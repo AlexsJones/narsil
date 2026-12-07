@@ -276,8 +276,9 @@ enum Bg {
     /// A pod's logs, read for the /kubenodes window.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
     K8sLogs(k8sview::LogKey, Result<Vec<String>, String>),
-    /// What a pack's tool answered, for the page of the pack window with this id.
-    Pack(u64, Result<Value, String>),
+    /// What a pack's tool answered: the pack window and the page of it the call was for,
+    /// and the answer.
+    Pack(u64, u64, Result<Value, String>),
 }
 
 /// What to open once the model lists have arrived.
@@ -2423,8 +2424,12 @@ impl App {
                     view.got_logs(key, result);
                 }
             }
-            Bg::Pack(id, result) => {
-                if let Overlay::Pack(view) = &mut self.overlay {
+            Bg::Pack(window, id, result) => {
+                // Only for the window that asked: one closed since, with another open in
+                // its place, would otherwise be shown the first one's answer.
+                if let Overlay::Pack(view) = &mut self.overlay
+                    && view.window == window
+                {
                     view.got(id, result);
                     self.dirty = true;
                 }
@@ -3898,10 +3903,12 @@ impl App {
             packview::Act::Nothing => {}
             packview::Act::Close => self.overlay = Overlay::None,
             packview::Act::Call { id, call } => {
+                let Overlay::Pack(view) = &self.overlay else { return };
+                let window = view.window;
                 let (tx, conn) = (self.bg_tx.clone(), self.conn.clone());
                 tokio::spawn(async move {
                     let result = conn.call(Command::McpCall { server: call.server, tool: call.tool, input: call.input }).await.map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Bg::Pack(id, result));
+                    let _ = tx.send(Bg::Pack(window, id, result));
                 });
             }
         }
