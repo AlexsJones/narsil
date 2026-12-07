@@ -7,6 +7,9 @@ server's tools are offered to every session, subagents and goals included, as
 A server is either remote, reached at a `url` over Streamable HTTP, or local, a `command` that
 narsil starts and talks to over stdio.
 
+A [pack](packs.md) can bring servers too. They are listed here with the pack's name beside them,
+and are switched off by disabling the pack rather than the server.
+
 ## Notion
 
 ```sh

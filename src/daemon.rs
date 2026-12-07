@@ -240,6 +240,20 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
             continue;
         }
         let reply = match serde_json::from_str::<Request>(&line) {
+            // A tool may take minutes; the client's other requests are not held up behind it.
+            Ok(Request { id, cmd: Command::McpCall { server, tool, input } }) => {
+                let (engine, out_tx) = (engine.clone(), out_tx.clone());
+                tokio::spawn(async move {
+                    let reply = match mcp_call(&engine, server, tool, input).await {
+                        Ok(data) => ServerMsg::Reply { id, ok: true, data, error: String::new() },
+                        Err(e) => ServerMsg::Reply { id, ok: false, data: Value::Null, error: format!("{e:#}") },
+                    };
+                    if let Ok(text) = serde_json::to_string(&reply) {
+                        let _ = out_tx.send(text);
+                    }
+                });
+                continue;
+            }
             Ok(req) => {
                 let id = req.id;
                 match handle(&engine, req.cmd, &attached, &shutdown, started).await {
@@ -257,6 +271,23 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
     pusher.abort();
     drop(out_tx);
     let _ = writer.await;
+}
+
+/// Call an MCP server's tool for the user, outside any session (`Command::McpCall`).
+async fn mcp_call(engine: &Arc<Engine>, server: String, tool: String, input: Value) -> Result<Value> {
+    let cfg = engine.cfg();
+    match cfg.mcp.servers.get(&server) {
+        None => bail!("no MCP server `{server}` is configured"),
+        Some(s) if !s.enabled => bail!("`{server}` is disabled"),
+        Some(_) => {}
+    }
+    let input = if input.is_object() { input } else { json!({}) };
+    // Nobody is in a session to answer a server's question here, so it is declined.
+    let ask = |_form: crate::mcp::Form| -> futures_util::future::BoxFuture<'static, Option<crate::mcp::Reply>> { Box::pin(async { None }) };
+    let cancel = CancellationToken::new();
+    tracing::info!(server, tool, "tool called for the user");
+    let r = crate::mcp::call(&engine.paths, &cfg, &server, &tool, input, &cancel, &ask).await.map_err(crate::mcp::explained)?;
+    Ok(json!({ "text": r.text, "is_error": r.is_error, "structured": r.structured }))
 }
 
 async fn handle(
@@ -316,8 +347,11 @@ async fn handle(
             Ok(json!(crate::activity::bucket(&calls, now, bucket_ms, buckets)))
         }
         Command::McpAction { name, action } => {
-            if !engine.cfg().mcp.servers.contains_key(&name) {
+            let Some(server) = engine.cfg().mcp.servers.get(&name).cloned() else {
                 bail!("no MCP server `{name}` is configured");
+            };
+            if matches!(action.as_str(), "enable" | "disable" | "remove") {
+                crate::pack::owned(&server, &name)?;
             }
             match action.as_str() {
                 "enable" | "disable" => engine.update_config(|cfg| {
@@ -359,6 +393,7 @@ async fn handle(
             })?;
             Ok(json!(crate::mcp::servers(&engine.paths, &engine.cfg())))
         }
+        Command::McpCall { server, tool, input } => mcp_call(engine, server, tool, input).await,
         Command::SessionCreate { cwd, title, model } => {
             let session = engine.create_chat_session(&cwd, title, model)?;
             Ok(json!({ "session": session }))

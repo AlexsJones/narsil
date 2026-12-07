@@ -59,6 +59,10 @@ pub enum Command {
     McpAction { name: String, action: String },
     /// Add an MCP server to config.toml and reach it.
     McpAdd { name: String, server: crate::config::McpServerConfig },
+    /// Call one of an MCP server's tools for the user, outside any session:
+    /// a pack's slash command. Answers with the tool's text, whether it is an
+    /// error, and its structured content (`null` if it gave none).
+    McpCall { server: String, tool: String, input: Value },
 }
 
 #[derive(Serialize, Deserialize, Debug)]

@@ -129,6 +129,8 @@ impl Tool {
 pub struct CallResult {
     pub text: String,
     pub is_error: bool,
+    /// The tool's `structuredContent`, as it gave it: what a pack's view is drawn from.
+    pub structured: Option<Value>,
 }
 
 /// How many times one tool call may come back asking for more input.
@@ -670,7 +672,7 @@ pub fn render_result(result: &Value) -> CallResult {
             parts.push(s.to_string());
         }
     }
-    CallResult { text: parts.join("\n"), is_error }
+    CallResult { text: parts.join("\n"), is_error, structured: result.get("structuredContent").cloned() }
 }
 
 // ---------------------------------------------------------------------------

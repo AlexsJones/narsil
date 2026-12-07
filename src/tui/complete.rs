@@ -57,6 +57,45 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/quit", "", "leave; work continues"),
 ];
 
+/// Other names the commands answer to, which a pack may not take either.
+pub const ALIASES: &[&str] = &["/?", "/exit", "/q", "/goals", "/c", "/models", "/providers", "/mem", "/k8snodes"];
+
+/// Whether `name` is one of narsil's own commands, by its name or another it answers to.
+pub fn builtin(name: &str) -> bool {
+    COMMANDS.iter().any(|c| c.name == name) || ALIASES.contains(&name)
+}
+
+/// narsil's own commands followed by the packs', and how to call each of the packs'.
+struct WithPacks {
+    all: &'static [Cmd],
+    calls: Vec<crate::pack::PackCommand>,
+}
+
+static PACKS: std::sync::OnceLock<WithPacks> = std::sync::OnceLock::new();
+
+/// Take up the commands of the packs in use, after narsil's own. Done once, as
+/// the TUI starts: the list is handed out as `'static` from then on.
+pub fn add_packs(packs: &[crate::pack::Pack]) {
+    let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
+    let calls: Vec<crate::pack::PackCommand> = packs.iter().flat_map(|p| p.commands.iter().cloned()).filter(|c| !builtin(&c.name)).collect();
+    let all: Vec<Cmd> = COMMANDS
+        .iter()
+        .map(|c| cmd(c.name, c.args, c.does))
+        .chain(calls.iter().map(|c| Cmd { name: leak(&c.name), args: leak(&c.args), does: leak(&c.does) }))
+        .collect();
+    let _ = PACKS.set(WithPacks { all: Box::leak(all.into_boxed_slice()), calls });
+}
+
+/// Every command there is: narsil's own (`COMMANDS`, in its order), then the packs'.
+pub fn commands() -> &'static [Cmd] {
+    PACKS.get().map_or(COMMANDS, |p| p.all)
+}
+
+/// How to call a pack's command, by its name.
+pub fn pack_command(name: &str) -> Option<&'static crate::pack::PackCommand> {
+    PACKS.get()?.calls.iter().find(|c| c.name == name)
+}
+
 /// True while the text is a command name still being typed: it starts with a
 /// slash and has no space yet.
 pub fn typing_command(text: &str) -> bool {
@@ -70,7 +109,7 @@ pub fn matches(typed: &str) -> Vec<&'static Cmd> {
         return Vec::new();
     }
     let typed = typed.to_lowercase();
-    let mut found: Vec<&'static Cmd> = COMMANDS.iter().filter(|c| c.name.starts_with(&typed)).collect();
+    let mut found: Vec<&'static Cmd> = commands().iter().filter(|c| c.name.starts_with(&typed)).collect();
     found.sort_by_key(|c| c.name != typed);
     found
 }
@@ -82,7 +121,7 @@ pub fn ghost(text: &str) -> Option<String> {
         return (first.name.len() > text.len()).then(|| first.name[text.len()..].to_string());
     }
     let name = text.strip_suffix(' ')?;
-    let known = COMMANDS.iter().find(|c| c.name == name)?;
+    let known = commands().iter().find(|c| c.name == name)?;
     (!known.args.is_empty()).then(|| known.args.to_string())
 }
 

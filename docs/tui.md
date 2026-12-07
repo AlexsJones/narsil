@@ -311,6 +311,9 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/kubeconfig [context]` `/auto` `/ask`
 `/reload` `/daemonrestart` `/title <text>` `/help`.
 
+[Packs](packs.md) add commands of their own. They complete like the rest, are listed in `/help`
+under "From packs", and get a section of the super bar named after the pack.
+
 ### The super bar
 
 Every command, a few keys away. A small tab on the right of the input's frame, `◆ super · /`, is

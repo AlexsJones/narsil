@@ -25,6 +25,10 @@ brew install AlexsJones/narsil/narsil && narsil setup
   every request: calls, tokens, how much was cached. Checked against what five providers report.
 - **Any model, hosted or local.** Switch mid-task, including between providers. It will tell you
   which local model your machine can run an agent on.
+- **Your organisation's own functionality, kept private.** A [pack](docs/packs.md) is a private git
+  repository that adds your own tools, slash commands and context to the same narsil everyone
+  installs: `narsil pack add your-org/narsil-pack`. Whoever can read the repository can add it, and
+  none of it ships in narsil.
 - **More engine, less weight.** Pi leaves out subagents and plans; narsil ships both, with MCP
   sign-in and unattended goals. Hermes runs on a Python stack; narsil is one Rust binary with
   nothing else to install. Claude Code carries 25 to 30 thousand tokens on every call; narsil
@@ -120,6 +124,7 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Context cohesion](docs/context.md) | What is in front of the agent at each step, and what is kept out |
 | [Obsidian](docs/obsidian.md) | Your vault as the first place to look; closing parts of it |
 | [MCP servers](docs/mcp.md) | Notion, Gmail and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
+| [Packs](docs/packs.md) | Your organisation's own tools, slash commands and context, from a private git repository |
 | [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
 | [Observability](docs/observability.md) | Traces, logs, status and totals |
 | [The terminal UI](docs/tui.md) | Tabs, keys, commands, the side panel |

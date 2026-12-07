@@ -62,6 +62,7 @@ narsil memory list | add | search | rm | sync | restore
 narsil work [item title]                    # this directory's work graph, or one item in full
 narsil config path | show | edit [config|soul|agents]
 narsil mcp list | add | login | tools | rm # MCP servers: Notion, Gmail, or any other
+narsil pack list | add | update | remove   # your organisation's own tools and commands, from git
 narsil doctor                              # config, backend reachability, daemon, sudo
 narsil trace [id]                          # the tree of what a session or goal did, with timings
 narsil stats --since 24h                   # time and tokens per model, time and failures per tool
