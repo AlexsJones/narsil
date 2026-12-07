@@ -10,6 +10,7 @@ All under `~/.config/narsil/` (`narsil config path` prints the exact locations):
 | `SOUL.md` | Who the agent is with you: voice, how it gives feedback, how it exercises judgment. |
 | `AGENTS.md` | Standing operating instructions: how to work, what to be careful with, when to save memory. |
 | `credentials.toml` | API keys, mode 0600. Environment variables named in `config.toml` take precedence. |
+| `packs.toml` | The [packs](packs.md) added, and the commit of each that was trusted. Written by `narsil pack`. |
 | `./AGENTS.md` | Per-project instructions, read from the working directory upward. |
 
 `SOUL.md` and `AGENTS.md` are read when a session's context is built, so edits apply to new sessions
@@ -70,6 +71,6 @@ The model is still sent what a tool returned, unmasked, because it may need it. 
 provider never saw a particular credential, keep it somewhere the agent has no reason to read.
 `mask_secrets = false` under `[permissions]` turns the masking off.
 
-Also configured in `config.toml`: [the Obsidian vault](obsidian.md), [MCP servers](mcp.md), [key bindings](tui.md),
+Also configured in `config.toml`: [the Obsidian vault](obsidian.md), [MCP servers](mcp.md) (and, outside it, [packs](packs.md)), [key bindings](tui.md),
 [what is logged](observability.md), [limits on goals](continuity.md#goals), and
 [llmfit, for questions about local models](local-models.md).

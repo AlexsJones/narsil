@@ -151,6 +151,11 @@ pub struct McpServerConfig {
     /// (as Google's Workspace servers do), so in `ask` mode narsil does not
     /// ask first as well.
     pub server_approves: bool,
+    /// The pack it came from (see `pack.rs`); empty for config.toml's own.
+    /// A pack's servers are added when the configuration is read and never
+    /// written back to config.toml.
+    #[serde(skip)]
+    pub pack: String,
 }
 
 impl Default for McpServerConfig {
@@ -167,6 +172,7 @@ impl Default for McpServerConfig {
             tools: Vec::new(),
             timeout_secs: 0,
             server_approves: false,
+            pack: String::new(),
         }
     }
 }
@@ -634,6 +640,17 @@ impl Default for TuiConfig {
 
 impl Config {
     pub fn load(paths: &Paths) -> Result<Config> {
+        let mut cfg = Config::load_own(paths)?;
+        // The packs' servers, beside config.toml's own; a server config.toml
+        // names itself keeps the name.
+        for (name, server) in crate::pack::servers(paths) {
+            cfg.mcp.servers.entry(name).or_insert(server);
+        }
+        Ok(cfg)
+    }
+
+    /// What config.toml itself says, without what packs add.
+    fn load_own(paths: &Paths) -> Result<Config> {
         let file = paths.config_file();
         if !file.exists() {
             return Ok(Config::default());
@@ -924,7 +941,8 @@ pub fn render_config(c: &Config) -> String {
     s.push_str("# A remote server has a `url` (Streamable HTTP); one that needs OAuth is signed in to with\n");
     s.push_str("# `narsil mcp login <name>`. A local server has a `command` (stdio). `narsil mcp add notion`\n");
     s.push_str("# adds Notion's hosted server, `narsil mcp add gmail` Google's Gmail one. See docs/mcp.md.\n");
-    for (name, m) in &c.mcp.servers {
+    let own: Vec<_> = c.mcp.servers.iter().filter(|(_, m)| m.pack.is_empty()).collect();
+    for (name, m) in &own {
         s.push_str(&format!("[mcp.servers.{}]\n", toml_key(name)));
         s.push_str(&format!("enabled = {}\n", m.enabled));
         if !m.url.is_empty() || m.command.is_empty() {
@@ -951,7 +969,7 @@ pub fn render_config(c: &Config) -> String {
         s.push_str("# Seconds to wait for a tool call. 0: 300.\n");
         s.push_str(&format!("timeout_secs = {}\n\n", m.timeout_secs));
     }
-    if c.mcp.servers.is_empty() {
+    if own.is_empty() {
         s.push('\n');
     }
 

@@ -110,6 +110,9 @@ pub struct ServerInfo {
     /// For an OAuth server that narsil holds a sign-in for: the account, if
     /// the server said (else empty). None: not signed in.
     pub signed_in: Option<String>,
+    /// The pack it comes from; empty for config.toml's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pack: String,
 }
 
 /// What a server offered when last asked, and for which configuration.
@@ -665,6 +668,7 @@ pub fn servers(paths: &Paths, cfg: &Config) -> Vec<ServerInfo> {
             signed_in: uses_oauth(s)
                 .then(|| oauth::grant(paths, name).filter(|g| !g.access_token.is_empty()).map(|g| g.account))
                 .flatten(),
+            pack: s.pack.clone(),
         })
         .collect()
 }

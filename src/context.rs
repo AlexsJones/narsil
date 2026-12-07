@@ -179,6 +179,12 @@ pub fn build_system_prompt(cfg: &Config, paths: &Paths, store: &Store, session: 
         s.push_str("\n\n# Operating instructions (AGENTS.md, written by the user)\n");
         s.push_str(&agents);
     }
+    for pack in crate::pack::load(paths) {
+        for (file, text) in &pack.context {
+            s.push_str(&format!("\n\n# From the {} pack ({file})\n", pack.name));
+            s.push_str(text.trim());
+        }
+    }
     for (file, text) in project_files(cfg, cwd) {
         s.push_str(&format!("\n\n# Project instructions ({})\n", file.display()));
         s.push_str(text.trim());

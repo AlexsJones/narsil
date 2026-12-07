@@ -91,7 +91,8 @@ impl McpView {
                     State::Failed(_) | State::NeedsLogin => "!",
                     State::Connecting | State::SigningIn(_) | State::Idle => "…",
                 };
-                format!("{mark} {:<width$}  {}   {}", s.name, status(s), s.target)
+                let from = if s.pack.is_empty() { String::new() } else { format!("   (from the {} pack)", s.pack) };
+                format!("{mark} {:<width$}  {}   {}{from}", s.name, status(s), s.target)
             })
             .collect();
         lines.push(match &self.typing {
@@ -265,6 +266,7 @@ mod tests {
             oauth,
             tools: 3,
             signed_in: None,
+            pack: String::new(),
         }
     }
 

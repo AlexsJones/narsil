@@ -4,7 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use super::complete::{COMMANDS, Cmd};
+use super::complete::{Cmd, commands};
+#[cfg(test)]
+use super::complete::COMMANDS;
 
 /// Slashes closer together than this are a key held down and repeating, not
 /// a key pressed again: keyboards repeat many times faster, fingers do not.
@@ -91,6 +93,33 @@ pub const SECTIONS: &[Section] = &[
     section("System", &["/doctor", "/config", "/reload", "/keys", "/mcp", "/daemonrestart", "/help"]),
 ];
 
+static WITH_PACKS: std::sync::OnceLock<&'static [Section]> = std::sync::OnceLock::new();
+
+/// The sections with the packs' commands after them: a section to each pack
+/// while there are digits to go round (one to a section), or else one for all.
+pub fn add_packs(packs: &[crate::pack::Pack]) {
+    let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
+    let names = |p: &crate::pack::Pack| -> Vec<&'static str> { p.commands.iter().filter(|c| super::complete::pack_command(&c.name).is_some()).map(|c| leak(&c.name)).collect() };
+    let mut all: Vec<Section> = SECTIONS.iter().map(|s| section(s.name, s.commands)).collect();
+    let packs: Vec<&crate::pack::Pack> = packs.iter().filter(|p| !names(p).is_empty()).collect();
+    if SECTIONS.len() + packs.len() <= 9 {
+        for p in packs {
+            let mut title = p.name.clone();
+            title[..1].make_ascii_uppercase();
+            all.push(section(leak(&title), Box::leak(names(p).into_boxed_slice())));
+        }
+    } else {
+        let every: Vec<&'static str> = packs.iter().flat_map(|p| names(p)).collect();
+        all.push(section("Packs", Box::leak(every.into_boxed_slice())));
+    }
+    let _ = WITH_PACKS.set(Box::leak(all.into_boxed_slice()));
+}
+
+/// Every section: narsil's own (`SECTIONS`), then the packs'.
+pub fn sections() -> &'static [Section] {
+    WITH_PACKS.get().copied().unwrap_or(SECTIONS)
+}
+
 /// The section of the commands run last, in front of the others once there are any.
 const RECENT: &str = "Recent";
 
@@ -104,14 +133,14 @@ const CHOOSERS: &[&str] = &["/theme", "/model", "/provider", "/logs"];
 /// the bar they run so, instead of waiting in the input to be told what they could take.
 const WINDOWS: &[&str] = &["/goal", "/kubeconfig"];
 
-/// Where a command is in `COMMANDS`, by its name.
+/// Where a command is in `commands()`, by its name.
 pub fn find(name: &str) -> Option<usize> {
-    COMMANDS.iter().position(|c| c.name == name)
+    commands().iter().position(|c| c.name == name)
 }
 
 /// Whether the bar offers choices for command `i`.
 pub fn offers(i: usize) -> bool {
-    CHOOSERS.contains(&COMMANDS[i].name)
+    CHOOSERS.contains(&commands()[i].name)
 }
 
 /// A command run just now goes to the front of the ones run last.
@@ -249,7 +278,7 @@ impl Bar {
         if !recent.is_empty() {
             groups.push(Group { name: RECENT, key: '0', items: recent.to_vec() });
         }
-        for (n, s) in SECTIONS.iter().enumerate() {
+        for (n, s) in sections().iter().enumerate() {
             let items = s.commands.iter().filter_map(|name| find(name)).collect();
             groups.push(Group { name: s.name, key: char::from_digit(n as u32 + 1, 10).unwrap_or('?'), items });
         }
@@ -298,9 +327,9 @@ impl Bar {
     /// with a space either side and a mark if it has choices; or a command and its choices.
     fn labels(&self) -> Vec<String> {
         match &self.choices {
-            Some(ch) => std::iter::once(COMMANDS[ch.cmd].name).chain(ch.items.iter().map(String::as_str)).map(|l| format!(" {l} ")).collect(),
+            Some(ch) => std::iter::once(commands()[ch.cmd].name).chain(ch.items.iter().map(String::as_str)).map(|l| format!(" {l} ")).collect(),
             None => {
-                let label = |i: &usize| if offers(*i) { format!(" {}▾ ", COMMANDS[*i].name) } else { format!(" {} ", COMMANDS[*i].name) };
+                let label = |i: &usize| if offers(*i) { format!(" {}▾ ", commands()[*i].name) } else { format!(" {} ", commands()[*i].name) };
                 self.groups[self.sec].items.iter().map(label).collect()
             }
         }
@@ -455,14 +484,14 @@ impl Bar {
     fn keys(&self) -> Vec<(String, String)> {
         match &self.choices {
             Some(ch) => {
-                let bare = COMMANDS[ch.cmd].name[1..].to_string();
+                let bare = commands()[ch.cmd].name[1..].to_string();
                 std::iter::once(bare).chain(ch.items.iter().map(|v| v.to_lowercase())).map(|name| (name.clone(), name)).collect()
             }
             None => self
                 .order()
                 .into_iter()
                 .map(|i| {
-                    let c = &COMMANDS[i];
+                    let c = &commands()[i];
                     (c.name[1..].to_string(), format!("{} {} {}", &c.name[1..], c.args, c.does).to_lowercase())
                 })
                 .collect(),
@@ -578,7 +607,7 @@ impl Bar {
     /// What enter, or a click on what is lit, comes to.
     pub fn picked(&self) -> Pick {
         if let Some(ch) = &self.choices {
-            let c = &COMMANDS[ch.cmd];
+            let c = &commands()[ch.cmd];
             return match ch.sel.checked_sub(1).and_then(|i| ch.items.get(i)) {
                 Some(value) => Pick::Run(format!("{} {value}", c.name)),
                 None => fills(c).map_or_else(|| Pick::Run(c.name.to_string()), Pick::Fill),
@@ -589,10 +618,10 @@ impl Bar {
             Pick::Nothing
         } else if offers(i) {
             Pick::Choices(i)
-        } else if WINDOWS.contains(&COMMANDS[i].name) {
-            Pick::Run(COMMANDS[i].name.to_string())
+        } else if WINDOWS.contains(&commands()[i].name) {
+            Pick::Run(commands()[i].name.to_string())
         } else {
-            fills(&COMMANDS[i]).map_or_else(|| Pick::Run(COMMANDS[i].name.to_string()), Pick::Fill)
+            fills(&commands()[i]).map_or_else(|| Pick::Run(commands()[i].name.to_string()), Pick::Fill)
         }
     }
 
@@ -651,7 +680,7 @@ impl Bar {
     /// would run.
     pub fn about(&self) -> Option<String> {
         if let Some(ch) = &self.choices {
-            let c = &COMMANDS[ch.cmd];
+            let c = &commands()[ch.cmd];
             return Some(match ch.sel.checked_sub(1).and_then(|i| ch.items.get(i)) {
                 Some(value) if ch.current.as_ref() == Some(value) => format!("{} {value} · in use now", c.name),
                 Some(value) => format!("{} {value}", c.name),
@@ -660,7 +689,7 @@ impl Bar {
             });
         }
         let i = self.sel()?;
-        let mut out = said(&COMMANDS[i]);
+        let mut out = said(&commands()[i]);
         if let Some((_, state)) = self.state.iter().find(|(s, _)| *s == i) {
             out.push_str(&format!(" · {state}"));
         }

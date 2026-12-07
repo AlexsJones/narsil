@@ -10,6 +10,7 @@ pub mod k8sview;
 mod keys;
 mod mcp;
 mod models;
+mod packview;
 mod quick;
 mod render;
 mod settings;
@@ -60,6 +61,8 @@ pub struct Opts {
 
 enum Overlay {
     None,
+    /// What a pack's command answered, drawn: see `packview`.
+    Pack(packview::PackView),
     Sessions { list: Vec<Session>, sel: usize },
     Goals { list: Vec<Goal>, sel: usize },
     /// The subagents of the session on screen, read live at draw time.
@@ -273,6 +276,8 @@ enum Bg {
     /// A pod's logs, read for the /kubenodes window.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
     K8sLogs(k8sview::LogKey, Result<Vec<String>, String>),
+    /// What a pack's tool answered, for the page of the pack window with this id.
+    Pack(u64, Result<Value, String>),
 }
 
 /// What to open once the model lists have arrived.
@@ -1094,8 +1099,17 @@ impl Tabs {
     }
 }
 
+/// Whether `name` is one of narsil's own slash commands, which a pack may not take.
+pub fn builtin_command(name: &str) -> bool {
+    complete::builtin(name)
+}
+
 pub async fn run(paths: Paths, cfg: Config, opts: Opts) -> Result<()> {
     let store = Store::open(&paths.db_file())?;
+    // The packs' commands, beside narsil's own, for as long as this TUI runs.
+    let packs = crate::pack::load(&paths);
+    complete::add_packs(&packs);
+    quick::add_packs(&packs);
     let keys = Arc::new(KeyMap::from_config(&cfg.keys));
     let (push_tx, pushes) = mpsc::unbounded_channel();
     let (bg_tx, background) = mpsc::unbounded_channel();
@@ -2407,6 +2421,12 @@ impl App {
             Bg::K8sLogs(key, result) => {
                 if let Overlay::K8s(view) = &mut self.overlay {
                     view.got_logs(key, result);
+                }
+            }
+            Bg::Pack(id, result) => {
+                if let Overlay::Pack(view) = &mut self.overlay {
+                    view.got(id, result);
+                    self.dirty = true;
                 }
             }
         }
@@ -3855,9 +3875,36 @@ impl App {
                 self.live_view = Some((cmd, Instant::now(), working));
                 self.overlay = Overlay::Text { title: title.into(), scroll: if working { lines.len() } else { 0 }, lines };
             }
-            other => self.flash(format!("unknown command {other}; /help lists them")),
+            other => match complete::pack_command(other) {
+                Some(pc) => self.open_pack(pc, arg),
+                None => self.flash(format!("unknown command {other}; /help lists them")),
+            },
         }
         self.dirty = true;
+    }
+
+    /// Open the window for a pack's command: call its tool with what was typed after it.
+    fn open_pack(&mut self, pc: &crate::pack::PackCommand, arg: &str) {
+        let call = packview::Call { server: pc.server.clone(), tool: pc.tool.clone(), input: pc.input_for(arg) };
+        let title = if arg.is_empty() { pc.name.clone() } else { format!("{} {arg}", pc.name) };
+        let (view, act) = packview::PackView::new(title, call);
+        self.overlay = Overlay::Pack(view);
+        self.pack_act(act);
+    }
+
+    /// Do what the pack window asked for.
+    fn pack_act(&mut self, act: packview::Act) {
+        match act {
+            packview::Act::Nothing => {}
+            packview::Act::Close => self.overlay = Overlay::None,
+            packview::Act::Call { id, call } => {
+                let (tx, conn) = (self.bg_tx.clone(), self.conn.clone());
+                tokio::spawn(async move {
+                    let result = conn.call(Command::McpCall { server: call.server, tool: call.tool, input: call.input }).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Bg::Pack(id, result));
+                });
+            }
+        }
     }
 
     // ---- input ------------------------------------------------------------
@@ -3984,7 +4031,7 @@ impl App {
             .quick
             .as_ref()
             .and_then(|bar| bar.choosing())
-            .filter(|(cmd, _)| complete::COMMANDS[*cmd].name == "/theme")
+            .filter(|(cmd, _)| complete::commands()[*cmd].name == "/theme")
             .map(|(_, name)| name.map(str::to_string));
         let want = match trying {
             Some(name) => {
@@ -4008,7 +4055,7 @@ impl App {
         // Before the bar has been drawn there is only the window's width to go by.
         let width = if self.quick_at.width > 0 { self.quick_at.width } else { self.last_width.saturating_sub(2).max(1) } as usize;
         let in_use = self.model_in_use();
-        let (items, current, waiting): (Vec<String>, Option<String>, bool) = match complete::COMMANDS[cmd].name {
+        let (items, current, waiting): (Vec<String>, Option<String>, bool) = match complete::commands()[cmd].name {
             "/theme" => (theme::names().into_iter().map(str::to_string).collect(), Some(theme::current().to_string()), false),
             "/logs" => (vec!["errors".into(), "warnings".into()], None, false),
             "/provider" => (self.cfg.providers.keys().cloned().collect(), in_use.split('/').next().map(str::to_string), false),
@@ -4548,6 +4595,13 @@ impl App {
             self.dirty = true;
             return;
         }
+        if let Overlay::Pack(view) = &mut self.overlay {
+            // Letters are the filter while it is typed, so this window has its own keys.
+            let act = view.key(key);
+            self.pack_act(act);
+            self.dirty = true;
+            return;
+        }
         if let Overlay::Mcp(view) = &mut self.overlay {
             // Letters are text while a server is typed, so this window has its own keys.
             match view.key(key) {
@@ -4775,7 +4829,7 @@ impl App {
                 KeyCode::Enter => open_provider = data.all.get(*sel).map(|p| p.name.clone()),
                 _ => {}
             },
-            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) | Overlay::Config(_) => {}
+            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) | Overlay::Config(_) | Overlay::Pack(_) => {}
             Overlay::Sessions { list, sel } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(list.len().saturating_sub(1)),
@@ -6410,6 +6464,7 @@ impl App {
             }
             Overlay::Vault(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
             Overlay::Mcp(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
+            Overlay::Pack(view) => (view.title(), view.lines(), view.sel(), view.hint()),
             Overlay::Providers { data, sel } => (
                 "providers".into(),
                 data.provider_lines(),

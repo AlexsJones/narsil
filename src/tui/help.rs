@@ -43,6 +43,20 @@ impl Help {
 
 /// The manual, with the live key bindings filled in.
 pub fn sections(keys: &KeyMap) -> Vec<Section> {
+    let mut all = manual(keys);
+    // The packs' commands, after the manual's own: what each pack says of them.
+    let packs: Vec<Row> = super::complete::commands()
+        .iter()
+        .filter(|c| super::complete::pack_command(c.name).is_some())
+        .map(|c| Row::new(format!("{} {}", c.name, c.args).trim_end().to_string(), c.does))
+        .collect();
+    if !packs.is_empty() {
+        all.push(Section { title: "From packs", rows: packs });
+    }
+    all
+}
+
+fn manual(keys: &KeyMap) -> Vec<Section> {
     let k = |a: Action| keys.label(a);
     vec![
         Section {

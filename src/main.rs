@@ -12,6 +12,7 @@ mod k8s;
 mod mcp;
 mod memory;
 mod obsidian;
+mod pack;
 mod secrets;
 mod proto;
 mod provider;
@@ -116,6 +117,11 @@ enum Cmd {
     Mcp {
         #[command(subcommand)]
         cmd: Option<McpCmd>,
+    },
+    /// Packs: your organisation's own tools, slash commands and context, from a git repository
+    Pack {
+        #[command(subcommand)]
+        cmd: Option<PackCmd>,
     },
     /// Show where the configuration lives, print it, or open it in $EDITOR
     Config {
@@ -309,6 +315,41 @@ enum MemoryCmd {
 }
 
 #[derive(Subcommand)]
+enum PackCmd {
+    /// List the packs added, what each brings, and whether it is in use
+    List,
+    /// Add a pack: clone it, show what it will run, and ask before trusting it
+    Add {
+        /// A git url, `owner/repo` on GitHub (cloned over SSH), or a path
+        source: String,
+        /// A branch, tag or commit to add instead of the default branch
+        #[arg(long)]
+        rev: Option<String>,
+        /// Trust it without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Bring packs up to date: show what changed and ask before trusting it
+    Update {
+        /// One pack; all of them when left out
+        name: Option<String>,
+        /// A branch, tag or commit to move to instead of the default branch
+        #[arg(long)]
+        rev: Option<String>,
+        /// Trust the new version without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove a pack and its clone
+    #[command(alias = "rm")]
+    Remove { name: String },
+    /// Use a pack again
+    Enable { name: String },
+    /// Stop using a pack, keeping it
+    Disable { name: String },
+}
+
+#[derive(Subcommand)]
 enum McpCmd {
     /// List servers: whether each is connected and signed in, and how many tools it offers
     List,
@@ -458,6 +499,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Goal { cmd }) => cmd_goal(&paths, cmd).await,
         Some(Cmd::Memory { cmd }) => cmd_memory(&paths, cmd),
         Some(Cmd::Mcp { cmd }) => cmd_mcp(&paths, cmd.unwrap_or(McpCmd::List)).await,
+        Some(Cmd::Pack { cmd }) => match cmd.unwrap_or(PackCmd::List) {
+            PackCmd::List => pack::list(&paths),
+            PackCmd::Add { source, rev, yes } => pack::add(&paths, &source, rev.as_deref(), yes).await,
+            PackCmd::Update { name, rev, yes } => pack::update(&paths, name.as_deref(), rev.as_deref(), yes).await,
+            PackCmd::Remove { name } => pack::remove(&paths, &name).await,
+            PackCmd::Enable { name } => pack::enable(&paths, &name, true).await,
+            PackCmd::Disable { name } => pack::enable(&paths, &name, false).await,
+        },
         Some(Cmd::Config { cmd }) => cmd_config(&paths, cmd.unwrap_or(ConfigCmd::Path)),
         Some(Cmd::Doctor) => cmd_doctor(&paths).await,
         Some(Cmd::Trace { id, timeline, flamegraph, chrome, folded, json }) => {
@@ -1054,6 +1103,9 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
                     });
                 }
                 parts.push(format!("{} tool{}", s.tools, if s.tools == 1 { "" } else { "s" }));
+                if !s.pack.is_empty() {
+                    parts.push(format!("from the {} pack", s.pack));
+                }
                 println!("{:<width$}  {}", s.name, parts.join(", "));
                 println!("{:<width$}  {}", "", s.target);
             }
@@ -1126,6 +1178,7 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
         }
         McpCmd::Rm { name } => {
             known(&cfg, &name)?;
+            pack::owned(&cfg.mcp.servers[&name], &name)?;
             cfg.mcp.servers.remove(&name);
             cfg.save(paths)?;
             mcp::oauth::remove(paths, &name)?;
@@ -1133,6 +1186,7 @@ async fn cmd_mcp(paths: &Paths, cmd: McpCmd) -> Result<()> {
             reload_daemon(paths).await;
         }
         McpCmd::Enable { name } | McpCmd::Disable { name } if !cfg.mcp.servers.contains_key(&name) => known(&cfg, &name)?,
+        McpCmd::Enable { name } | McpCmd::Disable { name } if !cfg.mcp.servers[&name].pack.is_empty() => pack::owned(&cfg.mcp.servers[&name], &name)?,
         McpCmd::Enable { name } => {
             if let Some(s) = cfg.mcp.servers.get_mut(&name) {
                 s.enabled = true;
