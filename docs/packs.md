@@ -101,7 +101,7 @@ in, it should use the login that is already on the machine and say how to sign i
 ```toml
 name = "acme"                        # 1-16 lowercase letters, digits or -
 description = "Acme's inventory and sites"
-requires = "0.21"                    # the oldest narsil it works with
+requires = "0.22"                    # the oldest narsil it works with
 
 [build]                              # run in the pack's directory once trusted, on add and update
 command = ["cargo", "build", "--release", "--locked"]
