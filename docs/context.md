@@ -40,10 +40,16 @@ at every later step.
 ## The system prompt and compaction
 
 A session's system prompt is assembled once per context epoch from: the harness preamble, `SOUL.md`,
-`AGENTS.md`, project instruction files, the environment, durable memory, task notes, objectives and
-the goal with its progress journal. It is then frozen; later changes are appended to the transcript.
+`AGENTS.md`, the context files of the [packs](packs.md) in use, project instruction files, the
+environment, durable memory, task notes, objectives and the goal with its progress journal. It is then frozen; later changes are appended to the transcript.
 A stable prefix is what makes provider prompt caching work, and what the Anthropic API requires for
 replaying signed reasoning blocks.
+
+A pack's context is how an organisation's own layer reaches the agent: what its words mean, and
+which of the pack's tools answers which question. Each file is read in under
+`# From the <pack> pack (<file>)`, after your own `AGENTS.md`, and a pack may add at most 32 KiB,
+since it is carried on every call. `narsil pack add` shows roughly how many tokens that is before
+you trust the pack.
 
 When a conversation reaches `compact_at_tokens`, the agent writes itself a handoff summary and a new
 epoch begins from that summary alone, with a freshly assembled system prompt.

@@ -70,4 +70,18 @@ narsil usage [id]                          # tokens a session used: in, cached, 
 narsil service install                     # systemd user unit (launchd on macOS): restart on crash, start at login
 ```
 
-Next: [configuration](configuration.md), [the terminal UI](tui.md).
+## Your organisation's own layer
+
+A [pack](packs.md) adds tools, slash commands and context of your own to narsil, from a git
+repository, with nothing to fork. To see one, add the demo pack, start narsil again, and type
+`/sites`:
+
+```sh
+narsil pack add https://github.com/AlexsJones/narsil-demo-pack
+```
+
+<p align="center"><img src="img/pack-open.png" alt="A rack of the demo pack's site osl1, opened from the sites window: its machines with their role, CPUs, GPUs and state, and the trail Sites, osl1, r02 in the title" width="880"></p>
+
+`/packs` inside narsil does the same, and [Packs](packs.md#make-your-own) shows how to make one.
+
+Next: [configuration](configuration.md), [packs](packs.md), [the terminal UI](tui.md).

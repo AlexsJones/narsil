@@ -315,6 +315,8 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 [Packs](packs.md) add commands of their own. They complete like the rest, are listed in `/help`
 under "From packs", and get a section of the super bar named after the pack.
 
+<p align="center"><img src="img/pack-super.png" alt="The super bar with a Demo section after narsil's own, holding the demo pack's /sites and /site commands" width="880"></p>
+
 ### The super bar
 
 Every command, a few keys away. A small tab on the right of the input's frame, `◆ super · /`, is
@@ -426,6 +428,8 @@ removes them: see [MCP servers](mcp.md#in-the-tui).
 
 `/packs` lists the packs added, what each brings and whether it is in use, and adds, updates,
 switches on and off and removes them: see [Packs](packs.md#in-the-tui).
+
+<p align="center"><img src="img/packs.png" alt="The /packs window: the demo pack listed as on, at its commit, with the server, the two commands and the context file it brings" width="880"></p>
 
 `/daemonrestart` stops the daemon and starts it again with the narsil program as it is on disk now
 (after an update, say), and gives every open tab a new connection with its session taken up again.
