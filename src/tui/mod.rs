@@ -10,6 +10,7 @@ pub mod k8sview;
 mod keys;
 mod mcp;
 mod models;
+mod packs;
 mod packview;
 mod quick;
 mod render;
@@ -63,6 +64,8 @@ enum Overlay {
     None,
     /// What a pack's command answered, drawn: see `packview`.
     Pack(packview::PackView),
+    /// The packs added, and what `narsil pack` does to them: see `packs`.
+    Packs(packs::PacksView),
     Sessions { list: Vec<Session>, sel: usize },
     Goals { list: Vec<Goal>, sel: usize },
     /// The subagents of the session on screen, read live at draw time.
@@ -279,6 +282,8 @@ enum Bg {
     /// What a pack's tool answered: the pack window and the page of it the call was for,
     /// and the answer.
     Pack(u64, u64, Result<Value, String>),
+    /// What a job of the /packs window said, and which job.
+    Packs(u64, packs::Said),
 }
 
 /// What to open once the model lists have arrived.
@@ -2424,6 +2429,15 @@ impl App {
                     view.got_logs(key, result);
                 }
             }
+            Bg::Packs(run, said) => {
+                // Only the job the window is on: one it has moved on from says nothing here.
+                if let Overlay::Packs(view) = &mut self.overlay
+                    && view.run == run
+                {
+                    view.got(said);
+                    self.dirty = true;
+                }
+            }
             Bg::Pack(window, id, result) => {
                 // Only for the window that asked: one closed since, with another open in
                 // its place, would otherwise be shown the first one's answer.
@@ -3764,6 +3778,7 @@ impl App {
             "/vault" => self.open_vault(),
             "/config" => self.open_config(),
             "/mcp" => self.open_mcp(),
+            "/packs" => self.overlay = Overlay::Packs(packs::PacksView::new(self.paths.clone())),
             "/doctor" => self.open_doctor(),
             // By the name it had before, too.
             "/kubenodes" | "/k8snodes" => self.open_k8s(),
@@ -4609,6 +4624,30 @@ impl App {
             self.dirty = true;
             return;
         }
+        if let Overlay::Packs(view) = &mut self.overlay {
+            // Letters are text while a pack is typed, and y and n answer what a job asks.
+            match view.key(key) {
+                packs::Act::Nothing => {}
+                packs::Act::Close => self.overlay = Overlay::None,
+                packs::Act::Run(job) => {
+                    let (run, answers) = view.start(&job);
+                    let (tx, paths) = (self.bg_tx.clone(), self.paths.clone());
+                    // git and a pack's build wait on the network and the disk: off the screen's thread.
+                    tokio::task::spawn_blocking(move || {
+                        let ui = packs::Chan::new(
+                            move |said| {
+                                let _ = tx.send(Bg::Packs(run, said));
+                            },
+                            answers,
+                        );
+                        let result = tokio::runtime::Handle::current().block_on(packs::run(&paths, job, &ui));
+                        ui.done(result);
+                    });
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if let Overlay::Mcp(view) = &mut self.overlay {
             // Letters are text while a server is typed, so this window has its own keys.
             match view.key(key) {
@@ -4836,7 +4875,7 @@ impl App {
                 KeyCode::Enter => open_provider = data.all.get(*sel).map(|p| p.name.clone()),
                 _ => {}
             },
-            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) | Overlay::Config(_) | Overlay::Pack(_) => {}
+            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) | Overlay::Config(_) | Overlay::Pack(_) | Overlay::Packs(_) => {}
             Overlay::Sessions { list, sel } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(list.len().saturating_sub(1)),
@@ -6472,6 +6511,7 @@ impl App {
             Overlay::Vault(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
             Overlay::Mcp(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
             Overlay::Pack(view) => (view.title(), view.lines(), view.sel(), view.hint()),
+            Overlay::Packs(view) => (view.title(), view.lines(), view.at(), view.hint()),
             Overlay::Providers { data, sel } => (
                 "providers".into(),
                 data.provider_lines(),
@@ -6514,6 +6554,8 @@ impl App {
         let offset = match (&self.overlay, sel) {
             (_, Some(sel)) => sel.saturating_sub(room.saturating_sub(1)),
             (Overlay::Text { scroll, .. }, _) => (*scroll).min(lines.len().saturating_sub(room)),
+            // What a job says is followed to its end.
+            (Overlay::Packs(_), None) => lines.len().saturating_sub(room),
             _ => 0,
         };
         let shown: Vec<Line> = lines
@@ -6801,6 +6843,44 @@ mod tests {
         assert!(!a.strip_wanted(), "so the strip is not wanted again");
         a.poll_k8s();
         assert!(a.k8s_strip.is_none(), "and the next poll does not rebuild it");
+    }
+
+    #[tokio::test]
+    async fn the_packs_window_opens_from_its_command_and_the_super_bar() {
+        assert!(complete::builtin("/packs"), "so a pack may not take the name");
+        let key = |code: KeyCode| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(quick::sections().iter().any(|s| s.name == "System" && s.commands.contains(&"/packs")));
+        let mut a = app(vec![], vec![]);
+        a.command("/packs").await;
+        let Overlay::Packs(view) = &mut a.overlay else { panic!("the window is open") };
+        assert_eq!(view.title(), "packs");
+        // What a job says reaches the window that is on that job, and no other.
+        let (run, _answers) = view.start(&packs::Job::Update(None));
+        a.on_background(Bg::Packs(run + 1, packs::Said::Line("another job's".into()))).await;
+        a.on_background(Bg::Packs(run, packs::Said::Line("acme: up to date".into()))).await;
+        let Overlay::Packs(view) = &a.overlay else { panic!() };
+        assert_eq!(view.lines(), vec!["acme: up to date", "~ …"]);
+        // Esc does not close it while the job is under way, and does once it is over.
+        a.on_term(key(KeyCode::Esc)).await;
+        assert!(matches!(a.overlay, Overlay::Packs(_)));
+        a.on_background(Bg::Packs(run, packs::Said::Done(Ok(())))).await;
+        a.on_term(key(KeyCode::Esc)).await;
+        assert!(matches!(a.overlay, Overlay::None));
+    }
+
+    #[tokio::test]
+    async fn a_pack_typed_into_the_window_is_added_off_the_screen() {
+        let key = |code: KeyCode| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut a = app(vec![], vec![]);
+        a.command("/packs").await;
+        a.on_term(key(KeyCode::Enter)).await;
+        for c in "/nowhere/at-all".chars() {
+            a.on_term(key(KeyCode::Char(c))).await;
+        }
+        a.on_term(key(KeyCode::Enter)).await;
+        let Overlay::Packs(view) = &a.overlay else { panic!() };
+        assert_eq!(view.title(), "packs · adding /nowhere/at-all");
+        assert_eq!(view.hint(), "working…");
     }
 
     #[tokio::test]

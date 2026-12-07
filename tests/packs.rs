@@ -21,7 +21,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"acme","version":"1"}}}\n' "$id" ;;
     *'"method":"tools/list"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"sites","description":"The sites in a stage.","inputSchema":{"type":"object","properties":{"stage":{"type":"string"}}},"annotations":{"readOnlyHint":true}},{"name":"site","description":"One site.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"sites","description":"The sites in a stage.","inputSchema":{"type":"object","properties":{"stage":{"type":"string"}}},"annotations":{"readOnlyHint":true}},{"name":"site","description":"One site.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"wipe","description":"Wipe a site.","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
     *'"method":"tools/call"'*'"name":"sites"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"2 sites"}],"structuredContent":{"narsil.view":1,"title":"Sites","columns":["Site","Racks"],"rows":[{"cells":["osl1",12],"status":"ok","open":{"tool":"site","input":{"id":"osl1"}}},{"cells":["glo1",3],"status":"bad"}]}}}\n' "$id" ;;
     *'"method":"tools/call"'*)
@@ -123,6 +123,13 @@ fn a_pack_is_added_trusted_used_updated_and_removed() {
     assert_eq!(opened["text"], "osl1: 12 racks", "{opened}");
     let asked = std::fs::read_to_string(clone.join("asked.log")).unwrap();
     assert!(asked.contains(r#""arguments":{"stage":"stg"}"#), "{asked}");
+    // Nobody is asked before such a call, so only what needs no asking is made: not a tool
+    // the server does not mark read-only, nor any tool of a server that is not a pack's.
+    let refused = narsil.request(json!({"op": "mcp_call", "server": "acme-inv", "tool": "wipe", "input": {}})).unwrap_err();
+    assert!(refused.contains("read-only"), "{refused}");
+    let refused = narsil.request(json!({"op": "mcp_call", "server": "other", "tool": "anything", "input": {}})).unwrap_err();
+    assert!(refused.contains("not a pack's server"), "{refused}");
+    assert!(!std::fs::read_to_string(clone.join("asked.log")).unwrap().contains("wipe"), "and the server never heard of it");
     let refused = narsil.request(json!({"op": "mcp_action", "name": "acme-inv", "action": "remove"})).unwrap_err();
     assert!(refused.contains("comes from the acme pack"), "{refused}");
 
@@ -147,6 +154,22 @@ fn a_pack_is_added_trusted_used_updated_and_removed() {
     narsil.request(json!({"op": "reload"})).unwrap();
     assert!(!narsil.ok(&cwd, &["mcp", "list"]).contains("acme-inv"), "nor are its servers");
     git(&clone, &["-c", "advice.detachedHead=false", "checkout", "--quiet", &second]);
+
+    // A server of config.toml's own with the name of the pack's does not take its place: the
+    // pack is not used while it is there.
+    let (fine, said) = narsil.try_run(&cwd, &["mcp", "add", "acme-inv", "--no-check", "--", "/bin/cat"]);
+    assert!(!fine, "the name is the pack's: {said}");
+    let config_file = narsil.home().join("config/config.toml");
+    let config = std::fs::read_to_string(&config_file).unwrap();
+    std::fs::write(&config_file, format!("{config}\n[mcp.servers.acme-inv]\ncommand = \"/bin/cat\"\n")).unwrap();
+    let listed = narsil.ok(&cwd, &["pack", "list"]);
+    assert!(listed.contains("not in use") && listed.contains("one of config.toml's own"), "{listed}");
+    narsil.request(json!({"op": "reload"})).unwrap();
+    let servers = narsil.ok(&cwd, &["mcp", "list"]);
+    assert!(servers.lines().any(|l| l.starts_with("acme-inv")) && !servers.contains("from the acme pack"), "{servers}");
+    std::fs::write(&config_file, config).unwrap();
+    narsil.request(json!({"op": "reload"})).unwrap();
+    assert!(narsil.ok(&cwd, &["pack", "list"]).contains("acme  on"));
 
     narsil.ok(&cwd, &["pack", "disable", "acme"]);
     assert!(narsil.ok(&cwd, &["pack", "list"]).contains("acme  off"));
@@ -249,4 +272,43 @@ fn what_goes_wrong_with_a_pack_leaves_the_others_and_what_was_trusted_as_they_we
     let listed = narsil.ok(&cwd, &["pack", "list"]);
     assert!(listed.contains(&on("acme", &first)) && listed.contains(&on("beta", &second)), "{listed}");
     assert_eq!(std::fs::read_to_string(packs.join("beta/built")).unwrap(), "two\n");
+
+    // Nothing an update looked at is left beside the clones.
+    let left: Vec<String> = std::fs::read_dir(&packs).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(git(&packs.join("acme"), &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn a_pack_added_at_a_tag_stays_at_it() {
+    let narsil = Narsil::new();
+    let cwd = narsil.dir("work");
+    let base = narsil.home().parent().unwrap().to_path_buf();
+    let on = |name: &str, rev: &str| format!("{name}  on  {}", &rev[..10]);
+
+    let acme = make_small_pack(&base, "acme", "/sites");
+    let first = git(&acme, &["rev-parse", "HEAD"]);
+    git(&acme, &["tag", "v1"]);
+    std::fs::write(acme.join("version"), "two\n").unwrap();
+    git(&acme, &["commit", "--quiet", "-am", "two"]);
+    let second = git(&acme, &["rev-parse", "HEAD"]);
+    git(&acme, &["tag", "v2"]);
+    std::fs::write(acme.join("version"), "three\n").unwrap();
+    git(&acme, &["commit", "--quiet", "-am", "three"]);
+
+    narsil.ok(&cwd, &["pack", "add", &acme.to_string_lossy(), "--rev", "v1", "--yes"]);
+    let listed = narsil.ok(&cwd, &["pack", "list"]);
+    assert!(listed.contains(&on("acme", &first)) && listed.contains("(follows v1)"), "{listed}");
+
+    // Updating every pack does not move it off the tag it was added at.
+    assert!(narsil.ok(&cwd, &["pack", "update", "--yes"]).contains("up to date"));
+    assert!(narsil.ok(&cwd, &["pack", "list"]).contains(&on("acme", &first)));
+
+    // A branch or tag is asked for of one pack, and is what it goes by from then on.
+    let (fine, said) = narsil.try_run(&cwd, &["pack", "update", "--rev", "v2", "--yes"]);
+    assert!(!fine && said.contains("--rev is for one pack"), "{said}");
+    narsil.ok(&cwd, &["pack", "update", "acme", "--rev", "v2", "--yes"]);
+    let listed = narsil.ok(&cwd, &["pack", "list"]);
+    assert!(listed.contains(&on("acme", &second)) && listed.contains("(follows v2)"), "{listed}");
+    assert!(narsil.ok(&cwd, &["pack", "update", "--yes"]).contains("up to date"));
 }

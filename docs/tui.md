@@ -307,7 +307,8 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal [objective]`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/doctor` `/kubenodes`
+`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/packs` `/doctor`
+`/kubenodes`
 `/kubeconfig [context]` `/auto` `/ask`
 `/reload` `/daemonrestart` `/title <text>` `/help`.
 
@@ -344,7 +345,7 @@ time:
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
 | 5 | View | `/panel` `/files` `/theme` |
 | 6 | Inspect | `/trace` `/stats` `/usage` `/logs` `/kubenodes` `/kubeconfig` |
-| 7 | System | `/doctor` `/config` `/reload` `/keys` `/mcp` `/daemonrestart` `/help` |
+| 7 | System | `/doctor` `/config` `/reload` `/keys` `/mcp` `/packs` `/daemonrestart` `/help` |
 
 Once you have run a command, a section `Recent` stands in front of them with the last six run,
 the latest first, and the bar opens on it. It is section 0; the others keep their numbers.
@@ -422,6 +423,9 @@ and changes its settings: see [Obsidian](obsidian.md#a-vault-on-a-network-drive)
 
 `/mcp` lists the MCP servers and where each stands, and adds, signs in to, switches on and off and
 removes them: see [MCP servers](mcp.md#in-the-tui).
+
+`/packs` lists the packs added, what each brings and whether it is in use, and adds, updates,
+switches on and off and removes them: see [Packs](packs.md#in-the-tui).
 
 `/daemonrestart` stops the daemon and starts it again with the narsil program as it is on disk now
 (after an update, say), and gives every open tab a new connection with its session taken up again.

@@ -140,6 +140,7 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
             title: "MCP servers",
             rows: vec![
                 Row::new("/mcp", "the servers and how each stands: add one, sign in, switch on and off, refresh"),
+                Row::new("/packs", "the packs added and what each brings: add one, update, switch on and off, remove"),
                 Row::new("/doctor", "narsil's health on this machine: config, model backends, the daemon and its service, sudo, memory, the vault; r looks again"),
             ],
         },

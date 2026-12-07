@@ -234,6 +234,8 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
         })
     };
 
+    // The tool call this client is waiting on, to stop it once nobody wants its answer.
+    let mut calling: Option<CancellationToken> = None;
     let mut lines = BufReader::new(read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
@@ -242,9 +244,16 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
         let reply = match serde_json::from_str::<Request>(&line) {
             // A tool may take minutes; the client's other requests are not held up behind it.
             Ok(Request { id, cmd: Command::McpCall { server, tool, input } }) => {
+                // One at a time: a window shows one answer, so a call made after another
+                // (a refresh, another page, another window) leaves the first unwanted.
+                if let Some(earlier) = calling.take() {
+                    earlier.cancel();
+                }
+                let cancel = CancellationToken::new();
+                calling = Some(cancel.clone());
                 let (engine, out_tx) = (engine.clone(), out_tx.clone());
                 tokio::spawn(async move {
-                    let reply = match mcp_call(&engine, server, tool, input).await {
+                    let reply = match mcp_call(&engine, server, tool, input, cancel).await {
                         Ok(data) => ServerMsg::Reply { id, ok: true, data, error: String::new() },
                         Err(e) => ServerMsg::Reply { id, ok: false, data: Value::Null, error: format!("{e:#}") },
                     };
@@ -268,23 +277,34 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
             break;
         }
     }
+    if let Some(call) = calling {
+        call.cancel();
+    }
     pusher.abort();
     drop(out_tx);
     let _ = writer.await;
 }
 
 /// Call an MCP server's tool for the user, outside any session (`Command::McpCall`).
-async fn mcp_call(engine: &Arc<Engine>, server: String, tool: String, input: Value) -> Result<Value> {
+///
+/// There is no session to ask in, so only what needs no asking is called: see
+/// [`crate::pack::may_call`].
+async fn mcp_call(engine: &Arc<Engine>, server: String, tool: String, input: Value, cancel: CancellationToken) -> Result<Value> {
     let cfg = engine.cfg();
-    match cfg.mcp.servers.get(&server) {
-        None => bail!("no MCP server `{server}` is configured"),
-        Some(s) if !s.enabled => bail!("`{server}` is disabled"),
-        Some(_) => {}
+    if let Err(e) = crate::pack::may_call(&engine.paths, &cfg, &server, &tool) {
+        // What the server marks read-only is known once its tools have been listed. Not
+        // yet listed (the daemon has just started), they are asked for before refusing.
+        let listed = crate::mcp::lookup(&cfg, &crate::mcp::exposed_name(&server, &tool)).is_some();
+        let pack_server = cfg.mcp.servers.get(&server).is_some_and(|s| s.enabled && !s.pack.is_empty());
+        if listed || !pack_server {
+            return Err(e);
+        }
+        let _ = crate::mcp::refresh(&engine.paths, &cfg, &server).await;
+        crate::pack::may_call(&engine.paths, &cfg, &server, &tool)?;
     }
     let input = if input.is_object() { input } else { json!({}) };
     // Nobody is in a session to answer a server's question here, so it is declined.
     let ask = |_form: crate::mcp::Form| -> futures_util::future::BoxFuture<'static, Option<crate::mcp::Reply>> { Box::pin(async { None }) };
-    let cancel = CancellationToken::new();
     tracing::info!(server, tool, "tool called for the user");
     let r = crate::mcp::call(&engine.paths, &cfg, &server, &tool, input, &cancel, &ask).await.map_err(crate::mcp::explained)?;
     Ok(json!({ "text": r.text, "is_error": r.is_error, "structured": r.structured }))
@@ -393,7 +413,7 @@ async fn handle(
             })?;
             Ok(json!(crate::mcp::servers(&engine.paths, &engine.cfg())))
         }
-        Command::McpCall { server, tool, input } => mcp_call(engine, server, tool, input).await,
+        Command::McpCall { server, tool, input } => mcp_call(engine, server, tool, input, CancellationToken::new()).await,
         Command::SessionCreate { cwd, title, model } => {
             let session = engine.create_chat_session(&cwd, title, model)?;
             Ok(json!({ "session": session }))
