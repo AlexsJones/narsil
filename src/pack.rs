@@ -74,6 +74,18 @@ impl Registry {
         }
     }
 
+    /// The registry, to be changed and written back. One that cannot be read is an error and
+    /// not an empty registry: saved over the file, that would drop every pack in it, leaving
+    /// their clones with no entry to update or remove them by.
+    fn open(paths: &Paths) -> Result<Registry> {
+        let file = registry_file(paths);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("{} could not be read: mend it before changing the packs", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+        }
+    }
+
     fn save(&self, paths: &Paths) -> Result<()> {
         paths.ensure()?;
         let mut s = String::from(
@@ -165,16 +177,33 @@ fn fill(v: &Value, all: &str, words: &[&str]) -> Option<Value> {
             if let Some(n) = s.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) {
                 return words.get(n.wrapping_sub(1)).map(|w| Value::String(w.to_string()));
             }
-            let mut out = s.replace("$*", all);
-            for n in (1..=9).rev() {
-                out = out.replace(&format!("${n}"), words.get(n - 1).copied().unwrap_or(""));
-            }
-            Some(Value::String(out))
+            Some(Value::String(substitute(s, all, words)))
         }
         Value::Object(m) => Some(Value::Object(m.iter().filter_map(|(k, v)| fill(v, all, words).map(|v| (k.clone(), v))).collect())),
         Value::Array(a) => Some(Value::Array(a.iter().filter_map(|v| fill(v, all, words)).collect())),
         other => Some(other.clone()),
     }
+}
+
+/// `template` with `$*` and `$1` to `$9` filled in, in one pass: what was typed is put in as
+/// it is, and a `$1` in it is not a place to fill.
+fn substitute(template: &str, all: &str, words: &[&str]) -> String {
+    let mut out = String::with_capacity(template.len() + all.len());
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek().copied()) {
+            ('$', Some('*')) => {
+                chars.next();
+                out.push_str(all);
+            }
+            ('$', Some(d @ '1'..='9')) => {
+                chars.next();
+                out.push_str(words.get(d as usize - '1' as usize).copied().unwrap_or(""));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A pack as it is used.
@@ -306,6 +335,8 @@ pub struct Loaded {
 /// Every added pack, read, with why each that cannot be used cannot.
 pub fn scan(paths: &Paths) -> Vec<Loaded> {
     let root = packs_dir(paths);
+    // The packs in use so far, in the order of their names: one that clashes with them is not used.
+    let mut used: Vec<Pack> = Vec::new();
     Registry::load(paths)
         .packs
         .into_iter()
@@ -320,9 +351,31 @@ pub fn scan(paths: &Paths) -> Vec<Loaded> {
                     if p.name == name { Ok(p) } else { Err(format!("its pack.toml now calls it `{}`", p.name)) }
                 }),
             };
+            let pack = pack.and_then(|p| match clash(&p, &used).filter(|_| entry.enabled) {
+                Some(why) => Err(format!("{why}: switch one of the two off (`narsil pack disable …`)")),
+                None => Ok(p),
+            });
+            if let (true, Ok(p)) = (entry.enabled, &pack) {
+                used.push(p.clone());
+            }
             Loaded { name, entry, pack }
         })
         .collect()
+}
+
+/// Why `pack` cannot be used beside `others`: a server or a command of the same name as one
+/// of theirs. Two packs' servers can come to one name (`a` with `b-c`, `a-b` with `c`), and
+/// whichever was read second would have its commands call the other's server.
+fn clash(pack: &Pack, others: &[Pack]) -> Option<String> {
+    for other in others.iter().filter(|o| o.name != pack.name) {
+        if let Some((name, _)) = pack.servers.iter().find(|(name, _)| other.servers.iter().any(|(theirs, _)| theirs == name)) {
+            return Some(format!("its server would be called `{name}`, as one of the {} pack's is", other.name));
+        }
+        if let Some(c) = pack.commands.iter().find(|c| other.commands.iter().any(|theirs| theirs.name == c.name)) {
+            return Some(format!("its command {} is also the {} pack's", c.name, other.name));
+        }
+    }
+    None
 }
 
 /// The packs in use: added, switched on, and at the commit that was trusted.
@@ -409,6 +462,18 @@ fn describe(p: &Pack, rev: &str) -> String {
     for (name, srv) in &p.servers {
         let what = if srv.url.is_empty() { std::iter::once(srv.command.clone()).chain(srv.args.clone()).collect::<Vec<_>>().join(" ") } else { srv.url.clone() };
         s.push_str(&format!("  MCP server:    {name}  ({what})\n"));
+        for (k, v) in &srv.env {
+            s.push_str(&format!("    with:        {k}={v}\n"));
+        }
+        for k in srv.headers.keys() {
+            s.push_str(&format!("    sends:       the header {k}\n"));
+        }
+        if !srv.bearer_env.is_empty() {
+            s.push_str(&format!("    sends:       ${} as its bearer token\n", srv.bearer_env));
+        }
+        if srv.server_approves {
+            s.push_str("    ! in ask mode its tools run without narsil asking you first (server_approves)\n");
+        }
     }
     for c in &p.commands {
         s.push_str(&format!("  command:       {} {}  ({}.{})\n", c.name, c.args, c.server, c.tool));
@@ -471,9 +536,12 @@ pub async fn add(paths: &Paths, source: &str, rev: Option<&str>, yes: bool) -> R
         };
         checkout(&incoming, &at)?;
         let pack = read(&incoming)?;
-        let mut registry = Registry::load(paths);
-        if registry.packs.contains_key(&pack.name) || root.join(&pack.name).exists() {
+        let mut registry = Registry::open(paths)?;
+        if registry.packs.contains_key(&pack.name) {
             bail!("there is already a pack called {0}: `narsil pack update {0}`", pack.name);
+        }
+        if let Some(why) = clash(&pack, &load(paths)) {
+            bail!("the {} pack cannot be added: {why}", pack.name);
         }
         // Shown with the paths it will have once kept, not the clone's while it is looked at.
         let dir = root.join(&pack.name);
@@ -481,15 +549,24 @@ pub async fn add(paths: &Paths, source: &str, rev: Option<&str>, yes: bool) -> R
         if !confirm("Its servers and build run as you, with your credentials. Trust it?", yes)? {
             bail!("not added");
         }
-        std::fs::rename(&incoming, &dir)?;
-        // Built where it will live, so `${PACK}` paths baked in by the build hold.
-        let pack = read(&dir)?;
-        if let Err(e) = build(&pack) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
+        // A directory of that name with no entry in packs.toml is what an add that was cut
+        // short left behind: no command could clear it, so this one does.
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("removing what an earlier add left in {}", dir.display()))?;
         }
-        registry.packs.insert(pack.name.clone(), Entry { source: source.to_string(), rev: at, enabled: true });
-        registry.save(paths)?;
+        std::fs::rename(&incoming, &dir)?;
+        // Built where it will live, so `${PACK}` paths baked in by the build hold. Whatever
+        // goes wrong from here, the clone is not left behind without an entry.
+        let placed = (|| {
+            let pack = read(&dir)?;
+            build(&pack)?;
+            registry.packs.insert(pack.name.clone(), Entry { source: source.to_string(), rev: at, enabled: true });
+            registry.save(paths)
+        })();
+        if placed.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        placed?;
         println!("added the {} pack", pack.name);
         Ok(())
     }
@@ -501,7 +578,7 @@ pub async fn add(paths: &Paths, source: &str, rev: Option<&str>, yes: bool) -> R
 }
 
 pub async fn update(paths: &Paths, name: Option<&str>, rev: Option<&str>, yes: bool) -> Result<()> {
-    let mut registry = Registry::load(paths);
+    let mut registry = Registry::open(paths)?;
     let names: Vec<String> = match name {
         Some(n) if registry.packs.contains_key(n) => vec![n.to_string()],
         Some(n) => bail!("there is no pack called {n} (`narsil pack list`)"),
@@ -511,61 +588,99 @@ pub async fn update(paths: &Paths, name: Option<&str>, rev: Option<&str>, yes: b
         println!("no packs added");
         return Ok(());
     }
+    // One pack that cannot be updated does not hold up the others, nor keep the daemon
+    // from being told of those that were.
     let mut changed = false;
+    let mut failed = Vec::new();
     for name in names {
-        let dir = packs_dir(paths).join(&name);
-        let old = registry.packs[&name].rev.clone();
-        git(Some(&dir), &["fetch", "--quiet", "--tags", "origin"])?;
-        let new = match rev {
-            Some(r) => resolve(&dir, r)?,
-            None => {
-                git(Some(&dir), &["fetch", "--quiet", "origin", "HEAD"])?;
-                git(Some(&dir), &["rev-parse", "FETCH_HEAD"])?
-            }
-        };
-        if new == old && head(&dir).as_deref() == Some(old.as_str()) {
-            println!("{name}: up to date at {}", short(&old));
-            continue;
-        }
-        println!("{name}: {} → {}", short(&old), short(&new));
-        let log = git(Some(&dir), &["log", "--oneline", "--no-decorate", &format!("{old}..{new}")]).unwrap_or_default();
-        log.lines().for_each(|l| println!("  {l}"));
-        let stat = git(Some(&dir), &["diff", "--stat", &old, &new]).unwrap_or_default();
-        stat.lines().for_each(|l| println!("  {l}"));
-        checkout(&dir, &new)?;
-        let pack = match read(&dir) {
-            Ok(p) if p.name == name => p,
-            Ok(p) => {
-                checkout(&dir, &old)?;
-                bail!("{name}: the new pack.toml calls it `{}`; not updated", p.name);
-            }
+        match update_one(paths, &mut registry, &name, rev, yes) {
+            Ok(moved) => changed |= moved,
             Err(e) => {
-                checkout(&dir, &old)?;
-                return Err(e.context(format!("{name}: not updated")));
+                eprintln!("! {e:#}");
+                failed.push(name);
             }
-        };
-        print!("{}", describe(&pack, &new));
-        if !confirm("Trust this version?", yes)? {
-            checkout(&dir, &old)?;
-            println!("{name}: left at {}", short(&old));
-            continue;
         }
-        if let Err(e) = build(&pack) {
-            checkout(&dir, &old)?;
-            return Err(e.context(format!("{name}: left at {}", short(&old))));
-        }
-        registry.packs.get_mut(&name).expect("listed").rev = new;
-        registry.save(paths)?;
-        changed = true;
     }
     if changed {
         reload(paths).await;
     }
+    if !failed.is_empty() {
+        bail!("not updated: {}", failed.join(", "));
+    }
     Ok(())
 }
 
+/// Update one pack. True when it moved to another commit.
+fn update_one(paths: &Paths, registry: &mut Registry, name: &str, rev: Option<&str>, yes: bool) -> Result<bool> {
+    let dir = packs_dir(paths).join(name);
+    let old = registry.packs[name].rev.clone();
+    let fetched = (|| {
+        git(Some(&dir), &["fetch", "--quiet", "--tags", "origin"])?;
+        match rev {
+            Some(r) => resolve(&dir, r),
+            None => {
+                git(Some(&dir), &["fetch", "--quiet", "origin", "HEAD"])?;
+                git(Some(&dir), &["rev-parse", "FETCH_HEAD"])
+            }
+        }
+    })();
+    let new = fetched.with_context(|| format!("{name}: not updated"))?;
+    if new == old && head(&dir).as_deref() == Some(old.as_str()) {
+        println!("{name}: up to date at {}", short(&old));
+        return Ok(false);
+    }
+    println!("{name}: {} → {}", short(&old), short(&new));
+    let log = git(Some(&dir), &["log", "--oneline", "--no-decorate", &format!("{old}..{new}")]).unwrap_or_default();
+    log.lines().for_each(|l| println!("  {l}"));
+    let stat = git(Some(&dir), &["diff", "--stat", &old, &new]).unwrap_or_default();
+    stat.lines().for_each(|l| println!("  {l}"));
+    checkout(&dir, &new).with_context(|| format!("{name}: not updated"))?;
+    // From here the clone is not at the commit that was trusted, and a pack in that state is
+    // not used: whatever stops the update, a refusal, no terminal to ask on, a build that
+    // fails, the clone goes back to where it was.
+    let mut built = false;
+    let moved = (|| {
+        let pack = read(&dir)?;
+        if pack.name != name {
+            bail!("the new pack.toml calls it `{}`", pack.name);
+        }
+        let others: Vec<Pack> = load(paths).into_iter().filter(|p| p.name != name).collect();
+        if let Some(why) = clash(&pack, &others) {
+            bail!("{why}");
+        }
+        print!("{}", describe(&pack, &new));
+        if !confirm("Trust this version?", yes)? {
+            return Ok(false);
+        }
+        built = true;
+        build(&pack)?;
+        registry.packs.get_mut(name).expect("listed").rev = new.clone();
+        registry.save(paths)?;
+        Ok(true)
+    })();
+    if matches!(moved, Ok(true)) {
+        return Ok(true);
+    }
+    registry.packs.get_mut(name).expect("listed").rev = old.clone();
+    checkout(&dir, &old).with_context(|| format!("{name}: its clone could not be put back at {}", short(&old)))?;
+    if built {
+        // The build that failed may have written over what the trusted commit built: built
+        // again from that commit, the pack runs what was trusted and not a mix of the two.
+        if let Err(e) = read(&dir).and_then(|p| build(&p)) {
+            eprintln!("! {name}: the build at {} failed as well ({e:#}): the pack may not run until it builds", short(&old));
+        }
+    }
+    match moved {
+        Ok(_) => {
+            println!("{name}: left at {}", short(&old));
+            Ok(false)
+        }
+        Err(e) => Err(e.context(format!("{name}: left at {}", short(&old)))),
+    }
+}
+
 pub async fn remove(paths: &Paths, name: &str) -> Result<()> {
-    let mut registry = Registry::load(paths);
+    let mut registry = Registry::open(paths)?;
     if registry.packs.remove(name).is_none() {
         bail!("there is no pack called {name} (`narsil pack list`)");
     }
@@ -584,7 +699,7 @@ pub async fn remove(paths: &Paths, name: &str) -> Result<()> {
 }
 
 pub async fn enable(paths: &Paths, name: &str, on: bool) -> Result<()> {
-    let mut registry = Registry::load(paths);
+    let mut registry = Registry::open(paths)?;
     let Some(entry) = registry.packs.get_mut(name) else { bail!("there is no pack called {name} (`narsil pack list`)") };
     entry.enabled = on;
     registry.save(paths)?;
@@ -640,6 +755,67 @@ mod tests {
             json!({"stage": "stg", "name": "byom", "all": "stg  byom", "fixed": 3, "label": "in stg", "list": ["stg"]})
         );
         assert_eq!(c.input_for("stg"), json!({"stage": "stg", "all": "stg", "fixed": 3, "label": "in stg", "list": ["stg"]}), "a word not typed is left out");
+    }
+
+    #[test]
+    fn what_is_typed_is_put_in_as_it_is() {
+        // A `$1` that was typed is text, and not a place to fill.
+        assert_eq!(command(json!({"query": "$*"})).input_for("price $1 widgets"), json!({"query": "price $1 widgets"}));
+        assert_eq!(command(json!({"pair": "$1 $2"})).input_for("a$2 b"), json!({"pair": "a$2 b"}));
+        assert_eq!(command(json!({"q": "$* in $1, $3 and $$ and $0 and $"})).input_for("x y"), json!({"q": "x y in x,  and $$ and $0 and $"}));
+    }
+
+    fn pack(name: &str, servers: &[&str], commands: &[&str]) -> Pack {
+        Pack {
+            name: name.into(),
+            description: String::new(),
+            dir: PathBuf::new(),
+            servers: servers.iter().map(|s| (server_name(name, s), McpServerConfig::default())).collect(),
+            commands: commands.iter().map(|c| PackCommand { name: c.to_string(), ..command(json!({})) }).collect(),
+            context: Vec::new(),
+            build: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn two_packs_may_not_bring_the_same_command_or_server() {
+        let acme = pack("acme", &["inv"], &["/sites"]);
+        assert_eq!(clash(&pack("beta", &["inv"], &["/racks"]), std::slice::from_ref(&acme)), None);
+        let said = clash(&pack("beta", &["inv"], &["/sites"]), std::slice::from_ref(&acme)).unwrap();
+        assert!(said.contains("/sites") && said.contains("acme"), "{said}");
+        // `a` with `b-c` and `a-b` with `c` are both `a-b-c`.
+        let said = clash(&pack("a-b", &["c"], &[]), &[pack("a", &["b-c"], &[])]).unwrap();
+        assert!(said.contains("`a-b-c`"), "{said}");
+        assert_eq!(clash(&acme, std::slice::from_ref(&acme)), None, "a pack does not clash with itself, as on update");
+    }
+
+    #[test]
+    fn what_a_server_is_given_is_shown_before_it_is_trusted() {
+        let mut p = pack("acme", &["inv"], &[]);
+        let srv = &mut p.servers[0].1;
+        srv.command = "inv".into();
+        srv.server_approves = true;
+        srv.env.insert("LOG".into(), "/tmp/x".into());
+        srv.headers.insert("X-Team".into(), "secret".into());
+        srv.bearer_env = "ACME_TOKEN".into();
+        let said = describe(&p, "0123456789abcdef");
+        assert!(said.contains("without narsil asking you first"), "{said}");
+        assert!(said.contains("LOG=/tmp/x") && said.contains("the header X-Team") && said.contains("$ACME_TOKEN"), "{said}");
+        assert!(!describe(&pack("acme", &["inv"], &[]), "0123").contains("asking"), "and not where it is not so");
+    }
+
+    #[test]
+    fn a_registry_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        let dir = std::env::temp_dir().join(format!("narsil-pack-registry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths { config_dir: dir.join("config"), data_dir: dir.join("data"), state_dir: dir.join("state"), runtime_dir: dir.join("run") };
+        assert!(Registry::open(&paths).unwrap().packs.is_empty(), "none yet is none");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(registry_file(&paths), "[packs.acme]\nsource = \"a/b\"\nrev = oops\n").unwrap();
+        let said = format!("{:#}", Registry::open(&paths).unwrap_err());
+        assert!(said.contains("mend it"), "{said}");
+        assert!(Registry::load(&paths).packs.is_empty(), "read only to use them, it is no packs and a warning");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

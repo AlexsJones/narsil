@@ -61,7 +61,14 @@ struct Page {
     sel: usize,
 }
 
+/// The windows opened so far, to tell them apart.
+static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct PackView {
+    /// Which window this is. Every window numbers its pages from 1, so an answer is for a
+    /// page of a window: one still on its way when the window closed is not for the page
+    /// of the same number in the window opened after it.
+    pub window: u64,
     pages: Vec<Page>,
     /// The text rows are filtered by, and whether it is being typed.
     filter: String,
@@ -72,7 +79,8 @@ pub struct PackView {
 impl PackView {
     /// The window for a command, and the call that fills it.
     pub fn new(title: String, call: Call) -> (PackView, Act) {
-        let mut view = PackView { pages: Vec::new(), filter: String::new(), typing: false, next: 1 };
+        let window = WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut view = PackView { window, pages: Vec::new(), filter: String::new(), typing: false, next: 1 };
         let act = view.push(title, call);
         (view, act)
     }
@@ -117,10 +125,14 @@ impl PackView {
                 }
             },
         };
+        // What came may be shorter than what was there: the selection, or for text the first
+        // line shown, stays inside it.
         let rows = self.shown().len();
         let page = self.page_mut();
-        if matches!(page.body, Body::Table { .. }) {
-            page.sel = page.sel.min(rows.saturating_sub(1));
+        match &page.body {
+            Body::Table { .. } => page.sel = page.sel.min(rows.saturating_sub(1)),
+            Body::Text(text) => page.sel = page.sel.min(text.len().saturating_sub(1)),
+            Body::Waiting | Body::Failed(_) => {}
         }
     }
 
@@ -264,6 +276,16 @@ impl PackView {
             Body::Text(t) => t.len(),
             _ => shown.len(),
         };
+        if key.code == KeyCode::Char('r') {
+            // Asked again under a new number: the answer to the call before, if it is still
+            // on its way, is not taken for this one's.
+            let id = self.next;
+            self.next += 1;
+            let page = self.page_mut();
+            page.body = Body::Waiting;
+            page.id = id;
+            return Act::Call { id, call: page.call.clone() };
+        }
         let page = self.page_mut();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => page.sel = page.sel.saturating_sub(1),
@@ -273,15 +295,15 @@ impl PackView {
             KeyCode::Home | KeyCode::Char('g') => page.sel = 0,
             KeyCode::End | KeyCode::Char('G') => page.sel = lines.saturating_sub(1),
             KeyCode::Char('/') if matches!(page.body, Body::Table { .. }) => self.typing = true,
-            KeyCode::Char('r') => {
-                page.body = Body::Waiting;
-                return Act::Call { id: page.id, call: page.call.clone() };
-            }
             KeyCode::Enter | KeyCode::Right => {
                 let Body::Table { rows, .. } = &page.body else { return Act::Nothing };
-                let Some(row) = shown.get(page.sel).map(|i| &rows[*i]) else { return Act::Nothing };
+                let Some(at) = shown.get(page.sel).copied() else { return Act::Nothing };
+                let row = &rows[at];
                 let Some(call) = row.open.clone() else { return Act::Nothing };
                 let title = row.cells.first().cloned().unwrap_or_else(|| call.tool.clone());
+                // Going deeper clears the filter, so the row is remembered by its place among
+                // all the rows: coming back, it is the one selected.
+                page.sel = at;
                 return self.push(title, call);
             }
             _ => {}
@@ -409,9 +431,51 @@ mod tests {
         let (mut v, _) = PackView::new("/sites".into(), call("sites"));
         v.got(1, Ok(json!({"text": "not signed in: run `acme login`", "is_error": true, "structured": null})));
         assert_eq!(v.lines(), vec!["✕ acme-inv (sites) did not answer:", "  not signed in: run `acme login`"]);
-        assert_eq!(v.key(key(KeyCode::Char('r'))), Act::Call { id: 1, call: call("sites") });
-        v.got(1, Err("no MCP server `acme-inv` is configured".into()));
+        assert_eq!(v.key(key(KeyCode::Char('r'))), Act::Call { id: 2, call: call("sites") });
+        v.got(1, Ok(sites()));
+        assert_eq!(v.lines(), vec!["… asking acme-inv (sites)"], "an answer to the call before is not this one's");
+        v.got(2, Err("no MCP server `acme-inv` is configured".into()));
         assert!(v.lines()[1].contains("no MCP server"));
+    }
+
+    #[test]
+    fn text_that_comes_back_shorter_is_still_in_sight() {
+        let long = (0..200).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let (mut v, _) = PackView::new("/log".into(), call("log"));
+        v.got(1, Ok(json!({"text": long, "is_error": false, "structured": null})));
+        for _ in 0..15 {
+            v.key(key(KeyCode::PageDown));
+        }
+        assert_eq!(v.lines()[0], "line 150");
+        let Act::Call { id, .. } = v.key(key(KeyCode::Char('r'))) else { panic!() };
+        v.got(id, Ok(json!({"text": "one\ntwo\nthree", "is_error": false, "structured": null})));
+        assert_eq!(v.lines(), vec!["three"], "the end of it, and not nothing");
+    }
+
+    #[test]
+    fn coming_back_from_a_filtered_row_the_same_row_is_selected() {
+        let (mut v, _) = PackView::new("/sites".into(), call("sites"));
+        let mut both = sites();
+        both["structured"]["rows"][1]["open"] = json!({"tool": "site", "input": {"id": "glo1"}});
+        v.got(1, Ok(both));
+        v.key(key(KeyCode::Char('/')));
+        for c in "glo".chars() {
+            v.key(key(KeyCode::Char(c)));
+        }
+        v.key(key(KeyCode::Enter));
+        let Act::Call { call: c, .. } = v.key(key(KeyCode::Enter)) else { panic!() };
+        assert_eq!(c.input, json!({"id": "glo1"}));
+        v.key(key(KeyCode::Esc));
+        assert_eq!(v.sel(), Some(2), "glo1, the second row, with the filter gone");
+        let Act::Call { call: c, .. } = v.key(key(KeyCode::Enter)) else { panic!() };
+        assert_eq!(c.input, json!({"id": "glo1"}), "and enter opens it again");
+    }
+
+    #[test]
+    fn every_window_is_another() {
+        let (a, _) = PackView::new("/sites stg".into(), call("sites"));
+        let (b, _) = PackView::new("/sites prod".into(), call("sites"));
+        assert_ne!(a.window, b.window);
     }
 
     #[test]

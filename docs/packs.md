@@ -35,12 +35,29 @@ Its servers and build run as you, with your credentials. Trust it? [y/N]
 A running daemon picks up a change at once. A TUI that is already open picks up new slash commands
 when it is next started.
 
+`narsil pack update` with no name updates every pack. One that cannot be updated is reported and
+the others still are; the command then fails, naming those left behind. An update that stops for
+any reason (you say no, there is no terminal to ask on, the new version does not build) puts the
+clone back at the commit you trusted, so the pack stays in use as it was.
+
+Two packs may not bring a command of the same name, nor servers that come to the same name
+(`<pack>-<server>`). The second is refused when it is added. If two that clash are both there,
+the one whose name sorts later is not used, and `narsil pack list` says why.
+
 ## What is trusted
 
 `packs.toml`, next to config.toml, records each pack's source and the commit you trusted. The clone
 lives under narsil's data directory, checked out at that commit. A pack whose clone is at any other
 commit is not used, and `narsil pack list` says why. `narsil pack update` is the only way to move a
 pack on, and it shows what changed first.
+
+What you are shown before trusting a pack is everything its servers are given: the program or url,
+the environment variables and their values, the names of the headers sent, and the variable a
+bearer token is read from. A server that sets `server_approves`, so that in `ask` mode its tools
+run without narsil asking you first, is marked with a `!` line saying so.
+
+If packs.toml cannot be read (a slip in editing it by hand), no pack is used, and every command
+that would change it refuses until it is mended, so that it is never written over.
 
 Pinning means narsil never starts running new code from a pack without asking you. It is not
 protection against someone who can already write to your home directory: they could just as well
@@ -82,7 +99,8 @@ files = ["context/acme.md"]
   beside them. They are never written to config.toml; to stop one, disable the pack.
 - **`[[commands]]`** each call one tool. In `input`, `$1`, `$2` and so on are the words typed after
   the command, and `$*` is everything typed. A value that is only `$N`, where fewer words were typed,
-  is left out, so the tool's own default (or its complaint) decides. A pack may not take a name
+  is left out, so the tool's own default (or its complaint) decides. What was typed is put in as
+  it is: a `$1` in it is text. A pack may not take a name
   narsil uses for its own commands. Pack commands appear in completion, in `/help` under "From
   packs", and in the super bar in a section named after the pack.
 - **`[context]`** files are read into each session's instructions after your own `AGENTS.md`, under
@@ -90,8 +108,10 @@ files = ["context/acme.md"]
   32 KiB. Use them for what the agent would otherwise get wrong: what your organisation's words mean,
   which things are easily confused, and which tool answers which question.
 - **`[build]`** runs as you, after you have trusted the pack. If it fails, nothing is kept (on add)
-  or the pack stays where it was (on update). A pack written in Rust can build its server here. A
-  pack can also download a release asset here instead, if you would rather not need a toolchain.
+  or the pack stays where it was (on update): the clone goes back to the commit you trusted and
+  that commit is built again, so what the failed build wrote is not left in its place. A pack
+  written in Rust can build its server here. A pack can also download a release asset here
+  instead, if you would rather not need a toolchain.
 
 ## Drawing a view
 
