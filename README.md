@@ -2,7 +2,7 @@
 
 <p align="center"><b>Break it. It reforges.</b></p>
 
-<p align="center">A daemon that keeps your agents working through crashes, reboots and closed terminals, on any model, with every step on record.</p>
+<p align="center">A daemon that keeps your agents working through crashes, reboots and closed terminals, on any model, with every step on record. An agent session engine: the work outlives any single run.</p>
 
 ```sh
 brew install AlexsJones/narsil/narsil && narsil setup
@@ -25,14 +25,17 @@ brew install AlexsJones/narsil/narsil && narsil setup
   every request: calls, tokens, how much was cached. Checked against what five providers report.
 - **Any model, hosted or local.** Switch mid-task, including between providers. It will tell you
   which local model your machine can run an agent on.
-- **More harness, less weight.** Pi leaves out subagents and plans; narsil ships both, with MCP
+- **More engine, less weight.** Pi leaves out subagents and plans; narsil ships both, with MCP
   sign-in and unattended goals. Hermes runs on a Python stack; narsil is one Rust binary with
   nothing else to install. Claude Code carries 25 to 30 thousand tokens on every call; narsil
   carries about 7 thousand, and on a first [benchmark](docs/benchmark.md) it matched Claude Code
   for accuracy and speed.
 
 A model on its own forgets what it was doing when it stops, loses the thread when its context fills,
-and cannot show you what it did. narsil supplies those three things and otherwise stays out of the
+and cannot show you what it did. Other agent tools wrap a model call; narsil is a session engine:
+the session is a durable thing the daemon owns — journalled step by step, resumable after a crash,
+compacted and continued, handed between models — so the work outlives any single run. It supplies
+that continuity and otherwise stays out of the
 way: it works with any model, keeps what it knows in Markdown files you can open and edit, and when
 it has something to say to the agent it prefers a line added to what the agent already sees over
 another model call.
