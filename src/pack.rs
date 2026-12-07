@@ -475,11 +475,12 @@ pub async fn add(paths: &Paths, source: &str, rev: Option<&str>, yes: bool) -> R
         if registry.packs.contains_key(&pack.name) || root.join(&pack.name).exists() {
             bail!("there is already a pack called {0}: `narsil pack update {0}`", pack.name);
         }
-        print!("{}", describe(&pack, &at));
+        // Shown with the paths it will have once kept, not the clone's while it is looked at.
+        let dir = root.join(&pack.name);
+        print!("{}", describe(&pack, &at).replace(&*incoming.to_string_lossy(), &dir.to_string_lossy()));
         if !confirm("Its servers and build run as you, with your credentials. Trust it?", yes)? {
             bail!("not added");
         }
-        let dir = root.join(&pack.name);
         std::fs::rename(&incoming, &dir)?;
         // Built where it will live, so `${PACK}` paths baked in by the build hold.
         let pack = read(&dir)?;
