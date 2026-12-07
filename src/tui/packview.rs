@@ -46,7 +46,9 @@ struct Row {
 #[derive(Debug)]
 enum Body {
     Waiting,
-    Failed(String),
+    /// Why there is nothing to show, and whose word that is: the tool's own (`answered`,
+    /// it was reached and said no) or narsil's (the call could not be made).
+    Failed { why: String, answered: bool },
     Table { subtitle: String, columns: Vec<String>, rows: Vec<Row>, notes: Vec<String> },
     Text(Vec<String>),
 }
@@ -107,8 +109,10 @@ impl PackView {
     pub fn got(&mut self, id: u64, result: Result<Value, String>) {
         let Some(page) = self.pages.iter_mut().find(|p| p.id == id) else { return };
         page.body = match result {
-            Err(e) => Body::Failed(e),
-            Ok(v) if v["is_error"].as_bool() == Some(true) => Body::Failed(v["text"].as_str().unwrap_or("the tool failed").to_string()),
+            Err(why) => Body::Failed { why, answered: false },
+            Ok(v) if v["is_error"].as_bool() == Some(true) => {
+                Body::Failed { why: v["text"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or("it failed, and did not say why").trim().to_string(), answered: true }
+            }
             Ok(v) => match v.get("structured").filter(|s| s.get("narsil.view").is_some()) {
                 Some(view) => {
                     if let Some(t) = view["title"].as_str().filter(|t| !t.is_empty()) {
@@ -132,7 +136,7 @@ impl PackView {
         match &page.body {
             Body::Table { .. } => page.sel = page.sel.min(rows.saturating_sub(1)),
             Body::Text(text) => page.sel = page.sel.min(text.len().saturating_sub(1)),
-            Body::Waiting | Body::Failed(_) => {}
+            Body::Waiting | Body::Failed { .. } => {}
         }
     }
 
@@ -186,8 +190,22 @@ impl PackView {
         let mut lines = Vec::new();
         match &page.body {
             Body::Waiting => lines.push(format!("… asking {} ({})", page.call.server, page.call.tool)),
-            Body::Failed(why) => {
-                lines.push(format!("✕ {} ({}) did not answer:", page.call.server, page.call.tool));
+            // The tool was reached and said no: its own words come first, as they are
+            // what to act on (a mistyped name, a login that has run out).
+            Body::Failed { why, answered: true } => {
+                let mut said = why.lines();
+                lines.push(format!("✕ {}", said.next().unwrap_or_default()));
+                lines.extend(said.map(|l| format!("  {l}")));
+                lines.push(String::new());
+                lines.push(format!("~ said by {}, a tool of {}", page.call.tool, page.call.server));
+            }
+            // A daemon from before packs does not know the request at all.
+            Body::Failed { why, answered: false } if why.contains("unknown variant") => {
+                lines.push("✕ the daemon running is an older narsil than this one, from before packs".into());
+                lines.push("  /daemonrestart starts the one that is installed now".into());
+            }
+            Body::Failed { why, answered: false } => {
+                lines.push(format!("✕ {} could not be called on {}:", page.call.tool, page.call.server));
                 lines.extend(why.lines().map(|l| format!("  {l}")));
             }
             Body::Text(text) if text.is_empty() => lines.push("(it answered with nothing)".into()),
@@ -430,12 +448,18 @@ mod tests {
     fn a_failure_and_a_refresh() {
         let (mut v, _) = PackView::new("/sites".into(), call("sites"));
         v.got(1, Ok(json!({"text": "not signed in: run `acme login`", "is_error": true, "structured": null})));
-        assert_eq!(v.lines(), vec!["✕ acme-inv (sites) did not answer:", "  not signed in: run `acme login`"]);
+        assert_eq!(v.lines(), vec!["✕ not signed in: run `acme login`", "", "~ said by sites, a tool of acme-inv"], "what the tool said, first");
         assert_eq!(v.key(key(KeyCode::Char('r'))), Act::Call { id: 2, call: call("sites") });
         v.got(1, Ok(sites()));
         assert_eq!(v.lines(), vec!["… asking acme-inv (sites)"], "an answer to the call before is not this one's");
         v.got(2, Err("no MCP server `acme-inv` is configured".into()));
-        assert!(v.lines()[1].contains("no MCP server"));
+        assert_eq!(v.lines(), vec!["✕ sites could not be called on acme-inv:", "  no MCP server `acme-inv` is configured"], "and what kept it from being asked");
+        let Act::Call { id, .. } = v.key(key(KeyCode::Char('r'))) else { panic!() };
+        v.got(id, Err("bad request: unknown variant `mcp_call`, expected one of `ping`, `status`".into()));
+        assert!(v.lines()[0].contains("older narsil") && v.lines()[1].contains("/daemonrestart"), "a daemon from before packs: {:?}", v.lines());
+        let Act::Call { id, .. } = v.key(key(KeyCode::Char('r'))) else { panic!() };
+        v.got(id, Ok(json!({"text": "  ", "is_error": true, "structured": null})));
+        assert_eq!(v.lines()[0], "✕ it failed, and did not say why");
     }
 
     #[test]
