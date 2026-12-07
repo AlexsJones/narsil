@@ -6,6 +6,17 @@ a git repository with a `pack.toml` at its root. Keep it private on your own git
 it with your own git credentials, so anyone who cannot read the repository cannot add the pack, and
 nothing of it is in the narsil you installed.
 
+It is how narsil is layered: your organisation's own layer sits on the narsil everyone installs.
+
+- **Nothing to fork, nothing to rebuild.** A pack brings MCP servers (tools for the agent), slash
+  commands that draw what those tools return as tables you can open row by row, and context.
+- **It stays yours.** Whoever cannot read the repository cannot add the pack, and none of it ships
+  in narsil.
+- **Nothing runs unseen.** Adding a pack shows what it will run and asks first. It is pinned to the
+  commit you trusted, and an update shows what changed and asks again.
+- **Managed from inside narsil.** `/packs` adds, updates, switches off and removes packs, and each
+  pack's commands get their own section of the super bar.
+
 ```sh
 brew install AlexsJones/narsil/narsil
 narsil pack add acme/narsil-acme       # owner/repo on GitHub, cloned over SSH; or any git url or path

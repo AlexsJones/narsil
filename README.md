@@ -19,10 +19,8 @@ brew install AlexsJones/narsil/narsil && narsil setup
 - **Work survives the terminal.** A daemon owns the session, not the window. Close it, kill it
   mid-command, reboot: it picks up where it was. Goals run unattended, and say whether they have
   a finish line.
-- **Layer your own on top.** A [pack](docs/packs.md) is a git repository that adds your
-  organisation's tools, slash commands and context to the same narsil everyone installs, with
-  nothing to fork: `narsil pack add your-org/narsil-pack`. It stays private: whoever can read the
-  repository can add it, and none of it ships in narsil. See [Layered](#layered).
+- **Layer your own on top.** A [pack](docs/packs.md) adds your organisation's tools, slash
+  commands and context from a private git repository, with nothing to fork.
 - **It remembers in files you can read.** What it knows and what it is doing are Markdown notes,
   in your Obsidian vault if you have one. Dead ends are written down so it doesn't repeat them.
 - **You can see everything it did, and what it cost.** A trace of every step, and a receipt under
@@ -95,34 +93,6 @@ You can see what it did, what it is doing, and whose work each line is.
 <p align="center"><sub><code>/kubenodes</code>: the cluster behind kubeconfig, a node a box; the yellow one is not ready.</sub></p>
 
 [Observability](docs/observability.md) · [The terminal UI](docs/tui.md#kubernetes)
-
-## Layered
-
-Your organisation's own layer sits on the narsil everyone installs.
-
-- A [pack](docs/packs.md) is a git repository with a `pack.toml`. It brings MCP servers (tools for
-  the agent), slash commands that draw what those tools return as tables you can open row by row,
-  and context read into every session. There is nothing to fork and nothing to rebuild.
-- It stays yours. A pack is cloned with your own git credentials, so whoever cannot read the
-  repository cannot add it, and none of it ships in narsil.
-- Nothing runs unseen. Adding a pack shows what it will run and asks first. It is pinned to the
-  commit you trusted, and an update shows what changed and asks again.
-- `/packs` adds, updates, switches off and removes packs from inside narsil. Each pack's commands
-  get their own section of the super bar.
-
-```sh
-narsil pack add https://github.com/AlexsJones/narsil-demo-pack   # a demo to try, and to copy
-```
-
-<p align="center"><img src="docs/img/pack-view.png" alt="The demo pack's /sites window: five sites in a table, each with its city, stage, racks, machines and a mark for how its machines stand" width="880"></p>
-
-<p align="center"><sub>A pack's command: <code>/sites</code> from the <a href="https://github.com/AlexsJones/narsil-demo-pack">demo pack</a>, a tool's answer drawn as a table. Enter opens a row a page deeper.</sub></p>
-
-<p align="center"><img src="docs/img/pack-trust.png" alt="The /packs window adding the demo pack: its MCP server, its two commands and its context file are listed above the question whether to trust it" width="880"></p>
-
-<p align="center"><sub>Adding one from <code>/packs</code>: what it will run, and the question, before anything is kept.</sub></p>
-
-[Packs](docs/packs.md) · [Make your own](docs/packs.md#make-your-own) · [The demo pack](https://github.com/AlexsJones/narsil-demo-pack)
 
 ## Install
 
