@@ -91,8 +91,8 @@ sleep 0.4
 say "/sites"
 sleep 0.8
 # A command that takes something after it is first filled in by enter, then run by the next.
-screen | grep -q "Glomfjord" || keys Enter
-wait_for "Glomfjord" 20
+screen | grep -q "Brackmoor" || keys Enter
+wait_for "Brackmoor" 20
 shot pack-view 0.6
 
 # A row opened, and a row of that: the trail is in the title.

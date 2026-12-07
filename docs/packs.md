@@ -170,9 +170,9 @@ carrying `"narsil.view": 1`, the window draws it as a table. Otherwise it shows 
   "subtitle": "inventory.stg.acme.internal",
   "columns": ["Site", "Racks", "Status"],
   "rows": [
-    {"cells": ["osl1", 12, "ready"], "status": "ok",
-     "open": {"tool": "get_site", "input": {"stage": "stg", "id": "osl1"}}},
-    {"cells": ["glo1", 3, "provisioning"], "status": "busy"}
+    {"cells": ["ald1", 12, "ready"], "status": "ok",
+     "open": {"tool": "get_site", "input": {"stage": "stg", "id": "ald1"}}},
+    {"cells": ["brk1", 3, "provisioning"], "status": "busy"}
   ],
   "notes": ["1 site is not ready"]
 }
@@ -183,10 +183,10 @@ carrying `"narsil.view": 1`, the window draws it as a table. Otherwise it shows 
   the answer a page deeper. The tool must be one the server marks read-only (`readOnlyHint`), or
   one a command of the pack names: narsil calls nothing else without asking, and here there is
   nobody to ask. Esc comes back up. The window's title keeps the trail (`Sites · stg ›
-  osl1`). A page can return another view, so a pack can follow its own links as far as it likes.
+  ald1`). A page can return another view, so a pack can follow its own links as far as it likes.
 - `/` filters the rows, and `r` calls the tool again.
 
-<p align="center"><img src="img/pack-open.png" alt="A rack of the demo pack's site osl1, opened from the sites window: its machines with their role, CPUs, GPUs and state, and the trail Sites, osl1, r02 in the title" width="880"></p>
+<p align="center"><img src="img/pack-open.png" alt="A rack of the demo pack's site ald1, opened from the sites window: its machines with their role, CPUs, GPUs and state, and the trail Sites, ald1, r02 in the title" width="880"></p>
 
 Return text alongside the view (in `content`) so that the agent, which reads text, gets something
 useful when it calls the same tool. A view is for you; the text is for the model.

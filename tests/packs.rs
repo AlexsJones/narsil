@@ -23,9 +23,9 @@ while IFS= read -r line; do
     *'"method":"tools/list"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"sites","description":"The sites in a stage.","inputSchema":{"type":"object","properties":{"stage":{"type":"string"}}},"annotations":{"readOnlyHint":true}},{"name":"site","description":"One site.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"wipe","description":"Wipe a site.","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
     *'"method":"tools/call"'*'"name":"sites"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"2 sites"}],"structuredContent":{"narsil.view":1,"title":"Sites","columns":["Site","Racks"],"rows":[{"cells":["osl1",12],"status":"ok","open":{"tool":"site","input":{"id":"osl1"}}},{"cells":["glo1",3],"status":"bad"}]}}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"2 sites"}],"structuredContent":{"narsil.view":1,"title":"Sites","columns":["Site","Racks"],"rows":[{"cells":["ald1",12],"status":"ok","open":{"tool":"site","input":{"id":"ald1"}}},{"cells":["brk1",3],"status":"bad"}]}}}\n' "$id" ;;
     *'"method":"tools/call"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"osl1: 12 racks"}]}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ald1: 12 racks"}]}}\n' "$id" ;;
     *'"id":'*)
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
   esac
@@ -120,7 +120,7 @@ fn a_pack_is_added_trusted_used_updated_and_removed() {
     // Opening a row is a call to the same server with what the row says.
     let row = &answer["structured"]["rows"][0]["open"];
     let opened = narsil.request(json!({"op": "mcp_call", "server": "acme-inv", "tool": row["tool"], "input": row["input"]})).unwrap();
-    assert_eq!(opened["text"], "osl1: 12 racks", "{opened}");
+    assert_eq!(opened["text"], "ald1: 12 racks", "{opened}");
     let asked = std::fs::read_to_string(clone.join("asked.log")).unwrap();
     assert!(asked.contains(r#""arguments":{"stage":"stg"}"#), "{asked}");
     // Nobody is asked before such a call, so only what needs no asking is made: not a tool

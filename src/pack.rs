@@ -1095,7 +1095,7 @@ files = ["notes.md"]
         assert_eq!(s.args, vec!["serve".to_string(), "--root".into(), here.to_string()]);
         assert_eq!(s.pack, "acme");
         assert_eq!(p.commands[0].server, "acme-inv", "the only server is the one called");
-        assert_eq!(p.commands[0].input_for("osl1"), json!({"site": "osl1"}));
+        assert_eq!(p.commands[0].input_for("ald1"), json!({"site": "ald1"}));
         assert_eq!(p.context, vec![("notes.md".to_string(), "Stock is counted per site.".to_string())]);
         std::fs::remove_dir_all(&dir).unwrap();
     }

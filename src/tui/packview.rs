@@ -9,7 +9,7 @@
 //! ```json
 //! {"narsil.view": 1, "title": "Environments · stg", "subtitle": "envir-stg",
 //!  "columns": ["Name", "Type", "Pools"],
-//!  "rows": [{"cells": ["byom-shared", "production", "osl1-a, osl1-b"], "status": "ok",
+//!  "rows": [{"cells": ["byom-shared", "production", "ald1-a, ald1-b"], "status": "ok",
 //!            "open": {"tool": "get_environment", "input": {"stage": "stg", "id": "env-1"}}}],
 //!  "notes": ["2 pools are not ready"]}
 //! ```
@@ -392,8 +392,8 @@ mod tests {
         answered(json!({
             "narsil.view": 1, "title": "Sites", "columns": ["Site", "Racks"],
             "rows": [
-                {"cells": ["osl1", 12], "status": "ok", "open": {"tool": "site", "input": {"id": "osl1"}}},
-                {"cells": ["glo1", 3], "status": "bad"},
+                {"cells": ["ald1", 12], "status": "ok", "open": {"tool": "site", "input": {"id": "ald1"}}},
+                {"cells": ["brk1", 3], "status": "bad"},
             ],
             "notes": ["one site is down"],
         }))
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(v.lines(), vec!["… asking acme-inv (sites)"]);
         v.got(id, Ok(sites()));
         assert_eq!(v.title(), "Sites");
-        assert_eq!(v.lines(), vec!["  SITE  RACKS", "● osl1  12", "✕ glo1  3", "", "one site is down"]);
+        assert_eq!(v.lines(), vec!["  SITE  RACKS", "● ald1  12", "✕ brk1  3", "", "one site is down"]);
         assert_eq!(v.sel(), Some(1), "the first row, under the header");
     }
 
@@ -416,12 +416,12 @@ mod tests {
         let (mut v, _) = PackView::new("/sites".into(), call("sites"));
         v.got(1, Ok(sites()));
         let act = v.key(key(KeyCode::Enter));
-        assert_eq!(act, Act::Call { id: 2, call: Call { server: "acme-inv".into(), tool: "site".into(), input: json!({"id": "osl1"}) } });
-        assert_eq!(v.title(), "Sites › osl1");
-        v.got(2, Ok(json!({"text": "osl1: 12 racks\nall up", "is_error": false, "structured": null})));
-        assert_eq!(v.lines(), vec!["osl1: 12 racks", "all up"]);
+        assert_eq!(act, Act::Call { id: 2, call: Call { server: "acme-inv".into(), tool: "site".into(), input: json!({"id": "ald1"}) } });
+        assert_eq!(v.title(), "Sites › ald1");
+        v.got(2, Ok(json!({"text": "ald1: 12 racks\nall up", "is_error": false, "structured": null})));
+        assert_eq!(v.lines(), vec!["ald1: 12 racks", "all up"]);
         v.got(1, Ok(sites()));
-        assert_eq!(v.title(), "Sites › osl1", "an answer for the page behind leaves this one be");
+        assert_eq!(v.title(), "Sites › ald1", "an answer for the page behind leaves this one be");
         assert_eq!(v.key(key(KeyCode::Esc)), Act::Nothing);
         assert_eq!(v.title(), "Sites");
         v.key(key(KeyCode::Down));
@@ -434,14 +434,14 @@ mod tests {
         let (mut v, _) = PackView::new("/sites".into(), call("sites"));
         v.got(1, Ok(sites()));
         v.key(key(KeyCode::Char('/')));
-        for c in "GLO".chars() {
+        for c in "BRK".chars() {
             v.key(key(KeyCode::Char(c)));
         }
         let lines = v.lines();
-        assert_eq!(lines[1], "✕ glo1  3");
-        assert!(lines.contains(&"/ GLO▏  (1 of 2)".to_string()), "{lines:?}");
+        assert_eq!(lines[1], "✕ brk1  3");
+        assert!(lines.contains(&"/ BRK▏  (1 of 2)".to_string()), "{lines:?}");
         v.key(key(KeyCode::Enter));
-        assert_eq!(v.key(key(KeyCode::Enter)), Act::Nothing, "glo1 opens nothing: the filter decides which row is selected");
+        assert_eq!(v.key(key(KeyCode::Enter)), Act::Nothing, "brk1 opens nothing: the filter decides which row is selected");
     }
 
     #[test]
@@ -480,19 +480,19 @@ mod tests {
     fn coming_back_from_a_filtered_row_the_same_row_is_selected() {
         let (mut v, _) = PackView::new("/sites".into(), call("sites"));
         let mut both = sites();
-        both["structured"]["rows"][1]["open"] = json!({"tool": "site", "input": {"id": "glo1"}});
+        both["structured"]["rows"][1]["open"] = json!({"tool": "site", "input": {"id": "brk1"}});
         v.got(1, Ok(both));
         v.key(key(KeyCode::Char('/')));
-        for c in "glo".chars() {
+        for c in "brk".chars() {
             v.key(key(KeyCode::Char(c)));
         }
         v.key(key(KeyCode::Enter));
         let Act::Call { call: c, .. } = v.key(key(KeyCode::Enter)) else { panic!() };
-        assert_eq!(c.input, json!({"id": "glo1"}));
+        assert_eq!(c.input, json!({"id": "brk1"}));
         v.key(key(KeyCode::Esc));
-        assert_eq!(v.sel(), Some(2), "glo1, the second row, with the filter gone");
+        assert_eq!(v.sel(), Some(2), "brk1, the second row, with the filter gone");
         let Act::Call { call: c, .. } = v.key(key(KeyCode::Enter)) else { panic!() };
-        assert_eq!(c.input, json!({"id": "glo1"}), "and enter opens it again");
+        assert_eq!(c.input, json!({"id": "brk1"}), "and enter opens it again");
     }
 
     #[test]

@@ -80,7 +80,7 @@ repository, with nothing to fork. To see one, add the demo pack, start narsil ag
 narsil pack add https://github.com/AlexsJones/narsil-demo-pack
 ```
 
-<p align="center"><img src="img/pack-open.png" alt="A rack of the demo pack's site osl1, opened from the sites window: its machines with their role, CPUs, GPUs and state, and the trail Sites, osl1, r02 in the title" width="880"></p>
+<p align="center"><img src="img/pack-open.png" alt="A rack of the demo pack's site ald1, opened from the sites window: its machines with their role, CPUs, GPUs and state, and the trail Sites, ald1, r02 in the title" width="880"></p>
 
 `/packs` inside narsil does the same, and [Packs](packs.md#make-your-own) shows how to make one.
 
