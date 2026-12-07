@@ -37,12 +37,40 @@ when it is next started.
 
 `narsil pack update` with no name updates every pack. One that cannot be updated is reported and
 the others still are; the command then fails, naming those left behind. An update that stops for
-any reason (you say no, there is no terminal to ask on, the new version does not build) puts the
-clone back at the commit you trusted, so the pack stays in use as it was.
+any reason (you say no, there is no terminal to ask on, the new version does not build) leaves the
+clone at the commit you trusted, so the pack stays in use as it was. The new version is looked at
+beside the clone, and the clone moves only once you have said yes.
+
+A pack added with `--rev` goes by that branch or tag from then on: one added at `v1.2` stays there
+when every pack is updated, until you move it with `narsil pack update <name> --rev v1.3`. `--rev`
+is for one pack, so it needs the name. `narsil pack list` shows what each pack follows.
 
 Two packs may not bring a command of the same name, nor servers that come to the same name
 (`<pack>-<server>`). The second is refused when it is added. If two that clash are both there,
-the one whose name sorts later is not used, and `narsil pack list` says why.
+the one whose name sorts later is not used, and `narsil pack list` says why. The same holds for a
+server in your own config.toml: a pack with a server of that name is refused, or is not used while
+the two are both there, so that its commands never call a server it did not bring.
+
+`narsil pack remove` also removes what was kept to sign in to the pack's servers.
+
+## In the TUI
+
+`/packs` (in the super bar under System) is the same in a window. It lists the packs with what the
+selected one brings, or why it is not in use.
+
+| | |
+| --- | --- |
+| `a`, or enter on the last row | Add a pack: type where to clone it from, then a branch or tag if not the default |
+| space | Switch the selected pack off or on |
+| `u` / `U` | Update the selected pack / every pack |
+| `x`, twice | Remove the selected pack |
+| `r` | Read the packs again |
+
+Adding and updating show what the pack will run, as on the command line, and ask in the window:
+`y` trusts it, and `n` or esc does not. The window stays while a clone or a build is under way. A
+repository that asks for a password or passphrase cannot be reached from here, as there is nowhere
+to type it: add that one with `narsil pack add` in a terminal. To move a pack to another branch or
+tag, use `narsil pack update <name> --rev`.
 
 ## What is trusted
 
@@ -52,8 +80,9 @@ commit is not used, and `narsil pack list` says why. `narsil pack update` is the
 pack on, and it shows what changed first.
 
 What you are shown before trusting a pack is everything its servers are given: the program or url,
-the environment variables and their values, the names of the headers sent, and the variable a
-bearer token is read from. A server that sets `server_approves`, so that in `ask` mode its tools
+the environment variables and their values, the names of the headers sent, the variable a bearer
+token is read from, the scopes it signs in for, and any limit on its tools or how long they are
+waited for. A server that sets `server_approves`, so that in `ask` mode its tools
 run without narsil asking you first, is marked with a `!` line saying so.
 
 If packs.toml cannot be read (a slip in editing it by hand), no pack is used, and every command
@@ -72,7 +101,7 @@ in, it should use the login that is already on the machine and say how to sign i
 ```toml
 name = "acme"                        # 1-16 lowercase letters, digits or -
 description = "Acme's inventory and sites"
-requires = "0.22"                    # the oldest narsil it works with
+requires = "0.21"                    # the oldest narsil it works with
 
 [build]                              # run in the pack's directory once trusted, on add and update
 command = ["cargo", "build", "--release", "--locked"]
@@ -98,10 +127,10 @@ files = ["context/acme.md"]
   the pack's directory. Its servers are listed in `/mcp` and `narsil mcp list` with the pack's name
   beside them. They are never written to config.toml; to stop one, disable the pack.
 - **`[[commands]]`** each call one tool. In `input`, `$1`, `$2` and so on are the words typed after
-  the command, and `$*` is everything typed. A value that is only `$N`, where fewer words were typed,
-  is left out, so the tool's own default (or its complaint) decides. What was typed is put in as
-  it is: a `$1` in it is text. A pack may not take a name
-  narsil uses for its own commands. Pack commands appear in completion, in `/help` under "From
+  the command, up to `$9`, and `$*` is everything typed. A value that is only `$N`, where fewer
+  words were typed, is left out (of a list as well, which is then shorter), so the tool's own
+  default (or its complaint) decides. What was typed is put in as it is: a `$1` in it is text. A
+  pack may not take a name narsil uses for its own commands. Pack commands appear in completion, in `/help` under "From
   packs", and in the super bar in a section named after the pack.
 - **`[context]`** files are read into each session's instructions after your own `AGENTS.md`, under
   `# From the acme pack (context/acme.md)`. They are carried on every call, so a pack may add at most
@@ -135,7 +164,9 @@ carrying `"narsil.view": 1`, the window draws it as a table. Otherwise it shows 
 
 - `status` marks a row: `ok` ●, `warn` !, `bad` ✕, `off` ○, `busy` ….
 - `open` makes the row open: enter calls that tool **on the same server** with that input and shows
-  the answer a page deeper. Esc comes back up. The window's title keeps the trail (`Sites · stg ›
+  the answer a page deeper. The tool must be one the server marks read-only (`readOnlyHint`), or
+  one a command of the pack names: narsil calls nothing else without asking, and here there is
+  nobody to ask. Esc comes back up. The window's title keeps the trail (`Sites · stg ›
   osl1`). A page can return another view, so a pack can follow its own links as far as it likes.
 - `/` filters the rows, and `r` calls the tool again.
 
@@ -145,6 +176,10 @@ useful when it calls the same tool. A view is for you; the text is for the model
 A command's call is made by the daemon for you, outside any session, so it is not part of a
 session's trace. If a server asks a question while answering (MCP elicitation), the question is
 declined, because nobody is in a session to answer it. Keep the tools behind commands read-only.
+
+Only a pack's own servers are called this way, and only the tools the pack lets them offer
+(`tools`). A window waits on one call at a time: calling again (`r`, another page, another
+command) stops the call before, as does closing narsil.
 
 ## Writing the server
 

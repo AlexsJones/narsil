@@ -44,12 +44,16 @@ pub struct Entry {
     pub source: String,
     /// The commit that was trusted. The clone must be at it to be used.
     pub rev: String,
+    /// The branch, tag or commit asked for with `--rev`, which `narsil pack update` goes
+    /// by. Empty: the repository's default branch.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub follows: String,
     pub enabled: bool,
 }
 
 impl Default for Entry {
     fn default() -> Self {
-        Entry { source: String::new(), rev: String::new(), enabled: true }
+        Entry { source: String::new(), rev: String::new(), follows: String::new(), enabled: true }
     }
 }
 
@@ -93,8 +97,22 @@ impl Registry {
              # the commit that was looked at and trusted; `narsil pack update` moves it.\n\n",
         );
         s.push_str(&toml::to_string(self)?);
-        std::fs::write(registry_file(paths), s)?;
+        // Written beside it and moved into place, so nothing reads half of it.
+        let file = registry_file(paths);
+        let beside = file.with_extension(format!("toml.{}", std::process::id()));
+        std::fs::write(&beside, s)?;
+        std::fs::rename(&beside, &file).with_context(|| format!("writing {}", file.display()))?;
         Ok(())
+    }
+
+    /// Change the registry: read as it is now, changed, and written back at once. A command
+    /// may wait minutes on a question or a build, and another `narsil pack` may have written
+    /// the file meanwhile: what it wrote is kept.
+    fn change<T>(paths: &Paths, f: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
+        let mut registry = Registry::open(paths)?;
+        let out = f(&mut registry)?;
+        registry.save(paths)?;
+        Ok(out)
     }
 }
 
@@ -174,8 +192,9 @@ impl PackCommand {
 fn fill(v: &Value, all: &str, words: &[&str]) -> Option<Value> {
     match v {
         Value::String(s) => {
-            if let Some(n) = s.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) {
-                return words.get(n.wrapping_sub(1)).map(|w| Value::String(w.to_string()));
+            // Only `$N`, read as `substitute` reads it (`$1` to `$9`): the word, or nothing at all.
+            if let Some(n) = s.strip_prefix('$').filter(|n| n.len() == 1).and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0) {
+                return words.get(n - 1).map(|w| Value::String(w.to_string()));
             }
             Some(Value::String(substitute(s, all, words)))
         }
@@ -334,6 +353,11 @@ pub struct Loaded {
 
 /// Every added pack, read, with why each that cannot be used cannot.
 pub fn scan(paths: &Paths) -> Vec<Loaded> {
+    scan_beside(paths, &crate::config::Config::own_servers(paths))
+}
+
+/// `scan`, given the names of config.toml's own servers.
+fn scan_beside(paths: &Paths, own: &[String]) -> Vec<Loaded> {
     let root = packs_dir(paths);
     // The packs in use so far, in the order of their names: one that clashes with them is not used.
     let mut used: Vec<Pack> = Vec::new();
@@ -351,9 +375,16 @@ pub fn scan(paths: &Paths) -> Vec<Loaded> {
                     if p.name == name { Ok(p) } else { Err(format!("its pack.toml now calls it `{}`", p.name)) }
                 }),
             };
-            let pack = pack.and_then(|p| match clash(&p, &used).filter(|_| entry.enabled) {
-                Some(why) => Err(format!("{why}: switch one of the two off (`narsil pack disable …`)")),
-                None => Ok(p),
+            let pack = pack.and_then(|p| {
+                if !entry.enabled {
+                    Ok(p)
+                } else if let Some(why) = clash_own(&p, own) {
+                    Err(format!("{why}: give that one another name, or `narsil pack disable {name}`"))
+                } else if let Some(why) = clash(&p, &used) {
+                    Err(format!("{why}: switch one of the two off (`narsil pack disable …`)"))
+                } else {
+                    Ok(p)
+                }
             });
             if let (true, Ok(p)) = (entry.enabled, &pack) {
                 used.push(p.clone());
@@ -378,9 +409,27 @@ fn clash(pack: &Pack, others: &[Pack]) -> Option<String> {
     None
 }
 
+/// Why `pack` cannot be used beside config.toml's own servers, named in `own`: one of its
+/// servers has the name of one of them. That one keeps the name, so the pack's commands would
+/// call a server the pack did not bring and the user was not shown.
+fn clash_own(pack: &Pack, own: &[String]) -> Option<String> {
+    let (name, _) = pack.servers.iter().find(|(name, _)| own.contains(name))?;
+    Some(format!("its server would be called `{name}`, as one of config.toml's own is"))
+}
+
+/// Why `pack` cannot be used beside the packs in use and config.toml's own servers.
+fn clashes(paths: &Paths, pack: &Pack) -> Option<String> {
+    let own = crate::config::Config::own_servers(paths);
+    clash_own(pack, &own).or_else(|| clash(pack, &in_use(scan_beside(paths, &own))))
+}
+
 /// The packs in use: added, switched on, and at the commit that was trusted.
 pub fn load(paths: &Paths) -> Vec<Pack> {
-    scan(paths)
+    in_use(scan(paths))
+}
+
+fn in_use(scanned: Vec<Loaded>) -> Vec<Pack> {
+    scanned
         .into_iter()
         .filter(|l| l.entry.enabled)
         .filter_map(|l| match l.pack {
@@ -393,9 +442,33 @@ pub fn load(paths: &Paths) -> Vec<Pack> {
         .collect()
 }
 
-/// The MCP servers the packs in use bring, for the configuration.
-pub fn servers(paths: &Paths) -> Vec<(String, McpServerConfig)> {
-    load(paths).into_iter().flat_map(|p| p.servers).collect()
+/// The MCP servers the packs in use bring, for the configuration, whose own servers are
+/// named in `own`.
+pub fn servers(paths: &Paths, own: &[String]) -> Vec<(String, McpServerConfig)> {
+    in_use(scan_beside(paths, own)).into_iter().flat_map(|p| p.servers).collect()
+}
+
+/// Whether a pack's command or window may call `tool` on `server` for the user, with no
+/// session to ask in. Only a pack's own server; only a tool the server is let offer; and
+/// only a tool one of the pack's commands names, which was shown when the pack was trusted,
+/// or one the server marks read-only: what a row opens is the server's choice, made after.
+pub fn may_call(paths: &Paths, cfg: &crate::config::Config, server: &str, tool: &str) -> Result<()> {
+    let Some(s) = cfg.mcp.servers.get(server) else { bail!("no MCP server `{server}` is configured") };
+    if !s.enabled {
+        bail!("`{server}` is disabled");
+    }
+    if s.pack.is_empty() {
+        bail!("`{server}` is not a pack's server: only a pack's own tools are called this way");
+    }
+    if !s.tools.is_empty() && !s.tools.iter().any(|t| t == tool) {
+        bail!("`{tool}` is not among the tools `{server}` is let offer");
+    }
+    let named = load(paths).iter().any(|p| p.name == s.pack && p.commands.iter().any(|c| c.server == server && c.tool == tool));
+    let read_only = crate::mcp::lookup(cfg, &crate::mcp::exposed_name(server, tool)).is_some_and(|(_, t)| t.read_only());
+    if !named && !read_only {
+        bail!("`{tool}` is not one of the {} pack's commands and `{server}` does not mark it read-only (readOnlyHint), so it is not called without asking: ask the agent for it", s.pack);
+    }
+    Ok(())
 }
 
 /// Why a server cannot be changed as config.toml's own servers can, if it is a pack's.
@@ -471,6 +544,18 @@ fn describe(p: &Pack, rev: &str) -> String {
         if !srv.bearer_env.is_empty() {
             s.push_str(&format!("    sends:       ${} as its bearer token\n", srv.bearer_env));
         }
+        if !srv.scopes.is_empty() {
+            s.push_str(&format!("    signs in for: {}\n", srv.scopes.join(" ")));
+        }
+        if !srv.tools.is_empty() {
+            s.push_str(&format!("    offers only: {}\n", srv.tools.join(", ")));
+        }
+        if srv.timeout_secs != 0 {
+            s.push_str(&format!("    waits:       {}s for a tool\n", srv.timeout_secs));
+        }
+        if !srv.enabled {
+            s.push_str("    switched off (enabled = false)\n");
+        }
         if srv.server_approves {
             s.push_str("    ! in ask mode its tools run without narsil asking you first (server_approves)\n");
         }
@@ -484,26 +569,94 @@ fn describe(p: &Pack, rev: &str) -> String {
     s
 }
 
-fn confirm(question: &str, yes: bool) -> Result<bool> {
-    if yes {
-        return Ok(true);
-    }
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
-        bail!("not asking without a terminal: pass --yes to trust it");
-    }
-    Ok(dialoguer::Confirm::new().with_prompt(question).default(false).interact()?)
+/// Whoever a pack command is run for: where it says what it is doing, and who it asks
+/// before anything of a pack's is trusted. `narsil pack` is run on a terminal; the TUI's
+/// /packs window is the other.
+pub trait Ui {
+    /// What is being done, or what came of it: a line, or several.
+    fn say(&self, text: &str);
+    /// Something that went wrong without stopping the command.
+    fn alert(&self, text: &str);
+    /// Ask, having said what the answer is about.
+    fn confirm(&self, question: &str) -> Result<bool>;
+    /// Whether git and a pack's build have the terminal to themselves, to write on and to
+    /// ask on. Otherwise they are run without one, and what a build wrote is said if it fails.
+    fn terminal(&self) -> bool;
 }
 
-fn build(p: &Pack) -> Result<()> {
+/// The terminal `narsil pack` was run on. `yes`: the answer was given beforehand (`--yes`).
+pub struct Terminal {
+    pub yes: bool,
+}
+
+impl Ui for Terminal {
+    fn say(&self, text: &str) {
+        println!("{text}");
+    }
+    fn alert(&self, text: &str) {
+        eprintln!("! {text}");
+    }
+    fn confirm(&self, question: &str) -> Result<bool> {
+        if self.yes {
+            return Ok(true);
+        }
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            bail!("not asking without a terminal: pass --yes to trust it");
+        }
+        Ok(dialoguer::Confirm::new().with_prompt(question).default(false).interact()?)
+    }
+    fn terminal(&self) -> bool {
+        true
+    }
+}
+
+macro_rules! say {
+    ($ui:expr, $($t:tt)*) => { $ui.say(&format!($($t)*)) };
+}
+macro_rules! alert {
+    ($ui:expr, $($t:tt)*) => { $ui.alert(&format!($($t)*)) };
+}
+
+/// git, reaching the pack's repository. Without a terminal it is not to ask for a password
+/// or a passphrase: there is nowhere to type one, and it would wait for ever.
+fn git_remote(ui: &dyn Ui, dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    if ui.terminal() {
+        return git(dir, args);
+    }
+    let mut cmd = Proc::new("git");
+    if let Some(d) = dir {
+        cmd.arg("-C").arg(d);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes").stdin(std::process::Stdio::null());
+    let out = cmd.args(args).output().context("running git (is it installed?)")?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {} (if it needs a password or passphrase, run `narsil pack` in a terminal)",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn build(p: &Pack, ui: &dyn Ui) -> Result<()> {
     let Some((program, args)) = p.build.split_first() else { return Ok(()) };
-    println!("building: {}", p.build.join(" "));
-    let status = Proc::new(program)
-        .args(args)
-        .current_dir(&p.dir)
-        .env("PACK", &p.dir)
-        .status()
-        .with_context(|| format!("running {program}"))?;
+    say!(ui, "building: {}", p.build.join(" "));
+    let mut cmd = Proc::new(program);
+    cmd.args(args).current_dir(&p.dir).env("PACK", &p.dir);
+    let status = if ui.terminal() {
+        cmd.status().with_context(|| format!("running {program}"))?
+    } else {
+        let out = cmd.stdin(std::process::Stdio::null()).output().with_context(|| format!("running {program}"))?;
+        if !out.status.success() {
+            // The end of what it wrote, which is where a build says what stopped it.
+            let wrote = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let lines: Vec<&str> = wrote.lines().collect();
+            lines[lines.len().saturating_sub(15)..].iter().for_each(|l| say!(ui, "  {l}"));
+        }
+        out.status
+    };
     if !status.success() {
         bail!("the {} pack's build failed ({status})", p.name);
     }
@@ -512,42 +665,47 @@ fn build(p: &Pack) -> Result<()> {
 
 /// Tell a running daemon to read the configuration again, so the packs' servers
 /// and context are taken up. Without a daemon there is nothing to tell.
-async fn reload(paths: &Paths) {
+async fn reload(paths: &Paths, ui: &dyn Ui) {
     if let Ok(conn) = crate::client::Conn::connect(paths).await {
         match conn.call(crate::proto::Command::Reload).await {
-            Ok(_) => println!("the daemon has the change; open TUIs take up new commands when restarted"),
-            Err(e) => println!("! the daemon could not reload ({e:#}): `narsil restart`"),
+            Ok(_) => say!(ui, "the daemon has the change; open TUIs take up new commands when restarted"),
+            Err(e) => alert!(ui, "the daemon could not reload ({e:#}): `narsil restart`"),
         }
     }
 }
 
-pub async fn add(paths: &Paths, source: &str, rev: Option<&str>, yes: bool) -> Result<()> {
+pub async fn add(paths: &Paths, source: &str, rev: Option<&str>, ui: &dyn Ui) -> Result<()> {
     let root = packs_dir(paths);
     std::fs::create_dir_all(&root)?;
     let incoming = root.join(format!(".adding-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&incoming);
     let url = source_url(source);
-    println!("cloning {url}");
+    say!(ui, "cloning {url}");
     let result = async {
-        git(None, &["clone", "--quiet", &url, &incoming.to_string_lossy()])?;
+        git_remote(ui, None, &["clone", "--quiet", &url, &incoming.to_string_lossy()])?;
         let at = match rev {
             Some(r) => resolve(&incoming, r)?,
             None => git(Some(&incoming), &["rev-parse", "HEAD"])?,
         };
         checkout(&incoming, &at)?;
         let pack = read(&incoming)?;
-        let mut registry = Registry::open(paths)?;
-        if registry.packs.contains_key(&pack.name) {
-            bail!("there is already a pack called {0}: `narsil pack update {0}`", pack.name);
+        let there = |name: &str| anyhow!("there is already a pack called {name}: `narsil pack update {name}`");
+        if Registry::open(paths)?.packs.contains_key(&pack.name) {
+            return Err(there(&pack.name));
         }
-        if let Some(why) = clash(&pack, &load(paths)) {
+        if let Some(why) = clashes(paths, &pack) {
             bail!("the {} pack cannot be added: {why}", pack.name);
         }
         // Shown with the paths it will have once kept, not the clone's while it is looked at.
         let dir = root.join(&pack.name);
-        print!("{}", describe(&pack, &at).replace(&*incoming.to_string_lossy(), &dir.to_string_lossy()));
-        if !confirm("Its servers and build run as you, with your credentials. Trust it?", yes)? {
+        say!(ui, "{}", describe(&pack, &at).replace(&*incoming.to_string_lossy(), &dir.to_string_lossy()).trim_end());
+        if !ui.confirm("Its servers and build run as you, with your credentials. Trust it?")? {
             bail!("not added");
+        }
+        // Asked again now the question is answered: another `narsil pack add` may have
+        // added one of that name meanwhile, and its clone is not this one's to clear.
+        if Registry::open(paths)?.packs.contains_key(&pack.name) {
+            return Err(there(&pack.name));
         }
         // A directory of that name with no entry in packs.toml is what an add that was cut
         // short left behind: no command could clear it, so this one does.
@@ -559,33 +717,38 @@ pub async fn add(paths: &Paths, source: &str, rev: Option<&str>, yes: bool) -> R
         // goes wrong from here, the clone is not left behind without an entry.
         let placed = (|| {
             let pack = read(&dir)?;
-            build(&pack)?;
-            registry.packs.insert(pack.name.clone(), Entry { source: source.to_string(), rev: at, enabled: true });
-            registry.save(paths)
+            build(&pack, ui)?;
+            let entry = Entry { source: source.to_string(), rev: at, follows: rev.unwrap_or_default().to_string(), enabled: true };
+            Registry::change(paths, |r| {
+                r.packs.insert(pack.name.clone(), entry);
+                Ok(())
+            })
         })();
         if placed.is_err() {
             let _ = std::fs::remove_dir_all(&dir);
         }
         placed?;
-        println!("added the {} pack", pack.name);
+        say!(ui, "added the {} pack", pack.name);
         Ok(())
     }
     .await;
     let _ = std::fs::remove_dir_all(&incoming);
     result?;
-    reload(paths).await;
+    reload(paths, ui).await;
     Ok(())
 }
 
-pub async fn update(paths: &Paths, name: Option<&str>, rev: Option<&str>, yes: bool) -> Result<()> {
-    let mut registry = Registry::open(paths)?;
+pub async fn update(paths: &Paths, name: Option<&str>, rev: Option<&str>, ui: &dyn Ui) -> Result<()> {
+    let registry = Registry::open(paths)?;
     let names: Vec<String> = match name {
         Some(n) if registry.packs.contains_key(n) => vec![n.to_string()],
         Some(n) => bail!("there is no pack called {n} (`narsil pack list`)"),
+        // A branch or tag is one pack's: it is not looked for in every pack's repository.
+        None if rev.is_some() => bail!("--rev is for one pack: `narsil pack update <name> --rev …`"),
         None => registry.packs.keys().cloned().collect(),
     };
     if names.is_empty() {
-        println!("no packs added");
+        say!(ui, "no packs added");
         return Ok(());
     }
     // One pack that cannot be updated does not hold up the others, nor keep the daemon
@@ -593,16 +756,16 @@ pub async fn update(paths: &Paths, name: Option<&str>, rev: Option<&str>, yes: b
     let mut changed = false;
     let mut failed = Vec::new();
     for name in names {
-        match update_one(paths, &mut registry, &name, rev, yes) {
+        match update_one(paths, &registry.packs[&name], &name, rev, ui) {
             Ok(moved) => changed |= moved,
             Err(e) => {
-                eprintln!("! {e:#}");
+                alert!(ui, "{e:#}");
                 failed.push(name);
             }
         }
     }
     if changed {
-        reload(paths).await;
+        reload(paths, ui).await;
     }
     if !failed.is_empty() {
         bail!("not updated: {}", failed.join(", "));
@@ -611,100 +774,143 @@ pub async fn update(paths: &Paths, name: Option<&str>, rev: Option<&str>, yes: b
 }
 
 /// Update one pack. True when it moved to another commit.
-fn update_one(paths: &Paths, registry: &mut Registry, name: &str, rev: Option<&str>, yes: bool) -> Result<bool> {
+fn update_one(paths: &Paths, entry: &Entry, name: &str, rev: Option<&str>, ui: &dyn Ui) -> Result<bool> {
     let dir = packs_dir(paths).join(name);
-    let old = registry.packs[name].rev.clone();
+    let old = entry.rev.clone();
+    // What it goes by: the `--rev` given now, else the one it was added or last updated
+    // with, else the repository's default branch. One added at a tag stays at the tag.
+    let follows = rev.unwrap_or(&entry.follows);
     let fetched = (|| {
-        git(Some(&dir), &["fetch", "--quiet", "--tags", "origin"])?;
-        match rev {
-            Some(r) => resolve(&dir, r),
-            None => {
-                git(Some(&dir), &["fetch", "--quiet", "origin", "HEAD"])?;
-                git(Some(&dir), &["rev-parse", "FETCH_HEAD"])
-            }
+        git_remote(ui, Some(&dir), &["fetch", "--quiet", "--tags", "origin"])?;
+        if follows.is_empty() {
+            git_remote(ui, Some(&dir), &["fetch", "--quiet", "origin", "HEAD"])?;
+            git(Some(&dir), &["rev-parse", "FETCH_HEAD"])
+        } else {
+            resolve(&dir, follows)
         }
     })();
     let new = fetched.with_context(|| format!("{name}: not updated"))?;
     if new == old && head(&dir).as_deref() == Some(old.as_str()) {
-        println!("{name}: up to date at {}", short(&old));
+        if follows != entry.follows {
+            Registry::change(paths, |r| r.packs.get_mut(name).map(|e| e.follows = follows.to_string()).ok_or_else(|| anyhow!("{name} is no longer in packs.toml")))?;
+        }
+        let by = if follows.is_empty() { String::new() } else { format!(" ({follows})") };
+        say!(ui, "{name}: up to date at {}{by}", short(&old));
         return Ok(false);
     }
-    println!("{name}: {} → {}", short(&old), short(&new));
+    say!(ui, "{name}: {} → {}", short(&old), short(&new));
     let log = git(Some(&dir), &["log", "--oneline", "--no-decorate", &format!("{old}..{new}")]).unwrap_or_default();
-    log.lines().for_each(|l| println!("  {l}"));
+    log.lines().for_each(|l| say!(ui, "  {l}"));
     let stat = git(Some(&dir), &["diff", "--stat", &old, &new]).unwrap_or_default();
-    stat.lines().for_each(|l| println!("  {l}"));
-    checkout(&dir, &new).with_context(|| format!("{name}: not updated"))?;
-    // From here the clone is not at the commit that was trusted, and a pack in that state is
-    // not used: whatever stops the update, a refusal, no terminal to ask on, a build that
-    // fails, the clone goes back to where it was.
-    let mut built = false;
-    let moved = (|| {
-        let pack = read(&dir)?;
+    stat.lines().for_each(|l| say!(ui, "  {l}"));
+
+    // The new commit is looked at beside the clone and not in it: the clone is what the
+    // daemon runs the pack's servers from, and until the answer is yes it stays at the
+    // commit that was trusted.
+    let look = packs_dir(paths).join(format!(".updating-{}", std::process::id()));
+    let unlook = || {
+        let _ = git(Some(&dir), &["worktree", "remove", "--force", &look.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&look);
+        let _ = git(Some(&dir), &["worktree", "prune"]);
+    };
+    unlook();
+    let trusted = (|| {
+        git(Some(&dir), &["-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &look.to_string_lossy(), &new])?;
+        let pack = read(&look)?;
         if pack.name != name {
             bail!("the new pack.toml calls it `{}`", pack.name);
         }
-        let others: Vec<Pack> = load(paths).into_iter().filter(|p| p.name != name).collect();
-        if let Some(why) = clash(&pack, &others) {
+        let own = crate::config::Config::own_servers(paths);
+        let others: Vec<Pack> = in_use(scan_beside(paths, &own)).into_iter().filter(|p| p.name != name).collect();
+        if let Some(why) = clash_own(&pack, &own).or_else(|| clash(&pack, &others)) {
             bail!("{why}");
         }
-        print!("{}", describe(&pack, &new));
-        if !confirm("Trust this version?", yes)? {
+        say!(ui, "{}", describe(&pack, &new).replace(&*look.to_string_lossy(), &dir.to_string_lossy()).trim_end());
+        ui.confirm("Trust this version?")
+    })();
+    unlook();
+
+    // Trusted: now the clone moves. Whatever stops it from here, a build that fails or
+    // packs.toml not written, it goes back to where it was.
+    let mut built = false;
+    let moved = trusted.and_then(|yes| {
+        if !yes {
             return Ok(false);
         }
+        checkout(&dir, &new)?;
+        let pack = read(&dir)?;
         built = true;
-        build(&pack)?;
-        registry.packs.get_mut(name).expect("listed").rev = new.clone();
-        registry.save(paths)?;
+        build(&pack, ui)?;
+        Registry::change(paths, |r| {
+            let e = r.packs.get_mut(name).ok_or_else(|| anyhow!("{name} is no longer in packs.toml"))?;
+            e.rev = new.clone();
+            e.follows = follows.to_string();
+            Ok(())
+        })?;
         Ok(true)
-    })();
+    });
     if matches!(moved, Ok(true)) {
         return Ok(true);
     }
-    registry.packs.get_mut(name).expect("listed").rev = old.clone();
-    checkout(&dir, &old).with_context(|| format!("{name}: its clone could not be put back at {}", short(&old)))?;
+    if head(&dir).as_deref() != Some(old.as_str()) {
+        checkout(&dir, &old).with_context(|| format!("{name}: its clone could not be put back at {}", short(&old)))?;
+    }
     if built {
         // The build that failed may have written over what the trusted commit built: built
         // again from that commit, the pack runs what was trusted and not a mix of the two.
-        if let Err(e) = read(&dir).and_then(|p| build(&p)) {
-            eprintln!("! {name}: the build at {} failed as well ({e:#}): the pack may not run until it builds", short(&old));
+        if let Err(e) = read(&dir).and_then(|p| build(&p, ui)) {
+            alert!(ui, "{name}: the build at {} failed as well ({e:#}): the pack may not run until it builds", short(&old));
         }
     }
     match moved {
         Ok(_) => {
-            println!("{name}: left at {}", short(&old));
+            say!(ui, "{name}: left at {}", short(&old));
             Ok(false)
         }
         Err(e) => Err(e.context(format!("{name}: left at {}", short(&old)))),
     }
 }
 
-pub async fn remove(paths: &Paths, name: &str) -> Result<()> {
-    let mut registry = Registry::open(paths)?;
-    if registry.packs.remove(name).is_none() {
-        bail!("there is no pack called {name} (`narsil pack list`)");
-    }
-    registry.save(paths)?;
-    // The daemon lets go of the pack's servers first: one still running may be writing into its clone.
-    reload(paths).await;
+pub async fn remove(paths: &Paths, name: &str, ui: &dyn Ui) -> Result<()> {
     let dir = packs_dir(paths).join(name);
-    if good_name(name) && dir.exists() {
-        if std::fs::remove_dir_all(&dir).is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    // Its servers' names, while the clone is there to say them: what was kept for each
+    // (a sign-in) goes with the pack, or the next server of that name would take it up.
+    let servers: Vec<String> = read(&dir).map(|p| p.servers.into_iter().map(|(n, _)| n).collect()).unwrap_or_default();
+    Registry::change(paths, |r| match r.packs.remove(name) {
+        Some(_) => Ok(()),
+        None => bail!("there is no pack called {name} (`narsil pack list`)"),
+    })?;
+    // The daemon lets go of the pack's servers first: one still running may be writing into its clone.
+    reload(paths, ui).await;
+    for server in &servers {
+        if let Err(e) = crate::mcp::oauth::remove(paths, server) {
+            alert!(ui, "what was kept to sign in to `{server}` could not be removed: {e:#}");
         }
     }
-    println!("removed the {name} pack");
+    if good_name(name) && dir.exists() {
+        // The daemon drops the servers in its own time after answering: tried for a few
+        // seconds, until nothing writes there any more.
+        let mut tries = 0;
+        while let Err(e) = std::fs::remove_dir_all(&dir) {
+            tries += 1;
+            if tries == 20 {
+                return Err(e).with_context(|| format!("the {name} pack is removed, but not its clone in {}", dir.display()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    say!(ui, "removed the {name} pack");
     Ok(())
 }
 
-pub async fn enable(paths: &Paths, name: &str, on: bool) -> Result<()> {
-    let mut registry = Registry::open(paths)?;
-    let Some(entry) = registry.packs.get_mut(name) else { bail!("there is no pack called {name} (`narsil pack list`)") };
-    entry.enabled = on;
-    registry.save(paths)?;
-    println!("the {name} pack is {}", if on { "on" } else { "off" });
-    reload(paths).await;
+pub async fn enable(paths: &Paths, name: &str, on: bool, ui: &dyn Ui) -> Result<()> {
+    Registry::change(paths, |r| {
+        let Some(entry) = r.packs.get_mut(name) else { bail!("there is no pack called {name} (`narsil pack list`)") };
+        entry.enabled = on;
+        Ok(())
+    })?;
+    say!(ui, "the {name} pack is {}", if on { "on" } else { "off" });
+    reload(paths, ui).await;
     Ok(())
 }
 
@@ -716,7 +922,8 @@ pub fn list(paths: &Paths) -> Result<()> {
     }
     for l in loaded {
         let state = if !l.entry.enabled { "off" } else if l.pack.is_ok() { "on" } else { "not in use" };
-        println!("{}  {state}  {}  {}", l.name, short(&l.entry.rev), l.entry.source);
+        let follows = if l.entry.follows.is_empty() { String::new() } else { format!("  (follows {})", l.entry.follows) };
+        println!("{}  {state}  {}  {}{follows}", l.name, short(&l.entry.rev), l.entry.source);
         match &l.pack {
             Ok(p) => {
                 if !p.description.is_empty() {
@@ -765,6 +972,14 @@ mod tests {
         assert_eq!(command(json!({"q": "$* in $1, $3 and $$ and $0 and $"})).input_for("x y"), json!({"q": "x y in x,  and $$ and $0 and $"}));
     }
 
+    #[test]
+    fn a_place_to_fill_is_read_one_way() {
+        let ten = "a b c d e f g h i j";
+        // `$10` is `$1` and a 0, alone or among other text, and `$+1` and `$0` are text.
+        assert_eq!(command(json!({"a": "$10", "b": "x $10", "c": "$+1", "d": "$0"})).input_for(ten), json!({"a": "a0", "b": "x a0", "c": "$+1", "d": "$0"}));
+        assert_eq!(command(json!({"range": ["$1", "$2"], "kept": ["$1", "to $2"]})).input_for("stg"), json!({"range": ["stg"], "kept": ["stg", "to "]}), "a word not typed is left out of a list");
+    }
+
     fn pack(name: &str, servers: &[&str], commands: &[&str]) -> Pack {
         Pack {
             name: name.into(),
@@ -787,6 +1002,10 @@ mod tests {
         let said = clash(&pack("a-b", &["c"], &[]), &[pack("a", &["b-c"], &[])]).unwrap();
         assert!(said.contains("`a-b-c`"), "{said}");
         assert_eq!(clash(&acme, std::slice::from_ref(&acme)), None, "a pack does not clash with itself, as on update");
+        // Nor may a pack's server have the name of one of config.toml's own.
+        assert_eq!(clash_own(&acme, &["other".to_string()]), None);
+        let said = clash_own(&acme, &["other".to_string(), "acme-inv".to_string()]).unwrap();
+        assert!(said.contains("`acme-inv`") && said.contains("config.toml"), "{said}");
     }
 
     #[test]
@@ -798,7 +1017,12 @@ mod tests {
         srv.env.insert("LOG".into(), "/tmp/x".into());
         srv.headers.insert("X-Team".into(), "secret".into());
         srv.bearer_env = "ACME_TOKEN".into();
+        srv.scopes = vec!["https://mail.example/".into()];
+        srv.tools = vec!["sites".into()];
+        srv.timeout_secs = 20;
+        srv.enabled = false;
         let said = describe(&p, "0123456789abcdef");
+        assert!(said.contains("https://mail.example/") && said.contains("offers only: sites") && said.contains("20s") && said.contains("switched off"), "{said}");
         assert!(said.contains("without narsil asking you first"), "{said}");
         assert!(said.contains("LOG=/tmp/x") && said.contains("the header X-Team") && said.contains("$ACME_TOKEN"), "{said}");
         assert!(!describe(&pack("acme", &["inv"], &[]), "0123").contains("asking"), "and not where it is not so");

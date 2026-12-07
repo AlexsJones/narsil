@@ -641,12 +641,19 @@ impl Default for TuiConfig {
 impl Config {
     pub fn load(paths: &Paths) -> Result<Config> {
         let mut cfg = Config::load_own(paths)?;
-        // The packs' servers, beside config.toml's own; a server config.toml
-        // names itself keeps the name.
-        for (name, server) in crate::pack::servers(paths) {
+        // The packs' servers, beside config.toml's own. A pack with a server of the same
+        // name as one of those is not in use (`narsil pack list` says so), so none is taken over.
+        let own: Vec<String> = cfg.mcp.servers.keys().cloned().collect();
+        for (name, server) in crate::pack::servers(paths, &own) {
             cfg.mcp.servers.entry(name).or_insert(server);
         }
         Ok(cfg)
+    }
+
+    /// The names of the MCP servers config.toml itself has. None if it cannot be read:
+    /// whatever reads it for use says why.
+    pub fn own_servers(paths: &Paths) -> Vec<String> {
+        Config::load_own(paths).map(|c| c.mcp.servers.into_keys().collect()).unwrap_or_default()
     }
 
     /// What config.toml itself says, without what packs add.

@@ -62,6 +62,9 @@ pub enum Command {
     /// Call one of an MCP server's tools for the user, outside any session:
     /// a pack's slash command. Answers with the tool's text, whether it is an
     /// error, and its structured content (`null` if it gave none).
+    /// Only a pack's server, and only a tool one of the pack's commands names
+    /// or the server marks read-only. One at a time for each client: a call
+    /// made while another is under way stops that one, which answers with an error.
     McpCall { server: String, tool: String, input: Value },
 }
 
