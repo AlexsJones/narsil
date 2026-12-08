@@ -180,16 +180,25 @@ under `[tui]` in `config.toml`, and `/theme gruvbox` sets one directly.
 A theme sets what everything stands on as well as the colours, so it looks the same whatever the
 terminal's own palette is. On a terminal without 24-bit colour the nearest of 256 colours are used.
 
-## Copying code
+## Copying out of the conversation
 
 Each fenced code block in a reply from the model has a `[Copy]` tag at the end of its header line,
 after the language name. Click the tag to copy the block's text to the clipboard exactly as the model
-wrote it, without the wrapping the window applies. The copy is sent through the terminal as an OSC 52
+wrote it, without the wrapping the window applies.
+
+Every other entry in the conversation can be copied too: a click on a message's mark — the `›` of
+your own messages, the `●` or `○` of a tool call, the `·` of a note, the first two columns of the
+entry's first line — copies that whole entry, unwrapped, to the clipboard. A tool call copies its
+name and input followed by its full output, even when the screen shows only the first five lines of
+it; what the screen masks (credentials) stays masked in the copy. A call still running offers
+nothing to copy. Entries with nothing to say (dividers) have no mark to click.
+
+The copy is sent through the terminal as an OSC 52
 sequence, so it works the same on macOS and Linux, and over SSH. It needs a terminal that accepts
-OSC 52 clipboard writes, and the mouse on (`mouse` under `[tui]`, the default). The tag is shown only
-on code in the model's replies: tool output, your own messages and thinking have none. Only tags on
+OSC 52 clipboard writes, and the mouse on (`mouse` under `[tui]`, the default). Only marks on
 screen can be clicked, and clicks are ignored while a window is open. narsil confirms each copy in the
-status line.
+status line. To select text the terminal's own way instead, hold shift while dragging: the terminal
+then takes the drag, not narsil (it selects whole screen rows, side panel included).
 
 ## Kubernetes
 

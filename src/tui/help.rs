@@ -63,6 +63,7 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
             title: "Keys",
             rows: vec![
                 Row::new("", "f1 or /keys lists every binding, with the [keys] name that rebinds it in config.toml. The ones here are the main actions, as they are bound now."),
+                Row::new("", "With the mouse on: a click on a message's mark (›, ● and the like, the first two columns of its first line) copies the whole message to the clipboard, unwrapped and including a tool's full output; a click on [Copy] at the top of a code block copies just the block. Hold shift to drag a plain terminal selection instead."),
                 Row::new(k(Action::Interrupt), "clear what is typed in the input; with nothing typed, interrupt the agent, or from a subagent go back"),
                 Row::new(format!("{} / {}", k(Action::ScrollUp), k(Action::ScrollDown)), "scroll the conversation up and down"),
                 Row::new("↑ / ↓", "earlier and later messages you sent (input history)"),
@@ -179,7 +180,7 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
             rows: vec![
                 Row::new("/auto · /ask", "permission mode"),
                 Row::new("/reload", "re-read config.toml"),
-                Row::new("/quit", "leave narsil (work carries on)"),
+                Row::new("/quit", "leave narsil (work carries on); /exit and /q are the same"),
             ],
         },
         Section {

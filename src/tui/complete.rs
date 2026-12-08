@@ -55,7 +55,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/kubenodes", "", "the cluster behind kubeconfig: its nodes and their GPUs"),
     cmd("/kubeconfig", "[context]", "choose the kubeconfig context the cluster is read through"),
     cmd("/help", "", "keys and commands"),
-    cmd("/quit", "", "leave; work continues"),
+    cmd("/quit", "", "leave; work continues (/exit, /q)"),
 ];
 
 /// Other names the commands answer to, which a pack may not take either.

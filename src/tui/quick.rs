@@ -1038,16 +1038,18 @@ mod tests {
             bar.jump(width, letter, now);
             assert_eq!(name(&bar), lands, "after {letter}");
         }
-        // No command starts with e: the ones with a word that does are walked instead.
+        // No command starts with e: the ones with a word that does are walked instead —
+        // /quit (leave; **exit**), /files (its **e**xplorer), /logs — in section order,
+        // each fresh bar starting back at the first.
         let mut bar = Bar::open(&[]);
-        for (letter, lands) in [('e', "/files"), ('r', "/logs"), ('r', "/logs")] {
+        for (letter, lands) in [('e', "/quit"), ('e', "/files"), ('e', "/logs")] {
             bar.jump(width, letter, now);
             assert_eq!(name(&bar), lands, "after {letter}");
         }
         let mut bar = Bar::open(&[]);
         bar.jump(width, 'e', now);
         bar.jump(width, 'e', now);
-        assert_ne!(name(&bar), "/files", "the same letter again goes to the next it finds");
+        assert_eq!(name(&bar), "/files", "the same letter again goes to the next it finds");
         // Two first letters one after the other are two jumps, though `al` is in /goal.
         let mut bar = Bar::open(&[]);
         bar.jump(width, 'a', now);

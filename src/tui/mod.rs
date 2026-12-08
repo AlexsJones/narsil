@@ -7619,6 +7619,40 @@ mod tests {
     }
 
     #[test]
+    fn clicking_an_entrys_first_line_copies_the_whole_entry() {
+        let mut a = app(vec![], vec![]);
+        // A user message with wrapped lines, a tool call with a long collapsed output, and
+        // a divider: three ways to be on screen.
+        a.entries.push(Entry::at(Item::User { text: "what is the status of nscale serverless prod".into() }, 1));
+        a.entries.push(Entry::at(
+            Item::Tool {
+                id: "t".into(),
+                name: "bash".into(),
+                input: serde_json::json!({ "command": "seq 20" }),
+                output: Some((1..=12).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n")),
+                is_error: false,
+                running: false,
+                agents: Vec::new(),
+            },
+            2,
+        ));
+        a.entries.push(Entry::at(Item::Divider { text: "later".into() }, 3));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 30)).unwrap();
+        term.draw(|f| a.draw_transcript(f, f.area())).unwrap();
+        // The transcript pane's text starts at screen column 1, so the entry marks sit at
+        // columns 1..3. A click anywhere on a message's first-line mark copies the entry's
+        // full text, unwrapped — the opposite pane's text is never part of it.
+        assert_eq!(a.copy_at(1, 0), Some("what is the status of nscale serverless prod"));
+        assert_eq!(a.copy_at(2, 0), Some("what is the status of nscale serverless prod"));
+        assert_eq!(a.copy_at(3, 0), None, "past the mark");
+        let expected = "bash {\"command\":\"seq 20\"}\n".to_string()
+            + &(1..=12).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(a.copy_at(1, 2), Some(expected.as_str()), "the tool's mark copies call and full output");
+        // The wrapped second line of the message is not a button.
+        assert_eq!(a.copy_at(1, 1), None);
+    }
+
+    #[test]
     fn objectives_group_work_into_trees_and_label_them() {
         let mut a = item("a", "Fix the roof", "open");
         a.goal = "g1".into();
