@@ -462,6 +462,8 @@ fn take(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
 /// that `sh` has read all of it before anything in it runs. The command
 /// reaches its shell in the environment and is taken out of it there, as it
 /// is on this machine (see `tools/shell.rs`).
+// The group is killed without `--` before its number: dash takes `kill -TERM -- -123` for a
+// bad number and busybox does the same with `-s TERM --`, while all of them take `kill -TERM -123`.
 fn shell_script(dir: &str, command: &str) -> String {
     format!(
         "{{\n\
@@ -472,7 +474,7 @@ fn shell_script(dir: &str, command: &str) -> String {
          exec 3<&0\n\
          NARSIL_COMMAND={command} $own \"$s\" -c 'c=$NARSIL_COMMAND; unset NARSIL_COMMAND; eval \"$c\"' </dev/null 3<&- & p=$!\n\
          if [ -n \"$own\" ]; then g=-$p; else g=$p; fi\n\
-         ( read -r _ <&3; kill -TERM -- \"$g\"; sleep 2; kill -KILL -- \"$g\" ) >/dev/null 2>&1 &\n\
+         ( read -r _ <&3; kill -TERM \"$g\"; sleep 2; kill -KILL \"$g\" ) >/dev/null 2>&1 &\n\
          w=$!\n\
          wait \"$p\"; r=$?\n\
          kill \"$w\" 2>/dev/null\n\

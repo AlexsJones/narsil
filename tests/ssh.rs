@@ -26,7 +26,7 @@ fn narsil() -> Narsil {
              # Options first, as narsil gives them, then the host, then one command for its shell.\n\
              while [ $# -gt 0 ]; do case \"$1\" in -o|-l|-p|-i) shift 2;; -T) shift;; *) break;; esac; done\n\
              host=$1; shift\n\
-             here=$(dirname \"$0\")\n\
+             here=$(cd \"$(dirname \"$0\")\" && pwd -P)\n\
              echo \"$host\" >> \"$here/reached\"\n\
              if [ \"$host\" = away ]; then echo 'ssh: connect to host away port 22: Connection refused' >&2; exit 255; fi\n\
              HOME=\"$here/home\"; export HOME\n\
