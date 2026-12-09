@@ -87,6 +87,11 @@ drive goes away and comes back.
 [demo pack](https://github.com/AlexsJones/narsil-demo-pack) through the `/packs` window and opens
 its `/sites` window. The pack's data is made up, so the pictures come out the same each time.
 
+`docs/screenshots/ssh.sh` makes the SSH screenshots (`ssh.png`, `ssh-approval.png` and `shell.png`). No machine
+is reached: a stand-in for `ssh` runs what narsil would send in a directory that plays the host's
+disk, and answers for the host's name. `tests/ssh.rs` checks working on another machine the same
+way, with a stand-in, so those tests need no host either; `[ssh] program` is how both put it in.
+
 ## Releasing
 
 The git tag is the version. Pushing one releases it:

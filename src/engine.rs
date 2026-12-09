@@ -590,19 +590,97 @@ impl Engine {
     /// Move a session to another directory (see `Store::switch_directory`).
     /// `note` puts the change in the transcript; a tool call reports it in its
     /// own result instead, since nothing may come between a call and its result.
+    /// The session stays on the machine it is on: see `set_place` for the rest.
     pub fn change_directory(&self, sid: &str, path: &str, create: bool, note: bool) -> Result<String> {
         let session = self.store.require_session(sid)?;
-        let target = tools::resolve(&session.cwd, path.trim());
-        if !target.exists() {
-            if !create {
-                bail!("{} does not exist; pass `create` to make it", target.display());
+        if crate::remote::crosses(&session.cwd, path) {
+            bail!(
+                "{} is on another machine than this session, which works on {}; only the user moves a session between machines, with /ssh",
+                path.trim(),
+                crate::remote::machine(&session.cwd)
+            );
+        }
+        let target = if let Some((host, dir)) = crate::remote::split(&session.cwd) {
+            let given = crate::remote::split(path.trim()).map(|(_, p)| p).unwrap_or(path.trim());
+            let cfg = self.cfg();
+            let link = crate::remote::Link::to(&cfg, &self.paths, host)?;
+            let there = crate::remote::probe_blocking(&link, &cfg, &crate::remote::resolve(dir, given), create)
+                .map_err(|e| if create { e } else { anyhow::anyhow!("{e:#} (pass `create` to make a directory that is not there yet)") })?;
+            crate::remote::join(host, &there.dir)
+        } else {
+            let target = tools::resolve(&session.cwd, path.trim());
+            if !target.exists() {
+                if !create {
+                    bail!("{} does not exist; pass `create` to make it", target.display());
+                }
+                std::fs::create_dir_all(&target).map_err(|e| anyhow::anyhow!("creating {}: {e}", target.display()))?;
             }
-            std::fs::create_dir_all(&target).map_err(|e| anyhow::anyhow!("creating {}: {e}", target.display()))?;
+            if !target.is_dir() {
+                bail!("{} is not a directory", target.display());
+            }
+            std::fs::canonicalize(&target)?.to_string_lossy().into_owned()
+        };
+        let text = format!("[narsil] The working directory is now {} (it was {}).", crate::remote::dir_of(&target), crate::remote::dir_of(&session.cwd));
+        self.settle(&session, target, note.then_some(text))
+    }
+
+    /// Put a session in another place: a directory on this machine, or one on
+    /// a host reached over SSH (`host:/dir`, see `remote.rs`). This is the
+    /// user's doing, with /ssh; the place is looked at before the session moves.
+    /// Put what a command of the user's own printed in front of the agent, as
+    /// a note in the session. Not while the session is at work: a note in the
+    /// middle of a turn would come between a call and its result.
+    pub fn note_user_command(&self, sid: &str, text: &str) -> Result<bool> {
+        if self.is_running(sid) {
+            return Ok(false);
         }
-        if !target.is_dir() {
-            bail!("{} is not a directory", target.display());
-        }
-        let target = std::fs::canonicalize(&target)?.to_string_lossy().into_owned();
+        let session = self.store.require_session(sid)?;
+        let msg = self.store.append_message(sid, Role::User, MsgKind::Note, &[Block::Text { text: text.to_string() }])?;
+        self.emit(&session, Event::Message { msg });
+        Ok(true)
+    }
+
+    pub fn set_place(&self, sid: &str, place: &str) -> Result<String> {
+        let session = self.store.require_session(sid)?;
+        let place = place.trim();
+        let was = crate::remote::split(&session.cwd);
+        let (target, text) = match crate::remote::split(place) {
+            Some((host, dir)) => {
+                let cfg = self.cfg();
+                let link = crate::remote::Link::to(&cfg, &self.paths, host)?;
+                let there = crate::remote::probe_blocking(&link, &cfg, dir, false)?;
+                let text = format!(
+                    "[narsil] This session now works on the host {host}, over SSH, in {} (it was on {} in {}). The shell and the file \
+                     tools act on {host} from here on: paths are paths there. {}",
+                    there.dir,
+                    crate::remote::machine(&session.cwd),
+                    crate::remote::dir_of(&session.cwd),
+                    if there.line().is_empty() { String::new() } else { format!("The host: {}.", there.line()) },
+                );
+                (crate::remote::join(host, &there.dir), text)
+            }
+            None => {
+                let dir = std::path::Path::new(place);
+                if !dir.is_absolute() || !dir.is_dir() {
+                    bail!("{place} is not a directory on this machine");
+                }
+                let target = std::fs::canonicalize(dir)?.to_string_lossy().into_owned();
+                let text = match was {
+                    Some((host, dir)) => format!(
+                        "[narsil] This session is back on the user's own machine, in {target} (it was on the host {host} in {dir}). The shell \
+                         and the file tools act here again."
+                    ),
+                    None => format!("[narsil] The working directory is now {target} (it was {}).", session.cwd),
+                };
+                (target, text)
+            }
+        };
+        self.settle(&session, target, Some(text.trim_end().to_string()))
+    }
+
+    /// Record that a session is now at `target`, and say so in its transcript.
+    fn settle(&self, session: &Session, target: String, note: Option<String>) -> Result<String> {
+        let sid = session.id.as_str();
         if target == session.cwd {
             return Ok(target);
         }
@@ -611,13 +689,12 @@ impl Engine {
             // The goal's work, its note and its questions are looked up by its directory.
             self.store.goal_set_cwd(goal, &target)?;
         }
-        if note && self.store.message_count(sid)? > 0 {
-            let text = format!("[narsil] The working directory is now {target} (it was {}).", session.cwd);
+        if let Some(text) = note.filter(|_| self.store.message_count(sid).unwrap_or(0) > 0) {
             let msg = self.store.append_message(sid, Role::User, MsgKind::Note, &[Block::Text { text }])?;
-            self.emit(&session, Event::Message { msg });
+            self.emit(session, Event::Message { msg });
         }
         tracing::info!(session = %sid, "working directory is now {target}");
-        self.emit(&session, Event::SessionChanged);
+        self.emit(session, Event::SessionChanged);
         Ok(target)
     }
 
@@ -1029,7 +1106,7 @@ impl Engine {
     }
 
     async fn ask_approval(&self, session: &Session, call: &ToolCall, cancel: &CancellationToken) -> Option<Decision> {
-        self.ask(session, call, tools::describe_call(&call.name, &call.input), None, cancel).await
+        self.ask(session, call, tools::describe_call_at(&session.cwd, &call.name, &call.input), None, cancel).await
     }
 
     /// Put a question about a call that is already running to the user, as

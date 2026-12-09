@@ -85,7 +85,7 @@ const fn section(name: &'static str, commands: &'static [&'static str]) -> Secti
 /// offered in when typed by hand is `COMMANDS`' own, and is not this one.
 pub const SECTIONS: &[Section] = &[
     section("Goal", &["/goal", "/continue", "/pause", "/budget", "/cleargoal", "/agents", "/back"]),
-    section("Session", &["/new", "/clear", "/sessions", "/resume", "/title", "/cd", "/compact", "/quit"]),
+    section("Session", &["/new", "/clear", "/sessions", "/resume", "/title", "/cd", "/ssh", "/compact", "/quit"]),
     section("Model", &["/model", "/provider", "/auto", "/ask", "/voice"]),
     section("Memory", &["/memory", "/remember", "/forget", "/vault"]),
     section("View", &["/panel", "/files", "/theme"]),
@@ -919,7 +919,7 @@ mod tests {
         assert_eq!(bar.section(), "Goal");
         bar.turn(width, true);
         assert_eq!((bar.section(), name(&bar)), ("Session", "/new"), "the section's first command is lit");
-        assert_eq!(shown(&bar, width), " /new  /clear  /sessions  /resume  /title  /cd  /compact  /quit ");
+        assert_eq!(shown(&bar, width), " /new  /clear  /sessions  /resume  /title  /cd  /ssh  /compact  /quit ");
         bar.step(width, true);
         bar.turn(width, false);
         assert_eq!((bar.section(), name(&bar)), ("Goal", "/goal"));

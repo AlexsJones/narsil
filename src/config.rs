@@ -117,6 +117,46 @@ pub struct Config {
     pub keys: KeysConfig,
     pub llmfit: LlmfitConfig,
     pub mcp: McpConfig,
+    pub ssh: SshConfig,
+}
+
+/// Other machines a session can work on over SSH (see `remote.rs`): narsil
+/// stays here and reaches them with the system's `ssh`, so nothing of it is
+/// installed there.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SshConfig {
+    /// The ssh program: a name to find on the PATH, or a path.
+    pub program: String,
+    /// Seconds to wait for a host to answer when a connection is opened.
+    pub connect_timeout_secs: u64,
+    /// Seconds an idle connection is kept open for the next call to reuse. 0: a new connection for each call.
+    pub keep_alive_secs: u64,
+    pub hosts: BTreeMap<String, SshHost>,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        SshConfig { program: "ssh".into(), connect_timeout_secs: 10, keep_alive_secs: 600, hosts: BTreeMap::new() }
+    }
+}
+
+/// One machine to work on. Everything left empty is ssh's own to decide, from
+/// `~/.ssh/config` and its defaults.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct SshHost {
+    /// The address, or a `Host` of ~/.ssh/config. Empty: the name this host has here.
+    pub host: String,
+    pub user: String,
+    /// 0: ssh's own (22, or what ~/.ssh/config says).
+    pub port: u16,
+    /// A private key file. Empty: the agent's keys and ssh's defaults.
+    pub identity: String,
+    /// The directory a session starts in there. Empty: the home directory.
+    pub dir: String,
+    /// Extra `-o` options for ssh, such as "ProxyJump=bastion".
+    pub options: Vec<String>,
 }
 
 /// MCP (Model Context Protocol) servers whose tools are offered to sessions.
@@ -980,6 +1020,32 @@ pub fn render_config(c: &Config) -> String {
         s.push('\n');
     }
 
+    s.push_str("[ssh]\n");
+    s.push_str("# Work on another machine over SSH with nothing of narsil's installed there: /ssh in the TUI\n");
+    s.push_str("# moves a session to a host, and its shell and file tools then act on that machine. Hosts are\n");
+    s.push_str("# reached with the system's ssh, without a terminal, so sign-in must not need typing: a key in\n");
+    s.push_str("# the agent, or one named here. See docs/ssh.md.\n");
+    s.push_str("# The ssh program: a name to find on the PATH, or a path.\n");
+    s.push_str(&format!("program = {}\n", q(&c.ssh.program)));
+    s.push_str("# Seconds to wait for a host to answer when a connection is opened.\n");
+    s.push_str(&format!("connect_timeout_secs = {}\n", c.ssh.connect_timeout_secs));
+    s.push_str("# Seconds an idle connection is kept open for the next call to reuse. 0: a new one each call.\n");
+    s.push_str(&format!("keep_alive_secs = {}\n\n", c.ssh.keep_alive_secs));
+    for (name, h) in &c.ssh.hosts {
+        s.push_str(&format!("[ssh.hosts.{}]\n", toml_key(name)));
+        s.push_str("# The address, or a Host of ~/.ssh/config. Empty: this host's name here.\n");
+        s.push_str(&format!("host = {}\n", q(&h.host)));
+        s.push_str(&format!("user = {}\n", q(&h.user)));
+        s.push_str("# 0: ssh's own (22, or what ~/.ssh/config says).\n");
+        s.push_str(&format!("port = {}\n", h.port));
+        s.push_str("# A private key file. Empty: the agent's keys and ssh's defaults.\n");
+        s.push_str(&format!("identity = {}\n", q(&h.identity)));
+        s.push_str("# The directory a session starts in there. Empty: the home directory.\n");
+        s.push_str(&format!("dir = {}\n", q(&h.dir)));
+        s.push_str("# Extra -o options for ssh, such as \"ProxyJump=bastion\".\n");
+        s.push_str(&format!("options = {}\n\n", qlist(&h.options)));
+    }
+
     s.push_str("[keys]\n");
     s.push_str("# Key bindings in the TUI. A binding is modifiers (ctrl, alt, shift) and a key joined by +,\n");
     s.push_str("# such as \"ctrl+t\", \"alt+right\" or \"f1\"; several for one action are separated by spaces.\n");
@@ -1110,6 +1176,20 @@ mod tests {
         assert_eq!(back.goals.max_hours, 7.5);
         assert_eq!(back.permissions.allow, c.permissions.allow);
         assert_eq!(back.mcp.servers, c.mcp.servers);
+    }
+
+    #[test]
+    fn ssh_hosts_round_trip() {
+        let mut c = Config::default();
+        c.ssh.keep_alive_secs = 30;
+        c.ssh.hosts.insert(
+            "devbox".into(),
+            SshHost { host: "10.0.0.5".into(), user: "alex".into(), port: 2222, dir: "/srv/app".into(), options: vec!["ProxyJump=bastion".into()], ..Default::default() },
+        );
+        c.ssh.hosts.insert("build.example".into(), SshHost::default());
+        let back: Config = toml::from_str(&render_config(&c)).expect("rendered config parses");
+        assert_eq!(back.ssh, c.ssh);
+        assert_eq!(back.keys.quit, c.keys.quit, "what follows the hosts is still read");
     }
 
     #[test]

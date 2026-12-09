@@ -299,13 +299,34 @@ looking at. The copy is narsil's, kept beside its socket and readable only by yo
 afresh when the kubeconfig it comes from changes. With `auto` chosen, or a `KUBECONFIG` of your
 own under `[shell] env`, the agent's shell is left as it was.
 
+## Your own shell commands
+
+Start a line with `!` and it is a shell command of your own, not a message: `! ls`, `!git status`.
+It runs where the session is working, in its directory: on this machine, or, with the session on
+[another machine](ssh.md), on that host over ssh.
+
+The input says so as soon as `!` is typed, so that a command is never sent as a message or a
+message run as a command: the frame turns green and reads `! shell command · enter runs it here, in
+~/project`, the `!` itself is lit, and the super bar's tab becomes `››› shell`, its chevrons
+marching. On a host the frame and the tab are the host's orange and name it: `enter runs it on
+forge, over ssh`.
+
+<p align="center"><img src="img/shell.png" alt="A session on the host forge: an earlier ! command and what it printed in the transcript, marked with the host's name, and another being typed, with the frame of the input saying it will run on forge over ssh and the tab reading shell forge" width="880"></p>
+
+What it prints is shown under it, and the agent finds it in front of it when you next ask
+something, so "why does that fail?" needs no pasting. One run while the agent is at work is shown to
+you alone, and says so. It is your command: nothing is asked before it runs, and the deny list and
+`[privilege] sudo`, which hold the agent back, do not apply. `esc` (or ctrl+c) stops one that is
+running, on the host as well as here. It has no terminal, so a command that asks for something
+gets no answer.
+
 ## Commands
 
 Slash commands complete as you type: the rest of the best match shows dimmed, tab or the right arrow
 takes it, and more tabs walk through the others. After `/cd`, tab completes folder names the same way.
 
 `/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal [objective]`
-`/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/files` `/panel` `/model [text]`
+`/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/ssh [host [dir] | off]` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
 `/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/packs` `/doctor`
 `/kubenodes`
@@ -342,7 +363,7 @@ time:
 | | Section | Commands |
 |---|---|---|
 | 1 | Goal | `/goal` `/continue` `/pause` `/budget` `/cleargoal` `/agents` `/back` |
-| 2 | Session | `/new` `/clear` `/sessions` `/resume` `/title` `/cd` `/compact` `/quit` |
+| 2 | Session | `/new` `/clear` `/sessions` `/resume` `/title` `/cd` `/ssh` `/compact` `/quit` |
 | 3 | Model | `/model` `/provider` `/auto` `/ask` `/voice` |
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
 | 5 | View | `/panel` `/files` `/theme` |
@@ -404,7 +425,7 @@ is an ordinary character; so is one pasted in, which never comes through as a ke
 it is for. Enter switches a true/false setting or starts typing a new value (a list as words and
 commas, or as TOML); what cannot be a setting is refused as it is typed. `d` puts the selected
 setting back to its default and `D`, pressed twice, puts them all back except the model and the
-providers and MCP servers you added. `u` and `U` undo changes not yet saved, `/` narrows the list,
+providers, MCP servers and SSH hosts you added. `u` and `U` undo changes not yet saved, `/` narrows the list,
 and `s` saves: the changes are written to `config.toml` as it stands then, and the daemon reads it
 at once. A `*` marks a change not yet saved, and esc with changes not saved asks again before it
 closes. Saving writes the file afresh, as `narsil setup` does, so comments of your own in it are
@@ -425,6 +446,14 @@ and changes its settings: see [Obsidian](obsidian.md#a-vault-on-a-network-drive)
 
 `/mcp` lists the MCP servers and where each stands, and adds, signs in to, switches on and off and
 removes them: see [MCP servers](mcp.md#in-the-tui).
+
+`/ssh` lists the machines a session can work on and moves the one on screen to a host, where its
+shell and file tools then act, with nothing of narsil's installed there. While it is on a host, `⇄`
+and the host's name stand in orange in the header, the status line and the frame of the input, and
+on anything you are asked to approve. `/ssh <host> [directory]` goes straight there and `/ssh off`
+comes back: see [Another machine over SSH](ssh.md).
+
+<p align="center"><img src="img/ssh.png" alt="The /ssh window with a session moved to the host forge: the host's name in orange in the header, on the frame of the input and in the status line" width="880"></p>
 
 `/packs` lists the packs added, what each brings and whether it is in use, and adds, updates,
 switches on and off and removes them: see [Packs](packs.md#in-the-tui).

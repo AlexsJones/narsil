@@ -70,13 +70,25 @@ pub fn opt_bool(input: &Value, key: &str) -> bool {
 }
 
 /// Resolve a model-supplied path against the session's working directory.
+/// For a session on another machine (see `remote.rs`) the answer names the
+/// place, `host:/path`, and is for showing and filing, not for opening here.
 pub fn resolve(cwd: &str, path: &str) -> PathBuf {
+    if crate::remote::is_remote(path.trim()) {
+        return PathBuf::from(path.trim());
+    }
+    if let Some((host, dir)) = crate::remote::split(cwd) {
+        return PathBuf::from(crate::remote::join(host, &crate::remote::resolve(dir, path)));
+    }
     let p = expand_tilde(path);
     if p.is_absolute() { p } else { PathBuf::from(cwd).join(p) }
 }
 
 /// Refuse a path in a part of the Obsidian vault the user has closed to narsil.
 pub fn guard(cfg: &Config, path: &std::path::Path) -> Result<()> {
+    // The vault is on this machine: a path on another is never in it.
+    if crate::remote::is_remote(&path.to_string_lossy()) {
+        return Ok(());
+    }
     if crate::obsidian::Vault::open(cfg).is_some_and(|v| v.closes(path)) {
         anyhow::bail!(crate::obsidian::closed_message(&path.display().to_string()));
     }
@@ -576,6 +588,22 @@ pub fn summarize_call(name: &str, input: &Value) -> String {
         "goal_blocked" => first_line(s("reason"), 200),
         _ => first_line(&input.to_string(), 200),
     }
+}
+
+/// What the user is asked to approve, with the machine it would happen on
+/// when that is not this one.
+pub fn describe_call_at(cwd: &str, name: &str, input: &Value) -> String {
+    let what = describe_call(name, input);
+    match crate::remote::split(cwd) {
+        Some((host, _)) if on_the_host(name) => format!("{} on {host}, over ssh\n{what}", crate::remote::MARK),
+        _ => what,
+    }
+}
+
+/// Whether a tool acts where the session's working directory is, and so on
+/// another machine when the session is on one.
+pub fn on_the_host(name: &str) -> bool {
+    matches!(name, "bash" | "read_file" | "write_file" | "edit_file" | "list_dir" | "change_directory" | "glob" | "grep")
 }
 
 /// Fuller description shown when asking the user to approve a call.

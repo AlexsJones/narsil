@@ -43,6 +43,31 @@ pub async fn bash(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
     let timeout = opt_u64(input, "timeout_secs")
         .unwrap_or(cfg.shell.default_timeout_secs)
         .clamp(1, cfg.shell.max_timeout_secs.max(1));
+    // On another machine the command is the host's to run, and nothing below
+    // (the vault, kubeconfig, this machine's shell) has to do with it.
+    if let Some((host, dir)) = crate::remote::split(&ctx.session.cwd) {
+        let given = opt_str(input, "cwd");
+        if given.is_some_and(|d| crate::remote::crosses(&ctx.session.cwd, d)) {
+            return Ok(ToolOutput::err(format!("this session works on {host}: a directory on another machine cannot be reached from it")));
+        }
+        let dir = match given {
+            Some(d) => crate::remote::resolve(dir, crate::remote::split(d.trim()).map(|(_, path)| path).unwrap_or(d)),
+            None => dir.to_string(),
+        };
+        let link = crate::remote::Link::to(cfg, &ctx.engine.paths, host)?;
+        let out = link.shell(&dir, command, Duration::from_secs(timeout), ctx.cancel).await?;
+        let end = match out.cut {
+            Some(crate::remote::Cut::TimedOut) => Ended::TimedOut,
+            Some(crate::remote::Cut::Cancelled) => Ended::Cancelled,
+            None => Ended::Code(out.code),
+        };
+        let trimmed = |text: String| text.trim_end().to_string();
+        let mut said = report(trimmed(out.text()), trimmed(out.stderr.clone()), end, Duration::from_secs(timeout));
+        if out.unreached() {
+            said.content.push_str(&format!("\n[255 is what ssh answers when it could not reach {host} or lost the connection; the command may not have run]"));
+        }
+        return Ok(said);
+    }
     let cwd = match opt_str(input, "cwd") {
         Some(d) => resolve(&ctx.session.cwd, d),
         None => std::path::PathBuf::from(&ctx.session.cwd),
@@ -76,6 +101,73 @@ pub async fn bash(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
         }
     }
     run_command(&shell, command, &cwd, Duration::from_secs(timeout), ctx.cancel, &marker, &journal).await
+}
+
+/// The commands the user is running themselves, by the name the client gave each, to stop one by.
+static BY_USER: LazyLock<Mutex<std::collections::HashMap<String, CancellationToken>>> = LazyLock::new(Default::default);
+
+/// How a note about a command of the user's own begins.
+pub const USER_NOTE: &str = "[narsil] The user ran a command themselves";
+
+/// Run a command the user typed themselves (`!` in the TUI) in `place`: a
+/// directory here, or `host:/dir`. It is theirs, so nothing is asked and the
+/// rules that hold the agent back (the deny list, sudo) do not apply. It has
+/// as long as the longest the agent may have.
+pub async fn by_user(engine: &Arc<crate::engine::Engine>, place: &str, command: &str, id: &str) -> Result<ToolOutput> {
+    let cfg = engine.cfg();
+    let timeout = Duration::from_secs(cfg.shell.max_timeout_secs.max(1));
+    let cancel = CancellationToken::new();
+    BY_USER.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), cancel.clone());
+    let ran = async {
+        if let Some((host, dir)) = crate::remote::split(place) {
+            let link = crate::remote::Link::to(&cfg, &engine.paths, host)?;
+            let out = link.shell(dir, command, timeout, &cancel).await?;
+            let end = match out.cut {
+                Some(crate::remote::Cut::TimedOut) => Ended::TimedOut,
+                Some(crate::remote::Cut::Cancelled) => Ended::Cancelled,
+                None => Ended::Code(out.code),
+            };
+            let mut said = report(out.text().trim_end().to_string(), out.stderr.trim_end().to_string(), end, timeout);
+            if out.unreached() {
+                said.content.push_str(&format!("\n[255 is what ssh answers when it could not reach {host} or lost the connection; the command may not have run]"));
+            }
+            return Ok(said);
+        }
+        run_command(&cfg.shell, command, Path::new(place), timeout, &cancel, &format!("user:{id}"), &|_| {}).await
+    }
+    .await;
+    BY_USER.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    ran
+}
+
+/// Stop a command started with [`by_user`]. Whether there was one.
+pub fn stop_by_user(id: &str) -> bool {
+    match BY_USER.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        Some(cancel) => {
+            cancel.cancel();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The note that shows the agent a command the user ran: where, the command, what it printed.
+pub fn user_note(place: &str, command: &str, output: &str) -> String {
+    let at = match crate::remote::split(place) {
+        Some((host, dir)) => format!("on the host {host}, in {dir}"),
+        None => format!("in {place}"),
+    };
+    let output = crate::util::truncate_middle(output, 30_000);
+    format!("{USER_NOTE} ({at}); what it printed follows. Nothing is asked of you by it: it is there to be asked about.\n$ {}\n---\n{output}", command.trim())
+}
+
+/// A note made by [`user_note`], taken apart again: where, the command, what it printed.
+pub fn read_user_note(text: &str) -> Option<(String, String, String)> {
+    let rest = text.strip_prefix(USER_NOTE)?.strip_prefix(" (")?;
+    let (head, rest) = rest.split_once("\n$ ")?;
+    let (command, output) = rest.split_once("\n---\n").unwrap_or((rest.strip_suffix("\n---").unwrap_or(rest), ""));
+    let at = head.split_once("); ")?.0;
+    Some((at.to_string(), command.to_string(), output.to_string()))
 }
 
 /// What the journal keeps about a running command so that recovery can find
@@ -151,7 +243,8 @@ fn capture<R: AsyncRead + Unpin + Send + 'static>(mut reader: R, buf: Arc<Mutex<
 }
 
 enum Ended {
-    Exited(std::process::ExitStatus),
+    /// Its exit code; None when a signal ended it.
+    Code(Option<i32>),
     TimedOut,
     Cancelled,
 }
@@ -213,11 +306,11 @@ pub async fn run_command(
     ];
 
     let ended = tokio::select! {
-        status = child.wait() => Ended::Exited(status?),
+        status = child.wait() => Ended::Code(status?.code()),
         _ = tokio::time::sleep(timeout) => Ended::TimedOut,
         _ = cancel.cancelled() => Ended::Cancelled,
     };
-    if !matches!(ended, Ended::Exited(_)) {
+    if !matches!(ended, Ended::Code(_)) {
         if let Some(pgid) = pgid {
             unsafe { libc::killpg(pgid, libc::SIGTERM) };
             if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
@@ -239,7 +332,11 @@ pub async fn run_command(
         let bytes = b.lock().unwrap_or_else(|e| e.into_inner());
         String::from_utf8_lossy(&bytes).trim_end().to_string()
     };
-    let (stdout, stderr) = (take(&out), take(&err));
+    Ok(report(take(&out), take(&err), ended, timeout))
+}
+
+/// What the agent is told of a command: its output, then how it ended if not well.
+fn report(stdout: String, stderr: String, ended: Ended, timeout: Duration) -> ToolOutput {
     let mut text = stdout;
     if !stderr.is_empty() {
         if !text.is_empty() {
@@ -255,12 +352,13 @@ pub async fn run_command(
         text.push_str(&n);
     };
     let is_error = match ended {
-        Ended::Exited(status) if status.success() => false,
-        Ended::Exited(status) => {
-            match status.code() {
-                Some(code) => note(&mut text, format!("[exit code {code}]")),
-                None => note(&mut text, "[killed by a signal]".to_string()),
-            }
+        Ended::Code(Some(0)) => false,
+        Ended::Code(Some(code)) => {
+            note(&mut text, format!("[exit code {code}]"));
+            true
+        }
+        Ended::Code(None) => {
+            note(&mut text, "[killed by a signal]".to_string());
             true
         }
         Ended::TimedOut => {
@@ -272,7 +370,23 @@ pub async fn run_command(
             true
         }
     };
-    Ok(ToolOutput { content: text, is_error })
+    ToolOutput { content: text, is_error }
+}
+
+#[cfg(test)]
+mod user_tests {
+    use super::*;
+
+    #[test]
+    fn a_note_about_the_users_command_reads_back_as_it_was_written() {
+        let note = user_note("forge:/srv/app", "  ls -la\n", "a\nb");
+        assert!(note.starts_with("[narsil] The user ran a command themselves (on the host forge, in /srv/app); "), "{note}");
+        assert_eq!(read_user_note(&note), Some(("on the host forge, in /srv/app".into(), "ls -la".into(), "a\nb".into())));
+        let quiet = user_note("/home/me/x", "true", "");
+        assert_eq!(read_user_note(&quiet), Some(("in /home/me/x".into(), "true".into(), String::new())));
+        assert_eq!(read_user_note(quiet.trim_end()), Some(("in /home/me/x".into(), "true".into(), String::new())), "what is stored may have lost its last line");
+        assert_eq!(read_user_note("[narsil] This session now works on the host forge"), None);
+    }
 }
 
 #[cfg(test)]

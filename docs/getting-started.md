@@ -63,6 +63,8 @@ narsil work [item title]                    # this directory's work graph, or on
 narsil config path | show | edit [config|soul|agents]
 narsil mcp list | add | login | tools | rm # MCP servers: Notion, Gmail, or any other
 narsil pack list | add | update | disable | enable | remove   # your organisation's own tools, from git
+narsil ssh list | add | test | rm          # machines to work on over SSH, with nothing installed there
+narsil --ssh devbox                        # the TUI at work on one (also: run --ssh, goal add --ssh)
 narsil doctor                              # config, backend reachability, daemon, sudo
 narsil trace [id]                          # the tree of what a session or goal did, with timings
 narsil stats --since 24h                   # time and tokens per model, time and failures per tool

@@ -301,7 +301,7 @@ fn refresh_locked(store: &Store, root: &Root) -> Result<Refresh> {
         };
         let scope = note
             .get("scope")
-            .filter(|s| s == "global" || s.starts_with("project:/"))
+            .filter(|s| s == "global" || s.starts_with("project:/") || s.strip_prefix("project:").is_some_and(crate::remote::is_remote))
             .or_else(|| scope_from_folder(&inside, &scopes));
         let Some(scope) = scope else {
             report.problems.push(format!(

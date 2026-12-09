@@ -61,8 +61,10 @@ pub fn work_plan(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
         let now = engine.change_directory(&ctx.session.id, dir, true, false)?;
         if now != cwd {
             moved = format!(
-                "The working directory is now {now} (it was {cwd}): commands start there, relative paths resolve there, and \
-                 this plan and the project's memory are filed under it.\n\n"
+                "The working directory is now {} (it was {}): commands start there, relative paths resolve there, and \
+                 this plan and the project's memory are filed under it.\n\n",
+                crate::remote::dir_of(&now),
+                crate::remote::dir_of(&cwd)
             );
             cwd = now;
         }

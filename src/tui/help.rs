@@ -100,6 +100,7 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
                 Row::new("/daemonrestart", "stop and start the daemon (after an update, say) and reconnect every tab"),
                 Row::new("/files", format!("the file explorer on the left ({}): the folder this session works in, with what narsil made (+), changed (~), read (○) and is on now (▶); elsewhere, in grey. With a vault connected, the lower half lists its notes: shift+up/down switches halves, / then typing searches them, enter opens a note", k(Action::Files))),
                 Row::new("/cleargoal", "clear the side panel: drop what is unfinished in this directory's plan (and cancel this session's goal); what was done stays on record"),
+                Row::new("! <command>", "run a shell command yourself, where the session is: on this machine, or on its host over ssh. The frame of the input and its tab turn to say so as soon as ! is typed. What it prints is shown, and the agent finds it there when you next ask something; esc stops one that is running"),
                 Row::new("/cd <directory>", "move this session to another directory (tab completes folder names): its commands, project memory and work plan are then that directory's"),
                 Row::new("/continue", "pick up an interrupted or paused session where it stopped"),
                 Row::new("/compact", "summarize the conversation and start a fresh context"),
@@ -134,6 +135,16 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
             rows: vec![
                 Row::new("", "◈ in purple marks everything that touches your vault: a search or read of your notes, a file tool or command that reaches into it, and the notes narsil names when you ask for something. The status line shows ◈ vault, how many parts of it you have closed, and when it is away."),
                 Row::new("/vault", "how the vault is reached and why it is away, look again, and change its settings"),
+            ],
+        },
+        Section {
+            title: "Another machine",
+            rows: vec![
+                Row::new("", "⇄ in orange marks a session at work on another machine over SSH: in the header beside narsil's name, in the status line, on the frame of the input, and on anything you are asked to approve. Its shell and file tools act on that host; nothing of narsil's is installed there, and memory, the plan and the model stay here."),
+                Row::new("/ssh", "the hosts and which one this session is on: enter works there, t tests one, a adds one, ? explains"),
+                Row::new("/ssh <host> [directory]", "move this session straight to a host"),
+                Row::new("/ssh off", "come back to this machine"),
+                Row::new("! <command>", "on a host, a command of your own runs there too"),
             ],
         },
         Section {

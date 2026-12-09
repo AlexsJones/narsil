@@ -50,6 +50,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/keys", "", "the key bindings in force"),
     cmd("/vault", "", "the Obsidian vault: its connection and settings"),
     cmd("/mcp", "", "MCP servers: add, sign in, switch on and off"),
+    cmd("/ssh", "[host [directory] | off]", "work on another machine over SSH, with nothing installed there"),
     cmd("/packs", "", "packs: add, update, switch on and off, remove"),
     cmd("/doctor", "", "narsil's health on this machine: config, backends, daemon, memory, vault"),
     cmd("/kubenodes", "", "the cluster behind kubeconfig: its nodes and their GPUs"),
@@ -231,7 +232,7 @@ mod tests {
         assert_eq!(names("/go"), vec!["/goal"]);
         assert!(names("/goals").is_empty(), "the old name of the list still runs, but is no longer offered");
         assert_eq!(names("/TR"), vec!["/trace"]);
-        assert_eq!(names("/s"), vec!["/sessions", "/stats"]);
+        assert_eq!(names("/s"), vec!["/sessions", "/stats", "/ssh"]);
         assert_eq!(names("/").len(), COMMANDS.len());
         assert!(names("/zzz").is_empty());
         assert!(names("/goal fix the tests").is_empty(), "past the name there is nothing to complete");
@@ -260,7 +261,7 @@ mod tests {
         assert_eq!(completed(trace, true), "/trace");
         assert_eq!(hint("/go", 80).as_deref(), Some("tab: /goal start a goal here, or list the goals"));
         let two = hint("/s", 80).unwrap();
-        assert!(two.starts_with("tab: /sessions ") && two.ends_with(" · /stats"), "{two}");
+        assert!(two.starts_with("tab: /sessions ") && two.ends_with(" · /stats · /ssh"), "{two}");
         assert!(hint("/", 40).unwrap().ends_with(" · …"));
         assert_eq!(hint("/zz", 80), None);
     }

@@ -13,6 +13,13 @@ use crate::util::{first_line, fmt_duration, now};
 /// The colour and the mark of anything that touches the user's Obsidian vault.
 pub const VAULT: Color = Color::Indexed(141);
 pub const VAULT_MARK: &str = "◈";
+/// The colour and the mark of a session at work on another machine, over SSH.
+pub const REMOTE: Color = Color::Indexed(214);
+pub const REMOTE_MARK: &str = crate::remote::MARK;
+/// The colour of a shell command the user runs themselves, with `!`.
+pub const SHELL: Color = Color::Green;
+/// What marches across the tab of the input while a `!` command is being typed.
+pub const SHELL_MARCH: [&str; 5] = ["›  ", "›› ", "›››", " ››", "  ›"];
 
 /// The vault as configured and as resolved on disk (on macOS /var is
 /// /private/var, and the vault may be a link); empty when there is none.
@@ -64,6 +71,10 @@ pub enum Item {
         agents: Vec<AgentInfo>,
     },
     Note { text: String },
+    /// A shell command the user ran themselves, with `!`: where (the host, when
+    /// it was on another machine), what it printed once it has ended, and
+    /// whether the agent has been shown it.
+    Shell { id: String, command: String, host: Option<String>, output: Option<String>, is_error: bool, seen: bool },
     /// What a request used, once it is done: `request` is the message that asked.
     Receipt { request: i64, text: String },
     Error { text: String },
@@ -95,6 +106,7 @@ impl Entry {
     fn refresh(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) {
         let animated = match &self.item {
             Item::Tool { running, agents, .. } => *running || agents.iter().any(|a| a.state == "running"),
+            Item::Shell { output, .. } => output.is_none(),
             _ => false,
         };
         let stale = !matches!(&self.cache, Some((w, e, ..)) if *w == width && *e == expanded);
@@ -425,6 +437,40 @@ fn render(item: &Item, width: usize, expanded: bool, spin: usize, cwd: &str) -> 
         // What narsil found in the vault for a request is shown as the vault's.
         Item::Note { text } if text.starts_with("Obsidian:") => prefixed(text, width, "◈ ", "  ", Style::new().fg(VAULT)),
         Item::Note { text } => prefixed(text, width, "· ", "  ", dim()),
+        Item::Shell { command, host, output, is_error, seen, .. } => {
+            let (mark, mark_style) = match output {
+                None => (SPINNER[spin % SPINNER.len()], Style::new().fg(Color::Yellow)),
+                Some(_) if *is_error => ("✗", Style::new().fg(Color::Red)),
+                Some(_) => ("●", Style::new().fg(SHELL)),
+            };
+            // Whose it is and where it ran: `!` as it was typed, and the host when it was not here.
+            let place = host.as_ref().map(|h| format!("  {REMOTE_MARK} {h}")).unwrap_or_default();
+            let room = width.saturating_sub(4 + place.chars().count()).max(10);
+            let mut spans = vec![
+                Span::styled(format!("{mark} "), mark_style),
+                Span::styled("! ", Style::new().fg(SHELL).add_modifier(Modifier::BOLD)),
+                Span::styled(first_line(&crate::secrets::kept(command), room), Style::new().add_modifier(Modifier::BOLD)),
+            ];
+            if !place.is_empty() {
+                spans.push(Span::styled(place, Style::new().fg(REMOTE)));
+            }
+            let mut lines = vec![Line::from(spans)];
+            if let Some(out) = output {
+                let all = wrap(crate::secrets::kept(out).trim_end(), width.saturating_sub(4));
+                let limit = if expanded { 400 } else { 12 };
+                let style = if *is_error { Style::new().fg(Color::Red) } else { Style::new() };
+                for (i, piece) in all.iter().take(limit).enumerate() {
+                    lines.push(Line::styled(format!("{}{piece}", if i == 0 { "  ⎿ " } else { "    " }), style));
+                }
+                if all.len() > limit {
+                    lines.push(Line::styled(format!("    … {} more lines (ctrl+o to expand)", all.len() - limit), dim()));
+                }
+                if !seen {
+                    lines.push(Line::styled("    the agent has not been shown this", dim()));
+                }
+            }
+            lines
+        }
         Item::Receipt { text, .. } => prefixed(text, width, "∑ ", "  ", dim()),
         Item::Error { text } => prefixed(text, width, "✗ ", "  ", Style::new().fg(Color::Red)),
         Item::Divider { text } => {
@@ -651,6 +697,14 @@ mod tests {
         let mut note = Entry::new(Item::Note { text: "Obsidian: notes of the user's that may bear on this: Me.md".into() });
         let lines = note.lines(80, false, 0, "");
         assert!(text_of(lines)[0].starts_with("◈ Obsidian:") && lines[0].style.fg == Some(VAULT));
+        // A command of the user's own: the mark it was typed with, and the host it ran on.
+        let shell = |output: Option<&str>, is_error, seen| Item::Shell { id: "1".into(), command: "ls -la".into(), host: Some("forge".into()), output: output.map(str::to_string), is_error, seen };
+        let mut ran = Entry::new(shell(Some("a.txt\nb.txt"), false, true));
+        assert_eq!(text_of(ran.lines(80, false, 0, "")), ["● ! ls -la  ⇄ forge", "  ⎿ a.txt", "    b.txt"]);
+        let mut failed = Entry::new(shell(Some("[exit code 1]"), true, false));
+        assert_eq!(text_of(failed.lines(80, false, 0, "")), ["✗ ! ls -la  ⇄ forge", "  ⎿ [exit code 1]", "    the agent has not been shown this"]);
+        let mut going = Entry::new(shell(None, false, true));
+        assert_eq!(text_of(going.lines(80, false, 3, "")), [format!("{} ! ls -la  ⇄ forge", SPINNER[3])]);
         let mut plain = Entry::new(Item::Note { text: "Recalled from memory: x".into() });
         assert!(text_of(plain.lines(80, false, 0, ""))[0].starts_with("· "));
     }

@@ -71,6 +71,7 @@ The model is still sent what a tool returned, unmasked, because it may need it. 
 provider never saw a particular credential, keep it somewhere the agent has no reason to read.
 `mask_secrets = false` under `[permissions]` turns the masking off.
 
-Also configured in `config.toml`: [the Obsidian vault](obsidian.md), [MCP servers](mcp.md) (and, outside it, [packs](packs.md)), [key bindings](tui.md),
+Also configured in `config.toml`: [the Obsidian vault](obsidian.md), [MCP servers](mcp.md) (and, outside it, [packs](packs.md)),
+[the hosts a session can work on over SSH](ssh.md#hosts), [key bindings](tui.md),
 [what is logged](observability.md), [limits on goals](continuity.md#goals), and
 [llmfit, for questions about local models](local-models.md).

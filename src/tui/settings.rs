@@ -276,7 +276,7 @@ impl ConfigView {
             KeyCode::Char('D') => {
                 if armed != Some(Armed::ResetAll) {
                     self.armed = Some(Armed::ResetAll);
-                    self.said = "D again puts every setting back to its default, except the model, providers and MCP servers (not saved until s)".to_string();
+                    self.said = "D again puts every setting back to its default, except the model, providers, MCP servers and SSH hosts (not saved until s)".to_string();
                     return Act::Nothing;
                 }
                 self.reset_all();
@@ -362,7 +362,7 @@ impl ConfigView {
         if self.take(next, keep) {
             self.said = match count {
                 0 => "every setting is already at its default".to_string(),
-                n => format!("{n} settings back to their defaults (model.default, providers and MCP servers kept); s saves"),
+                n => format!("{n} settings back to their defaults (model.default, providers, MCP servers and SSH hosts kept); s saves"),
             };
         }
     }

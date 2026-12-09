@@ -16,6 +16,7 @@ mod pack;
 mod secrets;
 mod proto;
 mod provider;
+mod remote;
 mod runview;
 mod service;
 mod setup;
@@ -61,6 +62,9 @@ struct Cli {
     /// Open a specific session (id or unique prefix)
     #[arg(short, long)]
     session: Option<String>,
+    /// Work on another machine over SSH: a host of `narsil ssh list`, with `:/directory` after it to start somewhere other than its home
+    #[arg(long, value_name = "HOST[:DIR]")]
+    ssh: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -117,6 +121,11 @@ enum Cmd {
     Mcp {
         #[command(subcommand)]
         cmd: Option<McpCmd>,
+    },
+    /// Machines a session can work on over SSH, with nothing of narsil's installed on them
+    Ssh {
+        #[command(subcommand)]
+        cmd: Option<SshCmd>,
     },
     /// Packs: your organisation's own tools, slash commands and context, from a git repository
     Pack {
@@ -231,6 +240,9 @@ struct RunArgs {
     /// Working directory for the session (default: the current directory)
     #[arg(long)]
     cwd: Option<String>,
+    /// Work on another machine over SSH: a host, with `:/directory` after it to start somewhere other than its home
+    #[arg(long, value_name = "HOST[:DIR]", conflicts_with = "cwd")]
+    ssh: Option<String>,
     /// provider/model-id for this session
     #[arg(long)]
     model: Option<String>,
@@ -267,6 +279,9 @@ enum GoalCmd {
         /// Directory to work in (default: the current directory)
         #[arg(long)]
         dir: Option<String>,
+        /// Work on another machine over SSH: a host, with `:/directory` after it to start somewhere other than its home
+        #[arg(long, value_name = "HOST[:DIR]", conflicts_with = "dir")]
+        ssh: Option<String>,
         #[arg(long)]
         model: Option<String>,
     },
@@ -347,6 +362,36 @@ enum PackCmd {
     Enable { name: String },
     /// Stop using a pack, keeping it
     Disable { name: String },
+}
+
+#[derive(Subcommand)]
+enum SshCmd {
+    /// List the hosts: those kept in config.toml, then the `Host`s of ~/.ssh/config
+    List,
+    /// Keep a host in config.toml: `add devbox alex@10.0.0.5:2222 /srv/app`, or `add devbox` for a `Host` ssh already knows
+    Add {
+        /// What to call it
+        name: String,
+        /// `[user@]address[:port]`. Default: the name, looked up by ssh itself
+        address: Option<String>,
+        /// The directory sessions start in there. Default: its home
+        #[arg(long)]
+        dir: Option<String>,
+        /// A private key file to sign in with
+        #[arg(long, value_name = "FILE")]
+        identity: Option<String>,
+        /// An extra ssh option, as Name=value (repeat for more)
+        #[arg(short = 'o', long = "option", value_name = "NAME=VALUE")]
+        options: Vec<String>,
+    },
+    /// Take a host out of config.toml
+    #[command(alias = "remove")]
+    Rm { name: String },
+    /// Reach a host and say what is there
+    Test {
+        /// The host, with `:/directory` after it to look at one
+        host: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -463,11 +508,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
         telemetry::init(role, &paths, &Config::load(&paths).unwrap_or_default())
     });
     match cli.cmd {
-        None => open_tui(&paths, cli.session, cli.cont, false).await,
-        Some(Cmd::Chat { cont, session }) => open_tui(&paths, session.or(cli.session), cont || cli.cont, false).await,
+        None => open_tui(&paths, cli.session, cli.cont, false, cli.ssh).await,
+        Some(Cmd::Chat { cont, session }) => open_tui(&paths, session.or(cli.session), cont || cli.cont, false, cli.ssh).await,
         Some(Cmd::Resume { id }) => {
             let pick = id.is_none();
-            open_tui(&paths, id, false, pick).await
+            open_tui(&paths, id, false, pick, None).await
         }
         Some(Cmd::Setup(a)) => {
             setup::run(
@@ -499,6 +544,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Goal { cmd }) => cmd_goal(&paths, cmd).await,
         Some(Cmd::Memory { cmd }) => cmd_memory(&paths, cmd),
         Some(Cmd::Mcp { cmd }) => cmd_mcp(&paths, cmd.unwrap_or(McpCmd::List)).await,
+        Some(Cmd::Ssh { cmd }) => cmd_ssh(&paths, cmd.unwrap_or(SshCmd::List)).await,
         Some(Cmd::Pack { cmd }) => match cmd.unwrap_or(PackCmd::List) {
             PackCmd::List => pack::list(&paths),
             PackCmd::Add { source, rev, yes } => pack::add(&paths, &source, rev.as_deref(), &pack::Terminal { yes }).await,
@@ -533,12 +579,76 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-async fn open_tui(paths: &Paths, session: Option<String>, cont: bool, pick: bool) -> Result<()> {
+async fn open_tui(paths: &Paths, session: Option<String>, cont: bool, pick: bool, ssh: Option<String>) -> Result<()> {
     let cfg = require_configured(paths)?;
     if !std::io::stdout().is_terminal() {
         bail!("the TUI needs a terminal; use `narsil run \"...\"` for scripted use");
     }
-    tui::run(paths.clone(), cfg, tui::Opts { session, cont, pick, cwd: cwd()? }).await
+    // The host is reached before the terminal is taken over, so that one that is away is an ordinary error.
+    let cwd = match &ssh {
+        Some(host) => ssh_place(&Conn::connect_or_start(paths).await?, host).await?,
+        None => cwd()?,
+    };
+    tui::run(paths.clone(), cfg, tui::Opts { session, cont, pick, cwd }).await
+}
+
+/// The place `--ssh host[:dir]` names, looked at through the daemon: `host:/dir`, as the host itself names the directory.
+async fn ssh_place(conn: &Conn, given: &str) -> Result<String> {
+    let (host, dir) = given.split_once(':').unwrap_or((given, ""));
+    let found = conn
+        .call(Command::SshOpen { host: host.to_string(), dir: dir.to_string(), auth_sock: std::env::var("SSH_AUTH_SOCK").unwrap_or_default() })
+        .await?;
+    found["place"].as_str().map(str::to_string).ok_or_else(|| anyhow!("the daemon did not say where on {host} that is"))
+}
+
+async fn cmd_ssh(paths: &Paths, cmd: SshCmd) -> Result<()> {
+    let mut cfg = Config::load(paths)?;
+    match cmd {
+        SshCmd::List => {
+            let hosts = remote::hosts(&cfg);
+            if hosts.is_empty() {
+                println!("no hosts yet; keep one with `narsil ssh add <name> [user@]address[:port]`, then `narsil --ssh <name>` or /ssh in the TUI");
+                return Ok(());
+            }
+            let width = hosts.iter().map(|h| h.name.len()).max().unwrap_or(0);
+            for h in &hosts {
+                let dir = if h.dir.is_empty() { String::new() } else { format!("  {}", h.dir) };
+                println!("{:<width$}  {}{dir}", h.name, h.target);
+            }
+        }
+        SshCmd::Add { name, address, dir, identity, options } => {
+            let mut typed = name.clone();
+            if let Some(address) = &address {
+                typed.push_str(&format!(" {address}"));
+            }
+            let (name, mut host) = remote::parse_host(&typed)?;
+            host.dir = dir.unwrap_or_default();
+            host.identity = identity.unwrap_or_default();
+            host.options = options;
+            remote::validate(&name, &host)?;
+            let changed = cfg.ssh.hosts.insert(name.clone(), host).is_some();
+            cfg.save(paths)?;
+            println!("{} the host `{name}`; `narsil ssh test {name}` reaches it, `narsil --ssh {name}` works on it", if changed { "changed" } else { "added" });
+            reload_daemon(paths).await;
+        }
+        SshCmd::Rm { name } => {
+            if cfg.ssh.hosts.remove(&name).is_none() {
+                bail!("no host `{name}` is kept in config.toml (see `narsil ssh list`)");
+            }
+            cfg.save(paths)?;
+            println!("removed the host `{name}`");
+            reload_daemon(paths).await;
+        }
+        SshCmd::Test { host } => {
+            let conn = Conn::connect_or_start(paths).await?;
+            let (name, dir) = host.split_once(':').unwrap_or((host.as_str(), ""));
+            let found = conn
+                .call(Command::SshOpen { host: name.to_string(), dir: dir.to_string(), auth_sock: std::env::var("SSH_AUTH_SOCK").unwrap_or_default() })
+                .await?;
+            println!("{} reached: {}", found["place"].as_str().unwrap_or(name), found["says"].as_str().unwrap_or_default());
+        }
+    }
+    Ok(())
 }
 
 fn open_store(paths: &Paths) -> Result<Store> {
@@ -566,9 +676,10 @@ async fn cmd_run(paths: &Paths, a: RunArgs) -> Result<()> {
     }
     let mut conn = Conn::connect_or_start(paths).await?;
     let mut events = conn.take_events();
-    let dir = match a.cwd {
-        Some(d) => std::fs::canonicalize(&d).with_context(|| d.clone())?.to_string_lossy().into_owned(),
-        None => cwd()?,
+    let dir = match (a.cwd, &a.ssh) {
+        (_, Some(host)) => ssh_place(&conn, host).await?,
+        (Some(d), None) => std::fs::canonicalize(&d).with_context(|| d.clone())?.to_string_lossy().into_owned(),
+        (None, None) => cwd()?,
     };
     let sid = match &a.session {
         Some(s) => {
@@ -901,14 +1012,15 @@ async fn cmd_sessions(paths: &Paths, cmd: SessionsCmd) -> Result<()> {
 
 async fn cmd_goal(paths: &Paths, cmd: GoalCmd) -> Result<()> {
     match cmd {
-        GoalCmd::Add { objective, dir, model } => {
+        GoalCmd::Add { objective, dir, ssh, model } => {
             require_configured(paths)?;
             let objective = objective.join(" ");
-            let dir = match dir {
-                Some(d) => std::fs::canonicalize(&d).with_context(|| d.clone())?.to_string_lossy().into_owned(),
-                None => cwd()?,
-            };
             let conn = Conn::connect_or_start(paths).await?;
+            let dir = match (dir, ssh) {
+                (_, Some(host)) => ssh_place(&conn, &host).await?,
+                (Some(d), None) => std::fs::canonicalize(&d).with_context(|| d.clone())?.to_string_lossy().into_owned(),
+                (None, None) => cwd()?,
+            };
             let v = conn.call(Command::GoalAdd { objective, cwd: dir, model }).await?;
             let gid = v["goal"]["id"].as_str().unwrap_or("?");
             let sid = v["session"]["id"].as_str().unwrap_or("?");

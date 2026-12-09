@@ -9,6 +9,7 @@ mod input;
 pub mod k8sview;
 mod keys;
 mod mcp;
+mod ssh;
 mod models;
 mod packs;
 mod packview;
@@ -83,6 +84,8 @@ enum Overlay {
     Vault(vault::VaultView),
     /// The MCP servers, as the daemon sees them.
     Mcp(mcp::McpView),
+    /// The machines a session can work on over SSH, and which this one is on.
+    Ssh(ssh::SshView),
     /// The Kubernetes cluster behind kubeconfig: its nodes and their accelerators.
     K8s(k8sview::K8sView),
     /// narsil's health on this machine: the checks as they come in, whether more are
@@ -256,6 +259,8 @@ struct Objective {
 }
 
 enum Bg {
+    /// A `!` command has ended: the name it was given, and what the daemon said of it.
+    Shell { id: String, result: Result<Value, String> },
     Done { label: String, result: Result<Value, String> },
     Voice(Result<String, String>),
     Models { result: Result<Value, String>, view: PickerView },
@@ -268,6 +273,8 @@ enum Bg {
     /// The daemon's answer about MCP servers, for /mcp: the servers as they now
     /// stand, and what to say if it was something done to one.
     Mcp { result: Result<Value, String>, done: Option<String> },
+    /// The daemon's answer about SSH hosts, for /ssh, and what was asked.
+    Ssh { asked: SshAsked, result: Result<Value, String> },
     /// The daemon's count of calls for the activity visualiser: the live one, or the history.
     Viz { live: bool, result: Result<Value, String> },
     /// The connected vault's notes, relative to its root, found off the UI thread.
@@ -284,6 +291,14 @@ enum Bg {
     Pack(u64, u64, Result<Value, String>),
     /// What a job of the /packs window said, and which job.
     Packs(u64, packs::Said),
+}
+
+/// What the daemon was asked about SSH hosts.
+enum SshAsked {
+    /// The hosts there are, or a change to them: what to say when it is made.
+    Hosts(Option<String>),
+    /// To reach this host: to move the session there, or only to say what is there.
+    Open { host: String, go: bool },
 }
 
 /// What to open once the model lists have arrived.
@@ -306,6 +321,8 @@ struct App {
     conn: Arc<Conn>,
     store: Store,
     cwd: String,
+    /// The directory on this machine a session on another comes back to.
+    local_dir: String,
     session: Option<Session>,
     goal: Option<Goal>,
     /// Every goal belonging to the project on screen, for naming work trees.
@@ -405,6 +422,9 @@ struct App {
     quit: bool,
     flash: Option<(String, Instant)>,
     last_ctrl_c: Option<Instant>,
+    /// The `!` commands still running, by the names they were given.
+    shells: Vec<String>,
+    shell_count: u64,
     recorder: Option<voice::Recorder>,
     transcribing: bool,
     /// Permission mode chosen with /auto or /ask before the session exists.
@@ -1198,6 +1218,10 @@ impl App {
             cfg,
             conn: Arc::new(conn),
             store,
+            local_dir: match crate::remote::is_remote(&cwd) {
+                true => std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| home().to_string_lossy().into_owned()),
+                false => cwd.clone(),
+            },
             cwd,
             session: None,
             goal: None,
@@ -1256,6 +1280,8 @@ impl App {
             quit: false,
             flash: None,
             last_ctrl_c: None,
+            shells: Vec::new(),
+            shell_count: 0,
             recorder: None,
             transcribing: false,
             pending_mode: None,
@@ -1365,6 +1391,110 @@ impl App {
     fn open_mcp(&mut self) {
         self.overlay = Overlay::Mcp(mcp::McpView::new());
         self.poll_mcp();
+    }
+
+    /// The host the session on screen works on over SSH; None on this machine.
+    fn on_host(&self) -> Option<String> {
+        crate::remote::split(&self.here()).map(|(host, _)| host.to_string())
+    }
+
+    fn open_ssh(&mut self) {
+        // What is in the file now, not what this window read when it started.
+        if let Ok(cfg) = Config::load(&self.paths) {
+            self.cfg = cfg;
+        }
+        // The directory on this machine as the header would write it, from the home directory.
+        let home = home().to_string_lossy().into_owned();
+        let local = match self.local_dir.strip_prefix(&home) {
+            Some(rest) if home != "/" && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+            _ => self.local_dir.clone(),
+        };
+        self.overlay = Overlay::Ssh(ssh::SshView::new(&self.here(), &local, self.cfg.ssh.hosts.clone()));
+        self.ask_ssh(Command::SshHosts, SshAsked::Hosts(None));
+    }
+
+    /// Send the daemon an SSH command off the UI thread; its answer comes back as `Bg::Ssh`.
+    fn ask_ssh(&self, cmd: Command, asked: SshAsked) {
+        let tx = self.bg_tx.clone();
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            let result = conn.call(cmd).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Bg::Ssh { asked, result });
+        });
+    }
+
+    /// Reach a host through the daemon, to move the session there (`go`) or to say what is there.
+    fn reach_host(&self, host: &str, dir: &str, go: bool) {
+        let cmd = Command::SshOpen { host: host.to_string(), dir: dir.to_string(), auth_sock: std::env::var("SSH_AUTH_SOCK").unwrap_or_default() };
+        self.ask_ssh(cmd, SshAsked::Open { host: host.to_string(), go });
+    }
+
+    /// Put the session on screen in another place: `host:/dir` as the daemon
+    /// found it, or a directory on this machine. With no session yet, the next one starts there.
+    async fn enter_place(&mut self, place: &str) -> Result<(), String> {
+        let was = self.here();
+        match self.sid() {
+            Some(sid) => {
+                self.conn.call(Command::SetPlace { session: sid.clone(), place: place.to_string() }).await.map_err(|e| format!("{e:#}"))?;
+                // Reopen it: the header, the project's work and its anchors all follow the place.
+                self.attach(&sid).await.map_err(|e| format!("{e:#}"))?;
+            }
+            None => {
+                self.cwd = place.to_string();
+                let here = crate::work::load(&self.store, Some(&self.project())).unwrap_or_default();
+                self.set_work(here);
+            }
+        }
+        if !crate::remote::is_remote(&was) {
+            self.local_dir = was;
+        }
+        if let Overlay::Ssh(view) = &mut self.overlay {
+            view.moved(place);
+        }
+        Ok(())
+    }
+
+    /// The daemon's answer to something /ssh asked.
+    async fn on_ssh(&mut self, asked: SshAsked, result: Result<Value, String>) {
+        let said = match (asked, result) {
+            (SshAsked::Hosts(done), Ok(v)) => {
+                if let Ok(cfg) = Config::load(&self.paths) {
+                    self.cfg = cfg;
+                }
+                if let (Overlay::Ssh(view), Ok(hosts)) = (&mut self.overlay, serde_json::from_value(v)) {
+                    view.set(hosts, self.cfg.ssh.hosts.clone());
+                }
+                done
+            }
+            (SshAsked::Open { host, go: false }, Ok(v)) => Some(format!("{host} answers: {}", v["says"].as_str().unwrap_or("reached"))),
+            (SshAsked::Open { host, go: true }, Ok(v)) => {
+                let place = v["place"].as_str().unwrap_or_default().to_string();
+                Some(match self.enter_place(&place).await {
+                    Ok(()) if self.session.is_some() => format!("{} this session now works on {host}, in {}", crate::remote::MARK, crate::remote::dir_of(&place)),
+                    Ok(()) => format!("{} the next session will work on {host}, in {}", crate::remote::MARK, crate::remote::dir_of(&place)),
+                    Err(why) => why,
+                })
+            }
+            (_, Err(why)) => Some(why),
+        };
+        let Some(said) = said else { return };
+        match &mut self.overlay {
+            Overlay::Ssh(view) => view.said = said,
+            _ => self.flash(said),
+        }
+    }
+
+    /// Bring the session back to this machine, from /ssh.
+    async fn come_home(&mut self) {
+        let home = self.local_dir.clone();
+        let said = match self.enter_place(&home).await {
+            Ok(()) => format!("back on this machine, in {home}"),
+            Err(why) => why,
+        };
+        match &mut self.overlay {
+            Overlay::Ssh(view) => view.said = said,
+            _ => self.flash(said),
+        }
     }
 
     /// Open the /kubenodes window and read the cluster behind kubeconfig, off
@@ -1785,7 +1915,7 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.run_state == "running" || self.transcribing || self.recorder.is_some() || matches!(self.overlay, Overlay::Doctor { looking: true, .. })
+        self.run_state == "running" || !self.shells.is_empty() || self.shell_typed() || self.transcribing || self.recorder.is_some() || matches!(self.overlay, Overlay::Doctor { looking: true, .. })
     }
 
     fn flash(&mut self, text: impl Into<String>) {
@@ -1861,6 +1991,21 @@ impl App {
             (Role::User, MsgKind::Compaction) => self.push(Item::Divider { text: "context compacted".into() }),
             (Role::User, MsgKind::Note) => {
                 let text = crate::types::blocks_text(&m.blocks);
+                // A command the user ran themselves is shown as one, not as a line about it.
+                if let Some((at, command, output)) = crate::tools::shell::read_user_note(&text) {
+                    let msg = m.id;
+                    // The one just run is already on screen, put there when it was started.
+                    let mine = self.entries.iter_mut().rev().find(|e| e.msg_id == 0 && matches!(&e.item, Item::Shell { command: c, .. } if *c == command));
+                    match mine {
+                        Some(e) => e.msg_id = msg,
+                        None => {
+                            let host = at.strip_prefix("on the host ").and_then(|rest| rest.split_once(", in ")).map(|(host, _)| host.to_string());
+                            let is_error = output.lines().last().is_some_and(|l| l.starts_with('[') && l.ends_with(']'));
+                            self.push(Item::Shell { id: String::new(), command, host, output: Some(output), is_error, seen: true });
+                        }
+                    }
+                    return;
+                }
                 self.note(first_line(text.trim_start_matches("[narsil] "), 160));
             }
             (Role::User, MsgKind::Message) => {
@@ -2350,6 +2495,8 @@ impl App {
                 self.viz.got(live, result);
                 self.dirty = true;
             }
+            Bg::Ssh { asked, result } => self.on_ssh(asked, result).await,
+            Bg::Shell { id, result } => self.on_shell(&id, result),
             Bg::Mcp { result, done } => {
                 if let Overlay::Mcp(view) = &mut self.overlay {
                     if done.is_none() {
@@ -3058,7 +3205,10 @@ impl App {
         };
         let block = UiBlock::bordered()
             .border_style(Style::new().fg(if focus { Color::LightBlue } else { Color::DarkGray }))
-            .title(" files ")
+            .title(match self.on_host() {
+                Some(host) => format!(" files {} {} ", render::REMOTE_MARK, first_line(&host, 16)),
+                None => " files ".to_string(),
+            })
             .title_bottom(hint);
         let inner = block.inner(area);
         let width = inner.width.saturating_sub(1) as usize;
@@ -3497,6 +3647,8 @@ impl App {
         let _ = self.store.history_add(&text, &self.cwd);
         if text.starts_with('/') {
             self.command(text.trim()).await;
+        } else if self.is_shell(&text) {
+            self.shell(text[1..].trim());
         } else {
             // A new thing asked for clears away what was finished before it: plans that are
             // done leave the panel (they stay on record), and this becomes the objective.
@@ -3506,6 +3658,83 @@ impl App {
             }
             self.send(text).await;
         }
+    }
+
+    /// Whether what is typed is a shell command of the user's own: it starts with `!`.
+    /// A scripted model is told what to do in the same way (`!bash`, `!say`), and keeps those.
+    fn is_shell(&self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix('!') else { return false };
+        let model = self.session.as_ref().map(|s| s.model.as_str()).unwrap_or(&self.cfg.model.default);
+        let scripted = self.cfg.providers.get(model.split('/').next().unwrap_or("")).is_some_and(|p| p.kind == "mock");
+        let word = rest.split_whitespace().next().unwrap_or("");
+        !(scripted && matches!(word, "bash" | "tool" | "tools" | "say" | "after"))
+    }
+
+    /// Whether a `!` command is being typed, and the input is the user's to type in.
+    fn shell_typed(&self) -> bool {
+        self.approvals.is_empty() && self.is_shell(&self.input.text)
+    }
+
+    /// Run a command of the user's own where the session is: on this machine, or on its host.
+    /// It goes through the daemon, which reaches the host, and comes back as `Bg::Shell`.
+    fn shell(&mut self, command: &str) {
+        if command.is_empty() {
+            self.flash("! runs a shell command: ! ls");
+            return;
+        }
+        self.shell_count += 1;
+        let id = format!("{}-{}", std::process::id(), self.shell_count);
+        let place = self.here();
+        let host = crate::remote::split(&place).map(|(host, _)| host.to_string());
+        self.push(Item::Shell { id: id.clone(), command: command.to_string(), host, output: None, is_error: false, seen: true });
+        self.shells.push(id.clone());
+        self.scroll = 0;
+        let cmd = Command::Shell {
+            session: self.sid(),
+            place,
+            command: command.to_string(),
+            id: id.clone(),
+            auth_sock: std::env::var("SSH_AUTH_SOCK").unwrap_or_default(),
+        };
+        let (tx, conn) = (self.bg_tx.clone(), self.conn.clone());
+        tokio::spawn(async move {
+            let result = conn.call(cmd).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Bg::Shell { id, result });
+        });
+    }
+
+    fn shell_entry(&mut self, id: &str) -> Option<&mut Entry> {
+        self.entries.iter_mut().rev().find(|e| matches!(&e.item, Item::Shell { id: i, .. } if i == id))
+    }
+
+    fn on_shell(&mut self, id: &str, result: Result<Value, String>) {
+        self.shells.retain(|s| s != id);
+        let (said, failed, noted) = match result {
+            Ok(v) => (v["output"].as_str().unwrap_or("").to_string(), v["is_error"] == true, v["noted"] == true),
+            Err(e) => (e, true, false),
+        };
+        let in_session = self.session.is_some();
+        if let Some(e) = self.shell_entry(id) {
+            if let Item::Shell { output, is_error, seen, .. } = &mut e.item {
+                *output = Some(said);
+                *is_error = failed;
+                // With no session there is no agent yet to show it to, and nothing to say about that.
+                *seen = noted || !in_session;
+            }
+            e.touch();
+        }
+        self.dirty = true;
+    }
+
+    /// Stop the `!` commands still running. Whether there were any.
+    fn stop_shells(&mut self) -> bool {
+        for id in self.shells.clone() {
+            let conn = self.conn.clone();
+            tokio::spawn(async move {
+                let _ = conn.call(Command::ShellStop { id }).await;
+            });
+        }
+        !self.shells.is_empty()
     }
 
     async fn interrupt(&mut self) {
@@ -3778,6 +4007,21 @@ impl App {
             "/vault" => self.open_vault(),
             "/config" => self.open_config(),
             "/mcp" => self.open_mcp(),
+            "/ssh" => match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [] => self.open_ssh(),
+                ["off" | "local" | "home"] if self.on_host().is_some() => self.come_home().await,
+                ["off" | "local" | "home"] => self.flash("this session already works on this machine"),
+                [_, ..] if self.run_state == "running" => self.flash("it is working: move it to another machine between turns"),
+                [host] => {
+                    self.flash(format!("reaching {host}…"));
+                    self.reach_host(host, "", true);
+                }
+                [host, dir] => {
+                    self.flash(format!("reaching {host}…"));
+                    self.reach_host(host, dir, true);
+                }
+                _ => self.flash("/ssh <host> [directory] works on a host, /ssh off comes back, /ssh alone lists them"),
+            },
             "/packs" => self.overlay = Overlay::Packs(packs::PacksView::new(self.paths.clone())),
             "/doctor" => self.open_doctor(),
             // By the name it had before, too.
@@ -3812,7 +4056,11 @@ impl App {
                     return;
                 }
                 let Some(sid) = self.sid() else {
-                    // No session yet: the next one starts there.
+                    // No session yet: the next one starts there. On a host, the host says whether it is a directory.
+                    if let Some((host, dir)) = crate::remote::split(&self.cwd) {
+                        self.reach_host(host, &crate::remote::resolve(dir, arg), true);
+                        return;
+                    }
                     let target = crate::tools::resolve(&self.cwd, arg);
                     if target.is_dir() {
                         self.cwd = std::fs::canonicalize(&target).unwrap_or(target).to_string_lossy().into_owned();
@@ -4487,6 +4735,8 @@ impl App {
                 // is the one that interrupts.
                 if !self.input.is_empty() {
                     self.input.clear();
+                } else if self.stop_shells() {
+                    // A command of the user's own is the first thing they would be stopping.
                 } else if self.session.as_ref().is_some_and(|s| s.parent_id.is_some()) {
                     // Looking at a subagent: this goes back to whoever spawned it.
                     self.back().await;
@@ -4550,6 +4800,7 @@ impl App {
             KeyCode::Char('c') if ctrl => {
                 if !self.input.is_empty() {
                     self.input.clear();
+                } else if self.stop_shells() {
                 } else if self.run_state == "running" && self.last_ctrl_c.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                     self.last_ctrl_c = Some(Instant::now());
                     self.interrupt().await;
@@ -4643,6 +4894,33 @@ impl App {
                         let result = tokio::runtime::Handle::current().block_on(packs::run(&paths, job, &ui));
                         ui.done(result);
                     });
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+        if let Overlay::Ssh(view) = &mut self.overlay {
+            // Letters are text while a host is typed, so this window has its own keys.
+            let act = view.key(key);
+            let busy = self.run_state == "running";
+            match act {
+                ssh::Act::Nothing => {}
+                ssh::Act::Close => self.overlay = Overlay::None,
+                ssh::Act::Go(_) | ssh::Act::Home if busy => {
+                    if let Overlay::Ssh(view) = &mut self.overlay {
+                        view.said = "the session is working: move it to another machine between turns".to_string();
+                    }
+                }
+                ssh::Act::Go(host) => self.reach_host(&host, "", true),
+                ssh::Act::Home => self.come_home().await,
+                ssh::Act::Test(host) => self.reach_host(&host, "", false),
+                ssh::Act::Save { name, host } => {
+                    let done = format!("{name} is kept in config.toml: enter works there, t tests it");
+                    self.ask_ssh(Command::SshSave { name, host }, SshAsked::Hosts(Some(done)));
+                }
+                ssh::Act::Remove(name) => {
+                    let done = format!("{name} is taken out of config.toml");
+                    self.ask_ssh(Command::SshRemove { name }, SshAsked::Hosts(Some(done)));
                 }
             }
             self.dirty = true;
@@ -4875,7 +5153,7 @@ impl App {
                 KeyCode::Enter => open_provider = data.all.get(*sel).map(|p| p.name.clone()),
                 _ => {}
             },
-            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) | Overlay::Config(_) | Overlay::Pack(_) | Overlay::Packs(_) => {}
+            Overlay::Models(_) | Overlay::Vault(_) | Overlay::Mcp(_) | Overlay::Ssh(_) | Overlay::Config(_) | Overlay::Pack(_) | Overlay::Packs(_) => {}
             Overlay::Sessions { list, sel } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(list.len().saturating_sub(1)),
@@ -5748,12 +6026,26 @@ impl App {
             "unbound" => quick::TAB_IDLE.to_string(),
             key => format!(" ◆ super · {} ", key.split(" / ").next().unwrap_or(key)),
         };
+        // While a `!` command is typed or runs, the tab is the shell's: chevrons march across it.
+        let shell = (self.quick.is_none() && (self.shell_typed() || !self.shells.is_empty())).then(|| {
+            let march = render::SHELL_MARCH[(self.spin / 2) % render::SHELL_MARCH.len()];
+            match self.on_host() {
+                Some(host) => format!(" {march} shell {} {} ", render::REMOTE_MARK, first_line(&host, 16)),
+                None => format!(" {march} shell "),
+            }
+        });
+        let idle = shell.clone().unwrap_or(idle);
         let label = if self.quick.is_some() { quick::TAB_ACTIVE } else { idle.as_str() };
         let tab_w = label.chars().count() as u16;
         self.quick_tab = Rect::default();
         if input.width >= tab_w + 50 {
             let tab = Rect { x: input.x + input.width - 2 - tab_w, y: input.y, width: tab_w, height: 1 };
-            let style = if self.quick.is_some() { badge } else { Style::new().fg(colour) };
+            let style = match (&shell, self.on_host()) {
+                (Some(_), Some(_)) => Style::new().fg(Color::Black).bg(render::REMOTE).add_modifier(Modifier::BOLD),
+                (Some(_), None) => Style::new().fg(Color::Black).bg(render::SHELL).add_modifier(Modifier::BOLD),
+                _ if self.quick.is_some() => badge,
+                _ => Style::new().fg(colour),
+            };
             f.render_widget(Paragraph::new(label).style(style), tab);
             self.quick_tab = tab;
         }
@@ -5840,7 +6132,9 @@ impl App {
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
-        let title_room = (area.width as usize / 2).saturating_sub(12).max(10);
+        // At work on another machine: its name beside narsil's own, where it cannot be missed.
+        let host = self.on_host().map(|host| format!(" {} ssh {} ", render::REMOTE_MARK, first_line(&host, 28))).unwrap_or_default();
+        let title_room = (area.width as usize / 2).saturating_sub(12 + host.chars().count()).max(10);
         let title = match &self.session {
             Some(s) if s.parent_id.is_some() => {
                 first_line(&format!("⤷ subagent {} · {}", s.agent_name.as_deref().unwrap_or("?"), s.title), title_room)
@@ -5854,13 +6148,14 @@ impl App {
             Some(s) => format!("{} · {} ", s.id, self.short_cwd(room)),
             None => format!("{} ", self.short_cwd(room)),
         };
-        let left = format!(" narsil  {title}");
+        let left = format!(" narsil {host} {title}");
         let gap = (area.width as usize).saturating_sub(left.chars().count() + right.chars().count());
         let line = Line::from(vec![
             Span::styled(" narsil ", Style::new().fg(Color::Black).bg(Color::LightBlue).add_modifier(Modifier::BOLD)),
+            Span::styled(host, Style::new().fg(Color::Black).bg(render::REMOTE).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {title}"), Style::new().add_modifier(Modifier::BOLD)),
             Span::raw(" ".repeat(gap)),
-            Span::styled(right, Style::new().fg(Color::DarkGray)),
+            Span::styled(right, Style::new().fg(if self.on_host().is_some() { render::REMOTE } else { Color::DarkGray })),
         ]);
         f.render_widget(Paragraph::new(line), area);
     }
@@ -5988,6 +6283,10 @@ impl App {
         let inner = block.inner(area);
         let room = inner.height.saturating_sub(1) as usize;
         let mut lines: Vec<Line> = wrap(&a.summary, inner.width as usize).into_iter().take(room).map(Line::raw).collect();
+        // The machine it would happen on, when that is not this one, stands out.
+        if let Some(first) = lines.first_mut().filter(|_| a.summary.starts_with(render::REMOTE_MARK)) {
+            *first = first.clone().style(Style::new().fg(render::REMOTE).add_modifier(Modifier::BOLD));
+        }
         lines.push(Line::from(vec![
             Span::styled("y", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::raw(" allow   "),
@@ -6011,9 +6310,18 @@ impl App {
             let stop = if self.run_state == "running" { " · /pause stops it" } else { "" };
             let back = self.keys.label(Action::Interrupt);
             (format!(" subagent {name}: {back} back to its parent{stop} · enter sends it a message "), Color::Magenta)
+        } else if self.shell_typed() {
+            // A shell command of the user's own: the frame says so, and where it would run.
+            let unseen = if self.run_state == "running" { " · the agent is at work and will not see it" } else { "" };
+            match self.on_host() {
+                Some(host) => (format!(" ! shell command · {} enter runs it on {host}, over ssh{unseen} ", render::REMOTE_MARK), render::REMOTE),
+                None => (format!(" ! shell command · enter runs it here, in {}{unseen} ", self.short_cwd(40)), render::SHELL),
+            }
         } else if self.run_state == "running" {
             let stop = self.keys.label(Action::Interrupt);
             (format!(" working: {stop} interrupts, enter queues a message "), Color::DarkGray)
+        } else if let Some(host) = self.on_host() {
+            (format!(" {} on {host}, over ssh · enter send · alt+enter new line · /ssh ", render::REMOTE_MARK), render::REMOTE)
         } else {
             (" enter send · alt+enter new line · /help ".to_string(), Color::DarkGray)
         };
@@ -6031,11 +6339,19 @@ impl App {
         let room = inner.height as usize;
         let first = cursor.0.saturating_sub(room.saturating_sub(1));
         let ghost = self.ghost().filter(|_| lines.len() == 1);
+        let shell = self.shell_typed();
         let shown: Vec<Line> = lines
             .iter()
+            .enumerate()
             .skip(first)
             .take(room)
-            .map(|l| match &ghost {
+            .map(|(n, l)| match &ghost {
+                // The `!` that makes it a command stands out from the command.
+                _ if shell && n == 0 && l.starts_with('!') => Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("!", Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD)),
+                    Span::raw(l[1..].to_string()),
+                ]),
                 Some(rest) => Line::from(vec![Span::raw(format!(" {l}")), Span::styled(rest.clone(), Style::new().fg(Color::DarkGray))]),
                 None => Line::raw(format!(" {l}")),
             })
@@ -6053,6 +6369,10 @@ impl App {
     fn draw_status(&self, f: &mut Frame, area: Rect) {
         let (mut left, style) = match self.run_state.as_str() {
             "running" => (format!(" {} working", SPINNER[self.spin % SPINNER.len()]), Style::new().fg(Color::Yellow)),
+            _ if !self.shells.is_empty() => {
+                let stop = self.keys.label(Action::Interrupt);
+                (format!(" {} running your command: {stop} stops it", SPINNER[self.spin % SPINNER.len()]), Style::new().fg(render::SHELL))
+            }
             "interrupted" => (" ⏸ interrupted: /continue to resume".to_string(), Style::new().fg(Color::Magenta)),
             _ => (" ● ready".to_string(), Style::new().fg(Color::Green)),
         };
@@ -6088,13 +6408,16 @@ impl App {
             Some((false, _)) => (format!("{} vault away · ", render::VAULT_MARK), Style::new().fg(Color::Yellow)),
             None => (String::new(), Style::new()),
         };
+        // The machine the session works on, when it is not this one.
+        let host = self.on_host().map(|host| format!("{} ssh {} · ", render::REMOTE_MARK, first_line(&host, 28))).unwrap_or_default();
         let width = area.width as usize;
-        let room = width.saturating_sub(right.chars().count() + vault.chars().count() + 1);
+        let room = width.saturating_sub(right.chars().count() + vault.chars().count() + host.chars().count() + 1);
         let left = if left.chars().count() > room { format!("{}…", left.chars().take(room.saturating_sub(1)).collect::<String>()) } else { left };
-        let gap = width.saturating_sub(left.chars().count() + vault.chars().count() + right.chars().count());
+        let gap = width.saturating_sub(left.chars().count() + vault.chars().count() + host.chars().count() + right.chars().count());
         let line = Line::from(vec![
             Span::styled(left, style),
             Span::raw(" ".repeat(gap)),
+            Span::styled(host, Style::new().fg(render::REMOTE).add_modifier(Modifier::BOLD)),
             Span::styled(vault, vault_style),
             Span::styled(right, Style::new().fg(Color::DarkGray)),
         ]);
@@ -6510,6 +6833,7 @@ impl App {
             }
             Overlay::Vault(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
             Overlay::Mcp(view) => (view.title(), view.lines(), Some(view.sel), view.hint()),
+            Overlay::Ssh(view) => (view.title(), view.lines(), view.at(), view.hint()),
             Overlay::Pack(view) => (view.title(), view.lines(), view.sel(), view.hint()),
             Overlay::Packs(view) => (view.title(), view.lines(), view.at(), view.hint()),
             Overlay::Providers { data, sel } => (
@@ -7034,6 +7358,57 @@ mod tests {
         app.input.clear();
         app.on_term(ctrl(KeyCode::Char('/'))).await;
         assert!(app.quick.is_none() && app.input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_command_typed_after_an_exclamation_mark_is_the_users_own_and_looks_it() {
+        let mut app = app(Vec::new(), Vec::new());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        let rows = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
+            let buf = term.backend().buffer();
+            (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string()).collect()
+        };
+        assert!(app.is_shell("! ls") && app.is_shell("!ls -la") && !app.is_shell("ls") && !app.is_shell("/ssh"));
+        // A scripted model is told what to do with the same mark, and keeps its own words.
+        let scripted = app.cfg.providers.get(app.cfg.model.default.split('/').next().unwrap()).is_some_and(|p| p.kind == "mock");
+        assert_eq!(app.is_shell("!say hello"), !scripted);
+
+        // Typed: the frame of the input says what enter will do and where, and the tab is the shell's.
+        app.input.set("! ls -la".to_string());
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        let input = drawn.iter().position(|r| r.contains("! shell command")).expect("the frame says it is a shell command");
+        assert!(drawn[input].contains("enter runs it here, in ") && drawn[input].ends_with("shell ─┐"), "{:?}", drawn[input]);
+        let mark = &term.backend().buffer()[(2, input as u16 + 1)];
+        assert_eq!((mark.symbol(), mark.bg), ("!", render::SHELL), "the mark stands out from the command");
+        assert!(app.busy(), "so the tab's chevrons march");
+
+        // On a host it says which, in the host's colour.
+        app.cwd = "forge:/srv/app".to_string();
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        assert!(drawn[input].contains("enter runs it on forge, over ssh") && drawn[input].ends_with("shell ⇄ forge ─┐"), "{:?}", drawn[input]);
+        assert_eq!(term.backend().buffer()[(0, input as u16)].fg, render::REMOTE);
+
+        // Anything else typed, and the input is as it was.
+        app.input.set("ls".to_string());
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        assert!(!rows(&term)[input].contains("shell"), "{:?}", rows(&term)[input]);
+
+        // A command the daemon put in the transcript is drawn as one when the session is opened again.
+        let note = crate::tools::shell::user_note("forge:/srv/app", "make test", "ok\n[exit code 2]");
+        let stored: StoredMessage = serde_json::from_value(serde_json::json!({
+            "id": 7, "session_id": "s", "role": "user", "kind": "note", "created_at": 0,
+            "blocks": [{ "type": "text", "text": note }],
+        }))
+        .unwrap();
+        app.push_message(&stored);
+        match &app.entries.last().unwrap().item {
+            Item::Shell { command, host, output, is_error, seen, .. } => {
+                assert_eq!((command.as_str(), host.as_deref(), output.as_deref(), *is_error, *seen), ("make test", Some("forge"), Some("ok\n[exit code 2]"), true, true));
+            }
+            _ => panic!("the note is drawn as a command"),
+        }
     }
 
     #[tokio::test]

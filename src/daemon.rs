@@ -263,6 +263,20 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
                 });
                 continue;
             }
+            // A command of the user's own runs as long as it runs; the rest is not held up behind it.
+            Ok(Request { id, cmd: Command::Shell { session, place, command, id: name, auth_sock } }) => {
+                let (engine, out_tx) = (engine.clone(), out_tx.clone());
+                tokio::spawn(async move {
+                    let reply = match user_shell(&engine, session, place, command, name, auth_sock).await {
+                        Ok(data) => ServerMsg::Reply { id, ok: true, data, error: String::new() },
+                        Err(e) => ServerMsg::Reply { id, ok: false, data: Value::Null, error: format!("{e:#}") },
+                    };
+                    if let Ok(text) = serde_json::to_string(&reply) {
+                        let _ = out_tx.send(text);
+                    }
+                });
+                continue;
+            }
             Ok(req) => {
                 let id = req.id;
                 match handle(&engine, req.cmd, &attached, &shutdown, started).await {
@@ -283,6 +297,23 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
     pusher.abort();
     drop(out_tx);
     let _ = writer.await;
+}
+
+/// Run a shell command for the user (`Command::Shell`): where the session is,
+/// and into its transcript when the agent is not in the middle of something.
+async fn user_shell(engine: &Arc<Engine>, session: Option<String>, place: String, command: String, id: String, auth_sock: String) -> Result<Value> {
+    crate::remote::set_agent(&engine.paths, &auth_sock);
+    let session = match session {
+        Some(given) => Some(engine.store.require_session(&engine.store.resolve_session(&given)?)?),
+        None => None,
+    };
+    let place = session.as_ref().map(|s| s.cwd.clone()).unwrap_or(place);
+    let out = crate::tools::shell::by_user(engine, &place, &command, &id).await?;
+    let noted = match &session {
+        Some(s) => engine.note_user_command(&s.id, &crate::tools::shell::user_note(&place, &command, &out.content))?,
+        None => false,
+    };
+    Ok(json!({ "output": out.content, "is_error": out.is_error, "noted": noted }))
 }
 
 /// Call an MCP server's tool for the user, outside any session (`Command::McpCall`).
@@ -413,6 +444,8 @@ async fn handle(
             })?;
             Ok(json!(crate::mcp::servers(&engine.paths, &engine.cfg())))
         }
+        Command::Shell { session, place, command, id, auth_sock } => user_shell(engine, session, place, command, id, auth_sock).await,
+        Command::ShellStop { id } => Ok(json!({ "stopped": crate::tools::shell::stop_by_user(&id) })),
         Command::McpCall { server, tool, input } => mcp_call(engine, server, tool, input, CancellationToken::new()).await,
         Command::SessionCreate { cwd, title, model } => {
             let session = engine.create_chat_session(&cwd, title, model)?;
@@ -519,6 +552,38 @@ async fn handle(
             let now = engine.change_directory(&id, &dir, false, true)?;
             engine.emit_work(&crate::context::project_dir(&now));
             Ok(json!({ "cwd": now }))
+        }
+        Command::SetPlace { session, place } => {
+            let id = store.resolve_session(&session)?;
+            if engine.is_running(&id) {
+                bail!("the session is busy; move it between turns");
+            }
+            let now = engine.set_place(&id, &place)?;
+            engine.emit_work(&crate::context::project_dir(&now));
+            Ok(json!({ "cwd": now }))
+        }
+        Command::SshHosts => Ok(json!(crate::remote::hosts(&engine.cfg()))),
+        Command::SshOpen { host, dir, auth_sock } => {
+            crate::remote::set_agent(&engine.paths, &auth_sock);
+            let (place, found) = crate::remote::open(&engine.cfg(), &engine.paths, &host, &dir).await?;
+            Ok(json!({ "place": place, "host": found, "says": found.line() }))
+        }
+        Command::SshSave { name, host } => {
+            crate::remote::validate(&name, &host)?;
+            engine.update_config(|cfg| {
+                cfg.ssh.hosts.insert(name.clone(), host);
+                Ok(())
+            })?;
+            Ok(json!(crate::remote::hosts(&engine.cfg())))
+        }
+        Command::SshRemove { name } => {
+            engine.update_config(|cfg| {
+                if cfg.ssh.hosts.remove(&name).is_none() {
+                    bail!("there is no host `{name}` in config.toml");
+                }
+                Ok(())
+            })?;
+            Ok(json!(crate::remote::hosts(&engine.cfg())))
         }
         Command::Models => {
             let cfg = engine.cfg();

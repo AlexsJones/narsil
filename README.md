@@ -19,6 +19,9 @@ brew install AlexsJones/narsil/narsil && narsil setup
 - **Work survives the terminal.** A daemon owns the session, not the window. Close it, kill it
   mid-command, reboot: it picks up where it was. Goals run unattended, and say whether they have
   a finish line.
+- **Work on a machine without installing anything on it.** [`/ssh`](docs/ssh.md) moves a session
+  to a host: its shell and file tools act there over your own ssh, and the memory, the plan and
+  the record of every step stay with you.
 - **Layer your own on top.** A [pack](docs/packs.md) adds your organisation's tools, slash
   commands and context from a private git repository, with nothing to fork.
 - **It remembers in files you can read.** What it knows and what it is doing are Markdown notes,
@@ -122,6 +125,7 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Context cohesion](docs/context.md) | What is in front of the agent at each step, and what is kept out |
 | [Obsidian](docs/obsidian.md) | Your vault as the first place to look; closing parts of it |
 | [MCP servers](docs/mcp.md) | Notion, Gmail and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
+| [Another machine over SSH](docs/ssh.md) | Work on a host with nothing installed on it: `/ssh`, `narsil --ssh`, hosts, signing in |
 | [Packs](docs/packs.md) | Your organisation's own tools, slash commands and context, from a private git repository |
 | [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
 | [Observability](docs/observability.md) | Traces, logs, status and totals |

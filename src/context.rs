@@ -103,8 +103,13 @@ pub fn project_dir(cwd: &str) -> String {
     project_root(Path::new(cwd)).to_string_lossy().into_owned()
 }
 
-/// The enclosing git repository, or the directory itself.
+/// The enclosing git repository, or the directory itself. On another machine
+/// (see `remote.rs`) it is the directory itself, host and all: which
+/// repository that is in is not asked of the host each time a project is named.
 pub fn project_root(cwd: &Path) -> PathBuf {
+    if crate::remote::is_remote(&cwd.to_string_lossy()) {
+        return cwd.to_path_buf();
+    }
     let home = util::home();
     let mut dir = Some(cwd);
     while let Some(d) = dir {
@@ -185,19 +190,60 @@ pub fn build_system_prompt(cfg: &Config, paths: &Paths, store: &Store, session: 
             s.push_str(text.trim());
         }
     }
-    for (file, text) in project_files(cfg, cwd) {
-        s.push_str(&format!("\n\n# Project instructions ({})\n", file.display()));
+    // A session at work on another machine: what that host says of itself, and
+    // the project's instruction files as they are there.
+    let far = crate::remote::split(&session.cwd).map(|(host, dir)| (host, dir, crate::remote::survey(cfg, paths, host, dir)));
+    let files = match &far {
+        Some((host, _, Ok((_, files)))) => files.iter().map(|(file, text)| (format!("{file} on {host}"), text.clone())).collect(),
+        Some((_, _, Err(_))) => Vec::new(),
+        None => project_files(cfg, cwd).into_iter().map(|(file, text)| (file.display().to_string(), text)).collect::<Vec<_>>(),
+    };
+    for (file, text) in files {
+        s.push_str(&format!("\n\n# Project instructions ({file})\n"));
         s.push_str(text.trim());
     }
 
     s.push_str("\n\n# Environment\n");
-    s.push_str(&format!("- Working directory: {}\n", session.cwd));
-    let root = project_root(cwd);
-    if root.join(".git").exists() {
-        s.push_str(&format!("- Git repository root: {}\n", root.display()));
+    match &far {
+        Some((host, dir, found)) => {
+            s.push_str(&format!("- Working directory: {dir} on the host {host}\n"));
+            s.push_str(&format!(
+                "- This session works on another machine, {host}, reached over SSH. bash, read_file, write_file, edit_file, \
+                 list_dir, glob, grep and change_directory act there: paths are paths on {host}, `~` is the home directory \
+                 there, and commands run with what that machine has installed. narsil is not installed on {host} and does \
+                 not need to be. Memory, the work plan, web_fetch and MCP tools run on the user's own machine as they always \
+                 do. You are already on {host}: do not open an ssh connection to it from bash. Each command is a new shell \
+                 there with no terminal (bash where the host has it, otherwise sh); give a command left in the background \
+                 somewhere for its output to go (`nohup cmd >log 2>&1 &`), or the call waits for it.\n"
+            ));
+            match found {
+                Ok((host_says, _)) => {
+                    if !host_says.line().is_empty() {
+                        s.push_str(&format!("- The host: {}\n", host_says.line()));
+                    }
+                    if !host_says.rg {
+                        s.push_str("- grep there is the host's own `grep -E` (POSIX extended expressions), and does not follow .gitignore.\n");
+                    }
+                    if !host_says.git_root.is_empty() {
+                        s.push_str(&format!("- Git repository root: {}\n", host_says.git_root));
+                    }
+                }
+                Err(why) => s.push_str(&format!(
+                    "- The host could not be reached when this context began ({why:#}). Calls there fail until it can be; say so \
+                     plainly instead of retrying over and over.\n"
+                )),
+            }
+        }
+        None => {
+            s.push_str(&format!("- Working directory: {}\n", session.cwd));
+            let root = project_root(cwd);
+            if root.join(".git").exists() {
+                s.push_str(&format!("- Git repository root: {}\n", root.display()));
+            }
+            s.push_str(&format!("- System: {} ({})\n", os_name(), std::env::consts::ARCH));
+            s.push_str(&format!("- Shell for commands: {}\n", cfg.shell.program));
+        }
     }
-    s.push_str(&format!("- System: {} ({})\n", os_name(), std::env::consts::ARCH));
-    s.push_str(&format!("- Shell for commands: {}\n", cfg.shell.program));
     s.push_str(&format!("- Date when this context began: {}\n", util::today()));
     s.push_str(&format!("- Model: {}\n", session.model));
     if cfg.privilege.sudo {

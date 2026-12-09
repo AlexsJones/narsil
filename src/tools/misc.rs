@@ -145,8 +145,9 @@ pub fn memory_forget(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
 pub fn change_directory(ctx: &ToolCtx<'_>) -> Result<ToolOutput> {
     let path = str_arg(&ctx.call.input, "path")?;
     let create = super::opt_bool(&ctx.call.input, "create");
-    let now = ctx.engine.change_directory(&ctx.session.id, path, create, false)?;
-    ctx.engine.emit_work(&crate::context::project_dir(&now));
+    let place = ctx.engine.change_directory(&ctx.session.id, path, create, false)?;
+    ctx.engine.emit_work(&crate::context::project_dir(&place));
+    let now = crate::remote::dir_of(&place);
     Ok(ToolOutput::ok(format!(
         "The working directory is now {now}. Commands start here and relative paths resolve here; project memory and \
          the work plan are this directory's. Call work_next to see whether work is already laid out for it."

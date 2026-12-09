@@ -113,7 +113,8 @@ pub fn call_reaches(root: &str, name: &str, input: &serde_json::Value, cwd: &str
         return true;
     }
     let root = root.trim_end_matches('/');
-    if root.is_empty() {
+    // The vault is on this machine: a session at work on another does not reach it by path.
+    if root.is_empty() || crate::remote::is_remote(cwd) {
         return false;
     }
     let text = |key: &str| input.get(key).and_then(serde_json::Value::as_str);
