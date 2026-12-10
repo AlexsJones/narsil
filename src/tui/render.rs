@@ -111,11 +111,43 @@ impl Entry {
         };
         let stale = !matches!(&self.cache, Some((w, e, ..)) if *w == width && *e == expanded);
         if stale || animated {
-            let (lines, copies) = match &self.item {
+            let (lines, mut copies) = match &self.item {
                 Item::Assistant { text } => markdown_with_copies(text, width),
                 _ => (render(&self.item, width, expanded, spin, cwd), Vec::new()),
             };
+            // Every entry offers itself: a click on its first line's mark copies the whole
+            // entry, unwrapped. The span is the two columns the mark occupies there.
+            if let Some(text) = self.copyable_text(cwd) {
+                copies.push(CopyBox { line: 0, col_start: 0, col_end: 2, text });
+            }
             self.cache = Some((width, expanded, lines, copies));
+        }
+    }
+
+    /// What a click on this entry's mark copies: the entry's own text, as it stands, not
+    /// as the screen wrapped it. Tool output is shown masked and relative to the working
+    /// directory on screen; the copy is masked and made relative the same way, so what
+    /// leaves the terminal is never more than what was on it. Nothing is offered while a
+    /// call is running (there is nothing finished to copy) or for dividers.
+    fn copyable_text(&self, cwd: &str) -> Option<String> {
+        let masked = |s: &str| crate::secrets::kept(&relative_to(s, cwd));
+        match &self.item {
+            Item::User { text } | Item::Assistant { text } | Item::Thinking { text } | Item::Note { text } => {
+                Some(text.trim_end().to_string())
+            }
+            Item::Tool { name, input, output, running, agents, .. } => {
+                if *running || agents.iter().any(|a| a.state == "running") || output.is_none() {
+                    return None;
+                }
+                let mut text = format!("{name} {}", serde_json::to_string(input).unwrap_or_default());
+                if let Some(out) = output {
+                    text.push('\n');
+                    text.push_str(masked(out).trim_end());
+                }
+                Some(text)
+            }
+            Item::Receipt { text, .. } | Item::Error { text } => Some(text.clone()),
+            Item::Divider { .. } => None,
         }
     }
 
@@ -781,6 +813,56 @@ mod tests {
         assert!(lines[3].starts_with("       │ "), "{lines:#?}");
         // A pipe inside a code block is not a table (and an unlabeled block still gets its tag).
         assert_eq!(text_of(&markdown("```\n| not | a table |\n```", 40)), vec!["  [Copy]", "  | not | a table |"]);
+    }
+
+    #[test]
+    fn every_entry_offers_itself_on_its_first_line() {
+        let mut user = Entry::new(Item::User { text: "what is the status\nof serverless".into() });
+        let (_, copies) = user.rendered(60, false, 0, "");
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].line, copies[0].col_start, copies[0].col_end), (0, 0, 2));
+        assert_eq!(copies[0].text, "what is the status\nof serverless");
+
+        let mut note = Entry::new(Item::Note { text: "Recalled from memory: x\n".into() });
+        let (_, copies) = note.rendered(60, false, 0, "");
+        assert_eq!(copies[0].text, "Recalled from memory: x", "trailing blank trimmed");
+
+        // A divider has nothing to say: no box, no click target.
+        let mut divider = Entry::new(Item::Divider { text: "before".into() });
+        let (_, copies) = divider.rendered(60, false, 0, "");
+        assert!(copies.is_empty());
+    }
+
+    #[test]
+    fn a_tool_entry_copies_its_call_and_full_output_masked() {
+        let mut e = Entry::new(Item::Tool {
+            id: "t".into(),
+            name: "bash".into(),
+            input: serde_json::json!({ "command": "seq 20" }),
+            output: Some("line 1\nline 2".repeat(6)),
+            is_error: false,
+            running: false,
+            agents: Vec::new(),
+        });
+        let (lines, copies) = e.rendered(60, false, 0, "");
+        assert_eq!(copies.len(), 1, "the entry's own box, and no others");
+        assert_eq!(copies[0].line, 0);
+        let expected = format!("bash {{\"command\":\"seq 20\"}}\n{}", "line 1\nline 2".repeat(6));
+        assert_eq!(copies[0].text, expected, "the copy holds the whole output, untruncated");
+        assert!(lines.len() < 20, "while the screen still collapses it");
+
+        // A running call has nothing finished to copy.
+        let mut running = Entry::new(Item::Tool {
+            id: "t".into(),
+            name: "bash".into(),
+            input: serde_json::json!({ "command": "seq 20" }),
+            output: None,
+            is_error: false,
+            running: true,
+            agents: Vec::new(),
+        });
+        let (_, copies) = running.rendered(60, false, 0, "");
+        assert!(copies.is_empty());
     }
 
     #[test]
