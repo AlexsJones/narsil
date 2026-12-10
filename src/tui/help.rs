@@ -91,6 +91,8 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
             title: "Sessions",
             rows: vec![
                 Row::new("/new", "start a fresh session"),
+                Row::new("/clearsession", "start a fresh session (the same as /new)"),
+                Row::new("/clear", "blank the screen; the conversation and its context stay"),
                 Row::new("/resume <id>", "open a session by id"),
                 Row::new("/sessions", "pick a session to resume"),
                 Row::new("/title <text>", "rename this session"),
