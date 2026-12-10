@@ -3846,7 +3846,7 @@ impl App {
                     Err(e) => self.error(format!("{e:#}")),
                 }
             }
-            "/new" | "/clear" => {
+            "/new" | "/clearsession" => {
                 self.session = None;
                 self.goal = None;
                 self.work_anchors.clear();
@@ -3859,6 +3859,18 @@ impl App {
                 self.run_state = "idle".into();
                 self.approvals.clear();
                 self.flash("new session: it is created when you send the first message");
+            }
+            // The screen only: the session and everything it holds are kept, and come
+            // back with /resume or a restart. What is said meanwhile still arrives.
+            "/clear" => {
+                self.entries.clear();
+                self.stream.clear();
+                self.stream_thinking.clear();
+                self.milestones.clear();
+                self.objective_cleared = None;
+                self.scroll = 0;
+                self.panel_focus = false;
+                self.flash("cleared: the screen only; the session keeps everything, and /resume or a restart brings it back");
             }
             "/sessions" => self.open_sessions(),
             "/resume" => {
@@ -7477,7 +7489,7 @@ mod tests {
         app.on_term(mouse(MouseEventKind::Down(MouseButton::Left), col(&drawn[frame as usize], "Session"), frame)).await;
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
-        assert!(drawn[input - 2].starts_with("│ /new  /clear  /sessions "), "{:?}", drawn[input - 2]);
+        assert!(drawn[input - 2].starts_with("│ /new  /clear  /clearsession "), "{:?}", drawn[input - 2]);
         app.on_term(mouse(MouseEventKind::Moved, col(&drawn[frame as usize], "View") + 1, frame)).await;
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let drawn = rows(&term);
@@ -7655,6 +7667,52 @@ mod tests {
             app.command(line).await;
             assert_eq!(app.input.text, "/goal ", "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn clear_empties_the_screen_and_clearsession_starts_a_fresh_one() {
+        let mut a = app(Vec::new(), Vec::new());
+        a.session = Some(crate::store::Session {
+            id: "s1".into(),
+            parent_id: None,
+            root_id: "s1".into(),
+            goal_id: None,
+            kind: "chat".into(),
+            agent_name: None,
+            depth: 0,
+            title: "the one on screen".into(),
+            cwd: "/home/me/Code/personal-site".into(),
+            model: String::new(),
+            perm_mode: "ask".into(),
+            run_state: "idle".into(),
+            system_prompt: String::new(),
+            epoch_start: 0,
+            strip_thinking_before: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 0,
+            created_at: 0,
+            updated_at: 0,
+        });
+        for text in ["what is the status", "of the build"] {
+            a.entries.push(Entry::at(Item::User { text: text.into() }, 1));
+        }
+        a.entries.push(Entry::at(Item::Assistant { text: "it is green".into() }, 2));
+        a.scroll = 3;
+        // The screen only: the entries go, the session and its record stay.
+        a.command("/clear").await;
+        assert!(a.entries.is_empty() && a.stream.is_empty() && a.scroll == 0, "the screen is blank");
+        assert_eq!(a.session.as_ref().map(|s| s.id.as_str()), Some("s1"), "the session stays on screen");
+        assert_eq!(a.run_state, "idle");
+        // Put it back the way it was, and /clearsession takes the session with it.
+        for (text, msg) in [("what is the status", 1i64), ("of the build", 1), ("it is green", 2)] {
+            let item = if msg == 1 { Item::User { text: text.into() } } else { Item::Assistant { text: text.into() } };
+            a.entries.push(Entry::at(item, msg));
+        }
+        a.command("/clearsession").await;
+        assert!(a.entries.is_empty(), "the screen is blank");
+        assert!(a.session.is_none(), "the session is dropped: the next message starts a new one");
+        assert_eq!(a.run_state, "idle");
     }
 
     #[tokio::test]
