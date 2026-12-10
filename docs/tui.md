@@ -325,7 +325,7 @@ gets no answer.
 Slash commands complete as you type: the rest of the best match shows dimmed, tab or the right arrow
 takes it, and more tabs walk through the others. After `/cd`, tab completes folder names the same way.
 
-`/new` `/clear` `/sessions` `/resume <id>` `/continue` `/compact` `/goal [objective]`
+`/new` `/clear` `/clearsession` `/sessions` `/resume <id>` `/continue` `/compact` `/goal [objective]`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/ssh [host [dir] | off]` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
 `/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/packs` `/doctor`
@@ -363,7 +363,7 @@ time:
 | | Section | Commands |
 |---|---|---|
 | 1 | Goal | `/goal` `/continue` `/pause` `/budget` `/cleargoal` `/agents` `/back` |
-| 2 | Session | `/new` `/clear` `/sessions` `/resume` `/title` `/cd` `/ssh` `/compact` `/quit` |
+| 2 | Session | `/new` `/clear` `/clearsession` `/sessions` `/resume` `/title` `/cd` `/ssh` `/compact` `/quit` |
 | 3 | Model | `/model` `/provider` `/auto` `/ask` `/voice` |
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
 | 5 | View | `/panel` `/files` `/theme` |
