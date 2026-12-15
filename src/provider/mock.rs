@@ -9,6 +9,8 @@
 //!   !tool <name> <json>    call any tool
 //!   !say <text>            reply with text and end the turn
 //!   !tools                 reply with the names of the tools on offer
+//!   !images                reply with the images in the conversation
+//! The model named `blind` reads no images: it refuses a request that has one.
 //! The script is the last user text containing a line that starts with `!`,
 //! up to the first blank line. Without a script the mock echoes the user.
 //!
@@ -73,8 +75,21 @@ fn demo_script(req: &ChatRequest<'_>) -> Option<(usize, Vec<String>)> {
 impl Client {
     pub async fn chat(&self, req: &ChatRequest<'_>, sink: EventSink<'_>) -> Result<ChatResponse, ProviderError> {
         let prompt_chars: usize = req.system.len()
-            + req.messages.iter().map(|m| serde_json::to_string(&m.blocks).map(|s| s.len()).unwrap_or(0)).sum::<usize>();
+            + req.messages.iter().map(|m| crate::types::blocks_chars(&m.blocks)).sum::<usize>();
         let last_user = req.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.text()).unwrap_or_default();
+
+        let images: Vec<String> = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| match b {
+                Block::Image { media_type, name, data, .. } => Some(format!("{name} {media_type} {}", data.len())),
+                _ => None,
+            })
+            .collect();
+        if req.model == "blind" && !images.is_empty() {
+            return Err(ProviderError::Fatal("HTTP 400: this model does not support image input".into()));
+        }
 
         let demo = std::env::var_os("NARSIL_MOCK_SCRIPT").is_some();
         let script = find_script(req).or_else(|| demo_script(req));
@@ -102,6 +117,7 @@ impl Client {
             }
             match step {
                 Some("!tools") => say = req.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(" "),
+                Some("!images") => say = if images.is_empty() { "no images".to_string() } else { images.join(", ") },
                 Some(step) if step.starts_with("!bash") => {
                     let command = step["!bash".len()..].trim().to_string();
                     say = String::new();
@@ -137,7 +153,7 @@ impl Client {
         let tool_chars: usize = if demo { req.tools.iter().map(|t| t.name.len() + t.description.len() + t.schema.to_string().len()).sum() } else { 0 };
         let whole = estimate_tokens(prompt_chars + tool_chars);
         let before_last: usize = req.system.len()
-            + req.messages.iter().rev().skip(1).map(|m| serde_json::to_string(&m.blocks).map(|s| s.len()).unwrap_or(0)).sum::<usize>();
+            + req.messages.iter().rev().skip(1).map(|m| crate::types::blocks_chars(&m.blocks)).sum::<usize>();
         let (cache_read, cache_write) = match req.messages.len() {
             0 | 1 => (0, estimate_tokens(req.system.len()).min(whole)),
             _ => (estimate_tokens(before_last).min(whole), 0),

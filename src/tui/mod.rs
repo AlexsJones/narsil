@@ -3622,7 +3622,9 @@ impl App {
         }
         let Some(sid) = self.sid() else { return };
         let queued = self.run_state == "running";
-        match self.conn.call(Command::Send { session: sid, text: text.clone() }).await {
+        // The images still marked in the text go with it.
+        let images = crate::attach::marked(&text);
+        match self.conn.call(Command::Send { session: sid, text: text.clone(), images }).await {
             Ok(_) => {
                 self.scroll = 0;
                 if queued {
@@ -4571,7 +4573,11 @@ impl App {
             TermEvent::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key).await,
             TermEvent::Paste(text) => {
                 if matches!(self.overlay, Overlay::None) && self.approvals.is_empty() {
-                    self.input.insert(&text);
+                    // Files dragged onto the terminal arrive as a paste of their paths.
+                    match crate::attach::dropped(&text) {
+                        Some(paths) => self.input.insert(&crate::attach::as_input(&paths)),
+                        None => self.input.insert(&text),
+                    }
                 }
             }
             TermEvent::Mouse(m) => match m.kind {

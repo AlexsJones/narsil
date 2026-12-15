@@ -320,6 +320,32 @@ you alone, and says so. It is your command: nothing is asked before it runs, and
 running, on the host as well as here. It has no terminal, so a command that asks for something
 gets no answer.
 
+## Files and images
+
+Drag a file from your file manager onto the terminal and it goes into the input. A terminal has no
+drop of its own: it pastes the path of what was dropped, and narsil reads a paste that is nothing
+but paths to things that exist as a drop.
+
+- **An image** (PNG, JPEG, GIF or WebP, told by its contents and not its name) becomes a mark:
+  `[image: ~/Pictures/shot.png]`. The marks still in the text when you press enter are the images
+  sent to the model with it, so deleting a mark takes its image back out, and one can be typed by
+  hand. `narsil run "what is wrong in [image: ~/shot.png]?"` sends one the same way.
+- **Anything else**, a directory included, goes in as its path, written plainly whatever quoting the
+  terminal pasted it with. The agent reads it with its own tools, as it would any path you typed.
+  With the session on [another machine](ssh.md) the path is still one on this machine.
+
+Several dropped at once go in together. An image is read when the message is sent, and a message is
+not sent with one missing: a file that has gone, is not an image, or is over 3.9 MB is said so and
+the text is put back in the input. One message carries up to 20.
+
+An image stays in the conversation and is sent again with each request, as the text before it is,
+until the conversation is compacted. After that it is no longer sent: what the model made of it is in
+the summary.
+
+A model that reads no images refuses a request that has one. narsil then makes the request again
+with each image's name in its place, says so, and goes on sending that model the names. The images
+stay in the transcript: change to a model that reads them with `/model` and it is sent them.
+
 ## Commands
 
 Slash commands complete as you type: the rest of the best match shows dimmed, tab or the right arrow

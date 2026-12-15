@@ -27,7 +27,14 @@ pub enum Command {
     SessionGet { id: String },
     /// Receive live events for this session tree. One attachment per connection.
     Attach { id: String },
-    Send { session: String, text: String },
+    /// `images` are paths to image files on this machine, sent to the model
+    /// with the text (`attach::marked` reads them from it).
+    Send {
+        session: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
+    },
     /// Stop the current run. For a goal's session this also pauses the goal.
     Interrupt { session: String },
     /// Continue a session from wherever its transcript left off.
@@ -191,7 +198,8 @@ mod tests {
             Command::SessionGet { id: "abc".into() },
             Command::Approve { id: "appr".into(), decision: "allow".into() },
             Command::GoalAction { id: "g1".into(), action: "pause".into() },
-            Command::Send { session: "s".into(), text: "hi\nthere".into() },
+            Command::Send { session: "s".into(), text: "hi\nthere".into(), images: Vec::new() },
+            Command::Send { session: "s".into(), text: "look".into(), images: vec!["/tmp/a.png".into()] },
             Command::SessionCreate { cwd: "/w".into(), title: None, model: Some("p/m".into()) },
             Command::Models,
             Command::SshHosts,

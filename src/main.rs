@@ -1,6 +1,7 @@
 //! narsil: a persistent, provider-agnostic agent harness.
 
 mod activity;
+mod attach;
 mod client;
 mod config;
 mod context;
@@ -706,7 +707,8 @@ async fn cmd_run(paths: &Paths, a: RunArgs) -> Result<()> {
     if resume {
         conn.call(Command::Resume { session: sid.clone() }).await?;
     } else {
-        conn.call(Command::Send { session: sid.clone(), text: prompt }).await?;
+        let images = attach::marked(&prompt);
+        conn.call(Command::Send { session: sid.clone(), text: prompt, images }).await?;
     }
 
     let mut started = false;
