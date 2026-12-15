@@ -226,6 +226,13 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
                 if !wanted {
                     continue;
                 }
+                // A client shows an image's name; its bytes stay here.
+                let envelope = match envelope {
+                    Envelope { root, session, agent, event: Event::Message { msg } } => {
+                        Envelope { root, session, agent, event: Event::Message { msg: msg.for_client() } }
+                    }
+                    other => other,
+                };
                 let Ok(line) = serde_json::to_string(&ServerMsg::Push(envelope)) else { continue };
                 if out_tx.send(line).is_err() {
                     break;
@@ -459,7 +466,7 @@ async fn handle(
                 None => None,
             };
             Ok(json!({
-                "messages": store.messages_from(&id, 0)?,
+                "messages": store.messages_from(&id, 0)?.into_iter().map(|m| m.for_client()).collect::<Vec<_>>(),
                 "approvals": engine.pending_approvals(&session.root_id),
                 "running": engine.is_running(&id),
                 "queued": store.pending_count(&id)?,
@@ -476,12 +483,14 @@ async fn handle(
             *attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.root_id.clone());
             Ok(json!({ "root": session.root_id }))
         }
-        Command::Send { session, text } => {
-            if text.trim().is_empty() {
+        Command::Send { session, text, images } => {
+            if text.trim().is_empty() && images.is_empty() {
                 bail!("empty message");
             }
             let id = store.resolve_session(&session)?;
-            engine.send_user_message(&id, &text)?;
+            // Read before anything is queued: a message is not sent with an image missing.
+            let images = crate::attach::load_all(&images)?;
+            engine.send_user_message(&id, &text, &images)?;
             Ok(Value::Null)
         }
         Command::Interrupt { session } => {

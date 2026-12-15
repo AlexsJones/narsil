@@ -255,6 +255,8 @@ fn carried(store: &Store, cfg: &Config, root: &Session) -> Result<(i64, Vec<(&'s
                         None => results.push((tool, content.len())),
                     }
                 }
+                // A backend charges an image by its size in pixels, not by its bytes.
+                Block::Image { .. } => conversation += crate::types::IMAGE_CHARS,
                 // Something a backend sent that is kept to send back as it came.
                 Block::Raw { .. } => conversation += serde_json::to_string(b).map(|s| s.len()).unwrap_or(0),
             }

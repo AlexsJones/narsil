@@ -221,6 +221,15 @@ pub fn render_messages(msgs: &[Message], strip_thinking: bool) -> Vec<Value> {
                     }
                     content.push(v);
                 }
+                Block::Image { media_type, data, .. } => {
+                    // Only the user sends images, and one without its bytes cannot be sent.
+                    if m.role == Role::User && !data.is_empty() {
+                        content.push(json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": media_type, "data": data },
+                        }));
+                    }
+                }
                 Block::Raw { provider, json } => {
                     let is_reasoning = json["type"] == "redacted_thinking";
                     if provider == "anthropic" && !(strip_thinking && is_reasoning) {
@@ -416,6 +425,28 @@ impl StreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_is_sent_as_base64_before_the_text_that_asks_about_it() {
+        let image = Block::Image { media_type: "image/png".into(), name: "a.png".into(), bytes: 3, data: "AAEC".into() };
+        let unread = Block::Image { media_type: "image/png".into(), name: "b.png".into(), bytes: 3, data: String::new() };
+        let msgs = [
+            Message { role: Role::User, blocks: vec![image.clone(), Block::Text { text: "what is this?".into() }] },
+            // Only the user sends images, and a copy without its bytes is not sent as an empty one.
+            Message { role: Role::Assistant, blocks: vec![image, Block::Text { text: "a square".into() }] },
+            Message { role: Role::User, blocks: vec![unread, Block::Text { text: "and this?".into() }] },
+        ];
+        let out = render_messages(&msgs, false);
+        assert_eq!(
+            out[0]["content"],
+            json!([
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAEC" } },
+                { "type": "text", "text": "what is this?" },
+            ])
+        );
+        assert_eq!(out[1]["content"], json!([{ "type": "text", "text": "a square" }]));
+        assert_eq!(out[2]["content"], json!([{ "type": "text", "text": "and this?" }]));
+    }
 
     fn run(stream: &str) -> (Result<ChatResponse, ProviderError>, String) {
         let seen = std::sync::Mutex::new(String::new());

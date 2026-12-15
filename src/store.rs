@@ -110,7 +110,8 @@ CREATE TABLE IF NOT EXISTS pending_inputs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
     text       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    images     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS memories (
@@ -633,6 +634,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("goals", "resumed_at", "INTEGER NOT NULL DEFAULT 0"),
         ("goals", "limit_until", "INTEGER NOT NULL DEFAULT 0"),
         ("goals", "limit_turn", "INTEGER NOT NULL DEFAULT 0"),
+        ("pending_inputs", "images", "TEXT NOT NULL DEFAULT ''"),
     ];
     for (table, column, decl) in added {
         let present: bool = conn
@@ -1243,11 +1245,17 @@ impl Store {
     // ---- pending inputs ---------------------------------------------------
 
     pub fn pending_add(&self, session_id: &str, text: &str) -> Result<()> {
+        self.pending_add_with(session_id, text, &[])
+    }
+
+    /// Queue user input with the images (`Block::Image`) sent along with it.
+    pub fn pending_add_with(&self, session_id: &str, text: &str, images: &[Block]) -> Result<()> {
         let ts = now();
+        let images = if images.is_empty() { String::new() } else { serde_json::to_string(images)? };
         let db = self.db();
         db.execute(
-            "INSERT INTO pending_inputs (session_id, text, created_at) VALUES (?1,?2,?3)",
-            params![session_id, text, ts],
+            "INSERT INTO pending_inputs (session_id, text, created_at, images) VALUES (?1,?2,?3,?4)",
+            params![session_id, text, ts, images],
         )?;
         db.execute("UPDATE sessions SET updated_at = ?2 WHERE id = ?1", params![session_id, ts])?;
         Ok(())
@@ -1266,13 +1274,17 @@ impl Store {
         let ts = now();
         let mut db = self.db();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let texts: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT text FROM pending_inputs WHERE session_id = ?1 ORDER BY id")?;
-            stmt.query_map(params![session_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        let inputs: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT text, images FROM pending_inputs WHERE session_id = ?1 ORDER BY id")?;
+            stmt.query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
         };
         let mut out = Vec::new();
-        for text in texts {
-            let blocks = vec![Block::Text { text }];
+        for (text, images) in inputs {
+            // The images come before the text that asks about them.
+            let mut blocks: Vec<Block> = if images.is_empty() { Vec::new() } else { serde_json::from_str(&images)? };
+            if !text.trim().is_empty() || blocks.is_empty() {
+                blocks.push(Block::Text { text });
+            }
             tx.execute(
                 "INSERT INTO messages (session_id, role, kind, blocks, created_at) VALUES (?1,'user','message',?2,?3)",
                 params![session_id, serde_json::to_string(&blocks)?, ts],
@@ -1764,6 +1776,25 @@ mod tests {
                 ..Default::default()
             })
             .unwrap()
+    }
+
+    #[test]
+    fn queued_input_keeps_its_images_and_puts_them_before_the_text() {
+        let store = Store::open_memory().unwrap();
+        let s = session(&store);
+        let image = Block::Image { media_type: "image/png".into(), name: "a.png".into(), bytes: 3, data: "AAEC".into() };
+        store.pending_add(&s.id, "first").unwrap();
+        store.pending_add_with(&s.id, "what is this?", std::slice::from_ref(&image)).unwrap();
+        store.pending_add_with(&s.id, "  ", std::slice::from_ref(&image)).unwrap();
+        assert_eq!(store.pending_count(&s.id).unwrap(), 3);
+        let delivered = store.pending_deliver(&s.id).unwrap();
+        assert_eq!(delivered[0].blocks, [Block::Text { text: "first".into() }]);
+        assert_eq!(delivered[1].blocks, [image.clone(), Block::Text { text: "what is this?".into() }]);
+        assert_eq!(delivered[2].blocks, [image.clone()], "an image with nothing said about it");
+        // What was delivered is what the transcript holds.
+        let stored = store.messages_from(&s.id, 0).unwrap();
+        assert_eq!(stored[1].blocks, [image, Block::Text { text: "what is this?".into() }]);
+        assert_eq!(store.pending_count(&s.id).unwrap(), 0);
     }
 
     #[test]

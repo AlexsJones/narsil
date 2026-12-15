@@ -117,6 +117,10 @@ pub struct Engine {
     piecemeal: Mutex<HashMap<String, u32>>,
     /// Models asked for while a session was in the middle of a turn: taken up at its next step.
     pending_models: Mutex<HashMap<String, String>>,
+    /// Models (`provider/model`) that refused a request with images in it and
+    /// took the same one without: they are sent text where the images were.
+    /// Found out again after a restart.
+    no_images: Mutex<HashSet<String>>,
     shutting_down: AtomicBool,
 }
 
@@ -247,6 +251,7 @@ fn render_transcript(stored: &[StoredMessage]) -> String {
                     let tag = if *is_error { "tool error" } else { "tool result" };
                     out.push_str(&format!("[{tag}: {}]\n", truncate_middle(content, 1500)));
                 }
+                Block::Image { name, .. } => out.push_str(&format!("[image: {name}]\n")),
                 _ => {}
             }
         }
@@ -315,6 +320,7 @@ impl Engine {
             handled: Mutex::new(HashMap::new()),
             piecemeal: Mutex::new(HashMap::new()),
             pending_models: Mutex::new(HashMap::new()),
+            no_images: Mutex::new(HashSet::new()),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -357,6 +363,11 @@ impl Engine {
             agent: s.agent_name.clone(),
             event,
         });
+    }
+
+    /// Whether this model is known to take no images.
+    fn takes_no_images(&self, model: &str) -> bool {
+        self.no_images.lock().unwrap_or_else(|e| e.into_inner()).contains(model)
     }
 
     pub fn emit_global(&self, event: Event) {
@@ -1237,12 +1248,13 @@ impl Engine {
     }
 
     /// Queue a user message and make sure something will act on it.
-    pub fn send_user_message(self: &Arc<Self>, sid: &str, text: &str) -> Result<()> {
+    /// `images` (`Block::Image`) are sent to the model along with the text.
+    pub fn send_user_message(self: &Arc<Self>, sid: &str, text: &str, images: &[Block]) -> Result<()> {
         let session = self.store.require_session(sid)?;
         if session.title.is_empty() {
             self.store.set_title(sid, &first_line(text, 60))?;
         }
-        self.store.pending_add(sid, text)?;
+        self.store.pending_add_with(sid, text, images)?;
         if session.kind == "goal" {
             if let Some(goal) = session.goal_id.as_ref().and_then(|g| self.store.goal_get(g).ok().flatten()) {
                 match goal.status.as_str() {
@@ -1602,6 +1614,10 @@ impl Engine {
         let retry_forever = session.goal_id.is_some();
         let mut attempt: u32 = 0;
         let mut stripped = false;
+        // A request with images in it was refused: the refusal, kept while the same
+        // request is tried once with text in their place.
+        let mut image_refusal: Option<String> = None;
+        let mut had_images;
         // The span of the latest request, kept so the reply's message id can be put on it.
         let mut call: Option<Span>;
         // When the latest request was made, and how long it took.
@@ -1610,7 +1626,7 @@ impl Engine {
         let response = loop {
             let result = {
                 let stored = self.store.messages_from(&session.id, session.epoch_start)?;
-                let messages: Vec<Message> = stored
+                let mut messages: Vec<Message> = stored
                     .iter()
                     .map(|m| {
                         let mut msg = m.to_message();
@@ -1620,6 +1636,11 @@ impl Engine {
                         msg
                     })
                     .collect();
+                had_images = crate::types::has_images(&messages);
+                if had_images && (image_refusal.is_some() || self.takes_no_images(&session.model)) {
+                    crate::types::without_images(&mut messages);
+                    had_images = false;
+                }
                 let req = ChatRequest {
                     model: &model_id,
                     system: &session.system_prompt,
@@ -1655,7 +1676,20 @@ impl Engine {
                     self.emit(&session, Event::StreamReset);
                     return Ok(Step::Interrupted);
                 }
-                Some(Ok(resp)) => break resp,
+                Some(Ok(resp)) => {
+                    if image_refusal.is_some() {
+                        // Refused with the images and answered without: it is the images.
+                        self.no_images.lock().unwrap_or_else(|e| e.into_inner()).insert(session.model.clone());
+                        let text = format!(
+                            "{} did not accept the images in this conversation, so it was sent their names in their place. \
+                             Choose a model that reads images with /model to have them looked at.",
+                            session.model
+                        );
+                        tracing::warn!("{text}");
+                        self.emit(&session, Event::Notice { level: "warn".into(), text });
+                    }
+                    break resp;
+                }
                 Some(Err(ProviderError::Retryable { message, retry_after })) => {
                     attempt += 1;
                     self.emit(&session, Event::StreamReset);
@@ -1707,7 +1741,14 @@ impl Engine {
                 }
                 Some(Err(ProviderError::Fatal(m))) => {
                     self.emit(&session, Event::StreamReset);
-                    bail!("{m}");
+                    // A model that reads no images refuses the whole request, and would
+                    // refuse every one after it. Try once with text where the images were.
+                    if had_images && image_refusal.is_none() {
+                        image_refusal = Some(m);
+                        continue;
+                    }
+                    // Refused without them too: the first refusal is the one to report.
+                    bail!("{}", image_refusal.unwrap_or(m));
                 }
             }
         };
@@ -1834,7 +1875,12 @@ impl Engine {
                     }
                     msg
                 })
-                .collect();
+                .collect::<Vec<Message>>();
+            let mut messages = messages;
+            // As the turns were sent, so the cached prefix is the same one.
+            if self.takes_no_images(&session.model) {
+                crate::types::without_images(&mut messages);
+            }
             (session.system_prompt.clone(), messages, tools::specs(session, &cfg))
         };
         messages.push(Message::user_text(context::COMPACTION_REQUEST));

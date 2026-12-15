@@ -156,6 +156,7 @@ pub fn render_messages(msgs: &[Message], echo_reasoning: bool) -> Vec<Value> {
         match m.role {
             Role::User => {
                 let mut text = String::new();
+                let mut images = Vec::new();
                 for b in &m.blocks {
                     match b {
                         Block::ToolResult { tool_use_id, content, is_error } => {
@@ -172,11 +173,25 @@ pub fn render_messages(msgs: &[Message], echo_reasoning: bool) -> Vec<Value> {
                             }
                             text.push_str(t);
                         }
+                        Block::Image { media_type, data, .. } if !data.is_empty() => {
+                            images.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{media_type};base64,{data}") },
+                            }));
+                        }
                         _ => {}
                     }
                 }
-                if !text.is_empty() {
-                    out.push(json!({ "role": "user", "content": text }));
+                if images.is_empty() {
+                    if !text.is_empty() {
+                        out.push(json!({ "role": "user", "content": text }));
+                    }
+                } else {
+                    // A message with images is written in parts; the text comes last.
+                    if !text.is_empty() {
+                        images.push(json!({ "type": "text", "text": text }));
+                    }
+                    out.push(json!({ "role": "user", "content": images }));
                 }
             }
             Role::Assistant => {
@@ -371,7 +386,7 @@ impl StreamState {
         }
         // How large the request was, near enough, by its length.
         let chars: usize = req.system.len()
-            + req.messages.iter().map(|m| serde_json::to_string(&m.blocks).map(|s| s.len()).unwrap_or(0)).sum::<usize>()
+            + req.messages.iter().map(|m| crate::types::blocks_chars(&m.blocks)).sum::<usize>()
             + req.tools.iter().map(|t| t.name.len() + t.schema.to_string().len() + t.description.len()).sum::<usize>();
         let expected = crate::util::estimate_tokens(chars);
         let stated = self.usage.input + self.usage.cache_read + self.usage.cache_write;
@@ -409,6 +424,28 @@ impl StreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_with_an_image_is_written_in_parts_and_one_without_stays_a_string() {
+        let image = Block::Image { media_type: "image/jpeg".into(), name: "a.jpg".into(), bytes: 3, data: "AAEC".into() };
+        let msgs = [
+            Message { role: Role::User, blocks: vec![image.clone(), Block::Text { text: "what is this?".into() }] },
+            Message::user_text("and in words?"),
+            Message { role: Role::User, blocks: vec![image] },
+        ];
+        let out = render_messages(&msgs, false);
+        assert_eq!(
+            out[0],
+            json!({ "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAEC" } },
+                { "type": "text", "text": "what is this?" },
+            ] })
+        );
+        // Servers that read no images are sent what they were always sent.
+        assert_eq!(out[1], json!({ "role": "user", "content": "and in words?" }));
+        // An image with nothing said about it is still a message.
+        assert_eq!(out[2]["content"], json!([{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAEC" } }]));
+    }
 
     fn req<'a>(msgs: &'a [Message]) -> ChatRequest<'a> {
         ChatRequest {

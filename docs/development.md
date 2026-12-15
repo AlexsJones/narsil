@@ -8,6 +8,8 @@ NARSIL_HOME=/some/dir narsil setup --provider mock --yes    # an isolated instan
 `NARSIL_HOME` puts config, data, state and the socket under one directory. The `mock` backend follows a
 script embedded in the prompt (see `src/provider/mock.rs`), which is how stop/resume, crash recovery,
 subagents and compaction are exercised without a model.
+`tests/images.rs` holds the scenarios for images sent with a message; there the mock's `!images` step
+answers with the images it was sent, and its model `mock/blind` refuses a request that has one.
 
 ## Tests for memory and work in flight
 
