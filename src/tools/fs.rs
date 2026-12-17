@@ -13,7 +13,7 @@ use crate::util::floor_boundary;
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
 
-fn looks_binary(bytes: &[u8]) -> bool {
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8192)].contains(&0)
 }
 
