@@ -128,13 +128,19 @@ are listed at the bottom, in grey, under ELSEWHERE. The tree follows `/cd`.
 
 With the keyboard in it, up and down move, enter (or right) opens and shuts a folder, left goes up.
 Enter on a file opens a window on **what narsil has done to that file**: each read, edit and write,
-latest first, with what an edit took out and put in, and below that what stands changed in the file
-against git. From there enter goes to that step in the conversation, and esc closes the window.
+latest first, with what an edit took out and put in. Below that is the whole file, to be read top to
+bottom: a line added since the last commit has a `+` and is green, one taken out has a `-` and is
+red, whoever changed it. Credentials are masked. Of a file over 2 MB only the start is shown, or what
+changed in it. From there enter goes to that step in the conversation, and esc closes the window.
+
+To scroll a file, a note, `/logs`, `/stats` or `/usage`: the mouse wheel, up and down (or `j`
+and `k`), pgup and pgdn (or ctrl+b and ctrl+f), ctrl+u and ctrl+d for half a page, `gg` for the top
+and `G` for the end.
 
 With an Obsidian vault connected, the pane splits: the tree above, the vault's notes below. `tab`
 moves the keyboard between the two halves, and `shift+up` / `shift+down` go straight to one or the
 other. In the lower half, up and down move through the notes, enter (or right) opens one in a
-read-only window (up and down scroll, esc closes), and left goes back to the tree. Press `/` to
+read-only window (esc closes it), and left goes back to the tree. Press `/` to
 search the notes: type to filter, backspace to widen, enter to open the one selected, and esc to
 clear the search. Parts of the vault closed to narsil are left out of the list.
 
