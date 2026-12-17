@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -357,6 +358,52 @@ pub fn history(ops: &[Op]) -> Vec<String> {
     out
 }
 
+/// The whole of one file against git, read as a diff: every line of the file
+/// is there, `+` for what was added and `-` for what was taken out since the
+/// last commit, the rest as context. What a shell command did shows up here
+/// too, because git sees the tree, not the tools.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitDiff {
+    pub lines: Vec<String>,
+    /// "NOT YET COMMITTED" when there is a change to name; none when the file
+    /// is just being read or is outside any repository.
+    pub header: Option<&'static str>,
+}
+
+/// Diff one file against `git` HEAD, in whatever repository it sits in. A
+/// file git does not track is shown as all-added; a file outside any
+/// repository, or one that is unchanged, is shown as context so it can still
+/// be read.
+pub fn against_git(path: &Path) -> GitDiff {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let run = |args: &[&str], with_path: bool| -> Option<Vec<u8>> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        if with_path {
+            cmd.arg("--").arg(path);
+        }
+        cmd.stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    };
+    let context = |text: &str| text.lines().map(|l| format!(" {l}")).collect::<Vec<_>>();
+    let content = std::fs::read_to_string(path).unwrap_or_default();
+    if run(&["rev-parse", "--is-inside-work-tree"], false).is_none() {
+        return GitDiff { lines: context(&content), header: None };
+    }
+    // Tracked and changed: the whole file comes back as one hunk, its header
+    // (`diff --git`, `--- a/`, `+++ b/`) left off; what matters are the lines.
+    if let Some(out) = run(&["diff", "--no-color", "-U100000", "HEAD"], true) {
+        let diff = String::from_utf8_lossy(&out);
+        let lines: Vec<String> = diff.lines().skip_while(|l| !l.starts_with("@@")).map(str::to_string).collect();
+        if !lines.is_empty() {
+            return GitDiff { lines, header: Some("NOT YET COMMITTED") };
+        }
+    }
+    if run(&["ls-files", "--error-unmatch"], true).is_some() {
+        return GitDiff { lines: context(&content), header: None };
+    }
+    GitDiff { lines: content.lines().map(|l| format!("+{l}")).collect(), header: Some("NOT YET COMMITTED") }
+}
+
 /// A path as a person would write it: `~/notes/todo.md`.
 pub fn short(path: &Path) -> String {
     match path.strip_prefix(crate::util::home()) {
@@ -543,5 +590,54 @@ mod tests {
         assert!(found.contains(&root.join("src/main.rs")) && !found.iter().any(|p| p.starts_with(root.join("target")) || p.starts_with(root.join(".git"))), "{found:?}");
         assert!(changed_on_disk(&root, SystemTime::now() + std::time::Duration::from_secs(60)).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git should run");
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn the_whole_file_is_shown_as_a_diff_against_git() {
+        let root = std::env::temp_dir().join(format!("narsil-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "init"]);
+        let file = root.join("src.rs");
+        std::fs::write(&file, "let a = 1;\nlet b = 2;\n").unwrap();
+
+        // Not yet tracked: the whole file was added.
+        let d = against_git(&file);
+        assert_eq!(d.header, Some("NOT YET COMMITTED"));
+        assert_eq!(d.lines, vec!["+let a = 1;", "+let b = 2;"]);
+
+        // Tracked, then changed: the diff shows what went and what came.
+        git(&root, &["add", "src.rs"]);
+        git(&root, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "-m", "add"]);
+        std::fs::write(&file, "let a = 2;\nlet b = 2;\nlet c = 3;\n").unwrap();
+        let d = against_git(&file);
+        assert_eq!(d.header, Some("NOT YET COMMITTED"));
+        assert!(d.lines.iter().any(|l| l == "-let a = 1;"), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == "+let a = 2;"), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == " let b = 2;"), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == "+let c = 3;"), "{:?}", d.lines);
+
+        // Back to what HEAD has: unchanged, read as context, no header.
+        std::fs::write(&file, "let a = 1;\nlet b = 2;\n").unwrap();
+        let d = against_git(&file);
+        assert_eq!(d.header, None);
+        assert_eq!(d.lines, vec![" let a = 1;", " let b = 2;"]);
+
+        // Outside any repository: the content, plain.
+        let plain = std::env::temp_dir().join(format!("narsil-nogit-{}.rs", std::process::id()));
+        std::fs::write(&plain, "x\n").unwrap();
+        let d = against_git(&plain);
+        assert_eq!(d.header, None);
+        assert_eq!(d.lines, vec![" x"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(&plain);
     }
 }
