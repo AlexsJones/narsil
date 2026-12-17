@@ -498,10 +498,25 @@ struct App {
     want_restart: bool,
     /// The number of this tab's connection to the daemon.
     conn_id: u64,
-    /// The file whose history is open in a window, and where in the conversation it was last touched.
-    file_view: Option<Option<i64>>,
+    /// The file open in a window, if one is.
+    file_view: Option<FileView>,
+    /// A `g` was just pressed in a text window: another `g` means go to the top.
+    text_gg: bool,
+    /// How many lines of a text window the last frame could show: the most the
+    /// view can scroll is `lines - text_body`, so the bottom is always full.
+    text_body: usize,
     /// Its run ended while another tab was in front.
     unseen: bool,
+}
+
+/// A window open on one file: its history in this session, then the file itself against git.
+#[derive(Clone, Copy)]
+struct FileView {
+    /// Where in the conversation it was last touched.
+    anchor: Option<i64>,
+    /// The line of the window the file itself starts on. From there the first character of a
+    /// line says what became of it, and the rest is the file's own.
+    starts: usize,
 }
 
 /// What a tab's background work reports back, tagged with the tab it belongs to.
@@ -1322,6 +1337,8 @@ impl App {
             want_restart: false,
             conn_id: 0,
             file_view: None,
+            text_gg: false,
+            text_body: 0,
             unseen: false,
         };
         app.check_vault();
@@ -3109,7 +3126,7 @@ impl App {
         };
         self.logs = None;
         self.file_view = None;
-        self.overlay = Overlay::Text { title: files::short(&path), lines: text.lines().map(crate::secrets::kept).collect(), scroll: 0 };
+        self.overlay = Overlay::Text { title: files::short(&path), lines: crate::secrets::kept(&text).lines().map(str::to_string).collect(), scroll: 0 };
         self.dirty = true;
     }
 
@@ -3138,31 +3155,19 @@ impl App {
                 _ => "narsil has not read or written this file in this session.".to_string(),
             });
         }
-        // What stands changed against git, which also shows what a command did to it.
-        let dir = row.path.parent().unwrap_or(std::path::Path::new("."));
-        let git = |args: &[&str]| {
-            std::process::Command::new("git").arg("-C").arg(dir).args(args).arg("--").arg(&row.path).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success())
-        };
-        if let Some(out) = git(&["diff", "--no-color", "HEAD"]) {
-            let diff = String::from_utf8_lossy(&out.stdout);
-            let body: Vec<&str> = diff.lines().skip_while(|l| !l.starts_with("@@")).collect();
-            if !body.is_empty() {
-                lines.push(String::new());
-                lines.push("NOT YET COMMITTED".to_string());
-                lines.extend(body.iter().take(160).map(|l| l.to_string()));
-                if body.len() > 160 {
-                    lines.push(format!("… {} more lines", body.len() - 160));
-                }
-            } else if git(&["ls-files", "--error-unmatch"]).is_none() && row.path.is_file() {
-                lines.push(String::new());
-                lines.push("NOT YET COMMITTED".to_string());
-                lines.push("A new file, not in git yet.".to_string());
-            }
+        // What is on screen can be seen over a shoulder: credentials are masked here too.
+        let mut lines: Vec<String> = lines.iter().map(|l| crate::secrets::kept(l)).collect();
+        // The whole file, with what stands changed against git marked + and -,
+        // so a change a shell command made shows up too.
+        let diff = files::against_git(&row.path);
+        if diff != files::GitDiff::default() {
+            lines.push(String::new());
+            lines.extend(diff.header.map(str::to_string));
+            lines.extend(diff.note);
         }
         self.logs = None;
-        self.file_view = Some(row.anchor);
-        // What is on screen can be seen over a shoulder: credentials are masked here too.
-        let lines = lines.iter().map(|l| crate::secrets::kept(l)).collect();
+        self.file_view = Some(FileView { anchor: row.anchor, starts: lines.len() });
+        lines.extend(diff.lines);
         self.overlay = Overlay::Text { title: files::short(&row.path), lines, scroll: 0 };
         self.dirty = true;
     }
@@ -4663,7 +4668,14 @@ impl App {
     }
 
     fn scroll_by(&mut self, delta: i64) {
-        if let Overlay::Text { scroll, .. } | Overlay::Doctor { scroll, .. } = &mut self.overlay {
+        if let Overlay::Text { scroll, lines, .. } = &mut self.overlay {
+            // Not past the end, or it would take as much scrolling back before anything moved.
+            let bottom = lines.len().saturating_sub(self.text_body);
+            *scroll = ((*scroll).min(bottom) as i64 - delta).clamp(0, bottom as i64) as usize;
+            if let (true, Some(view)) = (delta > 0, &mut self.live_view) {
+                view.2 = false;
+            }
+        } else if let Overlay::Doctor { scroll, .. } = &mut self.overlay {
             *scroll = (*scroll as i64 - delta).max(0) as usize;
         } else if let Overlay::K8s(view) = &mut self.overlay {
             view.wheel(delta);
@@ -4865,6 +4877,9 @@ impl App {
 
     async fn overlay_key(&mut self, key: KeyEvent) {
         let code = key.code;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Only the very next key can be the second g of gg.
+        let after_g = std::mem::take(&mut self.text_gg);
         if let Overlay::Config(view) = &mut self.overlay {
             // Letters are text while a setting is typed, so this window has its own keys.
             match view.key(key) {
@@ -5117,8 +5132,9 @@ impl App {
             self.dirty = true;
             return;
         }
-        let ctrl_c = code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.showing_logs() && !ctrl_c && self.log_key(code) {
+        let ctrl_c = code == KeyCode::Char('c') && ctrl;
+        // The log's own keys are plain letters: ctrl+f is a page down there as anywhere.
+        if self.showing_logs() && !ctrl && self.log_key(code) {
             return;
         }
         let close = matches!(code, KeyCode::Esc | KeyCode::Char('q')) || ctrl_c;
@@ -5144,7 +5160,7 @@ impl App {
         }
         // From a file's history, enter goes to where it was last touched in the conversation.
         if code == KeyCode::Enter && matches!(self.overlay, Overlay::Text { .. }) {
-            if let Some(Some(anchor)) = self.file_view.take() {
+            if let Some(anchor) = self.file_view.take().and_then(|v| v.anchor) {
                 self.overlay = Overlay::None;
                 self.files_focus = false;
                 self.jump = Some(anchor);
@@ -5193,20 +5209,40 @@ impl App {
                 KeyCode::Char('n') => new_goal = true,
                 _ => {}
             },
-            Overlay::Text { scroll, lines, .. } => match code {
-                KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp if self.live_view.is_some_and(|v| v.2) => {
-                    // Stop following the end, and move from where the view actually is.
-                    self.live_view = self.live_view.map(|(cmd, at, _)| (cmd, at, false));
-                    let step = if code == KeyCode::PageUp { page } else { 1 };
-                    *scroll = lines.len().saturating_sub(page + 2).saturating_sub(step);
+            Overlay::Text { scroll, lines, .. } => {
+                // vim: gg the top, G the bottom, ctrl+d/u half pages, ctrl+f/b full pages.
+                let g = code == KeyCode::Char('g') && !ctrl;
+                let gg = g && after_g;
+                self.text_gg = g && !gg;
+                let half = (page / 2).max(1);
+                let bottom = lines.len().saturating_sub(self.text_body);
+                let goes = gg
+                    || matches!(code, KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp | KeyCode::Char('G'))
+                    || ctrl && matches!(code, KeyCode::Char('d' | 'u' | 'f' | 'b'));
+                if let (true, Some(view)) = (goes, &mut self.live_view) {
+                    // Stop following the end before moving by hand.
+                    view.2 = false;
                 }
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(lines.len().saturating_sub(1)),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(page),
-                KeyCode::PageDown | KeyCode::Char(' ') => *scroll = (*scroll + page).min(lines.len().saturating_sub(1)),
-                KeyCode::Enter => self.overlay = Overlay::None,
-                _ => {}
-            },
+                // From where the view actually is: one that follows its end is set past it.
+                let at = (*scroll).min(bottom);
+                *scroll = match code {
+                    _ if gg => 0,
+                    KeyCode::Char('G') => bottom,
+                    KeyCode::Char('d') if ctrl => at + half,
+                    KeyCode::Char('u') if ctrl => at.saturating_sub(half),
+                    KeyCode::Char('f') if ctrl => at + page,
+                    KeyCode::Char('b') if ctrl => at.saturating_sub(page),
+                    KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => at + 1,
+                    KeyCode::PageUp => at.saturating_sub(page),
+                    KeyCode::PageDown | KeyCode::Char(' ') => at + page,
+                    _ => at,
+                }
+                .min(bottom);
+                if code == KeyCode::Enter {
+                    self.overlay = Overlay::None;
+                }
+            }
             Overlay::Budget { goal, sel } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(BUDGETS.len() - 1),
@@ -6860,27 +6896,36 @@ impl App {
                 Some((*sel).min(data.all.len().saturating_sub(1))),
                 "enter show its models · esc close · add one with `narsil setup`",
             ),
-            Overlay::Text { title, lines, .. } if self.logs.is_some() => (
+            // The lines of a text window are as many as a file has: they stay where they are.
+            Overlay::Text { title, .. } if self.logs.is_some() => (
                 title.clone(),
-                lines.clone(),
+                Vec::new(),
                 None,
                 "e errors · w warnings · i info · a all · s this session/all · / find · c clear · l wrap · f follow · esc",
             ),
-            Overlay::Text { title, lines, .. } if matches!(self.file_view, Some(Some(_))) => {
-                (title.clone(), lines.clone(), None, "↑↓ scroll · enter go to it in the conversation · esc close")
+            Overlay::Text { title, .. } if self.file_view.is_some_and(|v| v.anchor.is_some()) => {
+                (title.clone(), Vec::new(), None, "↑↓/jk · gg/G · ctrl+d/u · enter go to it · esc close")
             }
-            Overlay::Text { title, lines, .. } => (title.clone(), lines.clone(), None, "↑↓ scroll · esc close"),
+            Overlay::Text { title, .. } => (title.clone(), Vec::new(), None, "↑↓/jk · gg/G · ctrl+d/u · esc close"),
+        };
+        let lines: &[String] = match &self.overlay {
+            Overlay::Text { lines, .. } => lines,
+            _ => &lines,
         };
         let logs = self.showing_logs();
-        let file = self.file_view.is_some() && matches!(self.overlay, Overlay::Text { .. });
+        let file = self.file_view.filter(|_| matches!(self.overlay, Overlay::Text { .. }));
         // Log lines are long: the log gets the width of the window.
         let widest = if logs { 400 } else { 110 };
         let w = area.width.saturating_sub(6).clamp(20, widest).min(area.width);
         // Room around the text: a line clear above and below it, where the window is not the log.
         let pad = if logs { 0 } else { 1 };
-        let h = (lines.len() as u16 + 2 + 2 * pad).min(area.height.saturating_sub(4)).max(5).min(area.height);
+        // Cut to the screen first: a file can have more lines than a height can count.
+        let h = (lines.len().min(area.height as usize) as u16).saturating_add(2 + 2 * pad).min(area.height.saturating_sub(4)).max(5).min(area.height);
         let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
         let body = h.saturating_sub(2 + 2 * pad) as usize;
+        if matches!(self.overlay, Overlay::Text { .. }) {
+            self.text_body = body;
+        }
         let below = match &self.overlay {
             Overlay::Text { scroll, .. } => lines.len().saturating_sub((*scroll).min(lines.len().saturating_sub(body)) + body),
             _ => 0,
@@ -6908,11 +6953,11 @@ impl App {
             .map(|(i, l)| {
                 // Clip without trimming: indentation is part of the layout here.
                 let room = inner.width.saturating_sub(2) as usize;
-                let text: String = if l.chars().count() > room {
-                    format!("{}…", l.chars().take(room.saturating_sub(1)).collect::<String>())
-                } else {
-                    l.clone()
-                };
+                // A tab would not be drawn at all.
+                let mut text = l.replace('\t', "    ");
+                if text.chars().count() > room {
+                    text = format!("{}…", text.chars().take(room.saturating_sub(1)).collect::<String>());
+                }
                 if Some(i) == sel {
                     Line::styled(format!(" {text:<w$}", w = inner.width.saturating_sub(1) as usize), Style::new().bg(Color::LightBlue).fg(Color::Black))
                 } else if logs {
@@ -6928,13 +6973,15 @@ impl App {
                     let mut spans = vec![Span::raw(" ")];
                     spans.extend(parts.into_iter().map(|(part, piece)| Span::styled(piece, log_style(part))));
                     Line::from(spans)
-                } else if file {
+                } else if let Some(view) = file {
                     // What was put in and taken out, as a diff is read; each step and heading stands out.
-                    let style = match l.trim_start().chars().next() {
+                    // In the file itself only the first column says so: a list's own `-` took nothing out.
+                    let mark = if i < view.starts { l.trim_start() } else { l.as_str() };
+                    let style = match mark.chars().next() {
                         Some('+') => Style::new().fg(Color::Green),
                         Some('-') => Style::new().fg(Color::Red),
                         Some('@') => Style::new().fg(Color::Cyan),
-                        _ if l.starts_with(|c: char| c.is_ascii_digit()) || l == "NOT YET COMMITTED" => Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
+                        _ if l.starts_with(|c: char| c.is_ascii_digit()) || l == files::UNCOMMITTED => Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
                         _ => Style::new(),
                     };
                     Line::styled(format!(" {text}"), style)
@@ -8177,5 +8224,163 @@ mod tests {
         assert_eq!(side_widths(70, true, true, false), (0, 24));
         assert_eq!(side_widths(50, true, true, true), (0, 0));
         assert_eq!(side_widths(50, false, true, false), (0, 0));
+    }
+
+    #[test]
+    fn vim_keys_scroll_a_file_view() {
+        let scroll = |a: &App| match &a.overlay {
+            Overlay::Text { scroll, .. } => *scroll,
+            _ => panic!("expected a text overlay"),
+        };
+        let open = |n: usize| {
+            let mut app = app(vec![], vec![]);
+            app.overlay = Overlay::Text { title: "a.rs".into(), lines: (0..n).map(|i| format!("line {i}")).collect(), scroll: 50 };
+            app.view_h = 24; // page 20, half-page 10
+            app.text_body = 20; // the window shows 20 lines at once
+            app
+        };
+        let key = |code: KeyCode, mods: KeyModifiers| KeyEvent::new(code, mods);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = open(100);
+        let bottom = 100usize.saturating_sub(20); // first line of the last screenful
+
+        rt.block_on(app.overlay_key(key(KeyCode::Char('g'), KeyModifiers::NONE)));
+        rt.block_on(app.overlay_key(key(KeyCode::Char('g'), KeyModifiers::NONE)));
+        assert_eq!(scroll(&app), 0, "gg goes to the top");
+
+        rt.block_on(app.overlay_key(key(KeyCode::Char('G'), KeyModifiers::NONE)));
+        assert_eq!(scroll(&app), bottom, "G goes to the bottom");
+
+        rt.block_on(app.overlay_key(key(KeyCode::Up, KeyModifiers::NONE)));
+        assert_eq!(scroll(&app), bottom - 1, "up from the bottom moves at once, no dead zone");
+
+        rt.block_on(app.overlay_key(key(KeyCode::Char('G'), KeyModifiers::NONE)));
+        rt.block_on(app.overlay_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL)));
+        assert_eq!(scroll(&app), bottom, "ctrl+d at the bottom stays put");
+
+        rt.block_on(app.overlay_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        assert_eq!(scroll(&app), bottom - 10, "ctrl+u scrolls up half a page");
+
+        rt.block_on(app.overlay_key(key(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+        assert_eq!(scroll(&app), bottom, "ctrl+f scrolls down a page, clamped at the bottom");
+
+        rt.block_on(app.overlay_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+        assert_eq!(scroll(&app), bottom - 20, "ctrl+b scrolls up a page");
+
+        // A lone g that is not followed by another g just scrolls normally.
+        let mut lone = open(100);
+        rt.block_on(lone.overlay_key(key(KeyCode::Char('g'), KeyModifiers::NONE)));
+        rt.block_on(lone.overlay_key(key(KeyCode::Char('j'), KeyModifiers::NONE)));
+        assert_eq!(scroll(&lone), 51, "g then j is a normal j, not a jump");
+    }
+
+    /// A window of text as it is drawn on a screen this size.
+    fn drawn(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        term.draw(|f| app.draw_overlay(f, f.area())).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn rows_of(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+        (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect()).collect()
+    }
+
+    fn text_window(lines: usize, scroll: usize) -> App {
+        let mut app = app(vec![], vec![]);
+        app.view_h = 40;
+        app.overlay = Overlay::Text { title: "a".into(), lines: (0..lines).map(|i| format!("line {i}.")).collect(), scroll };
+        app
+    }
+
+    #[test]
+    fn a_file_is_drawn_as_it_is_written() {
+        let dir = std::env::temp_dir().join(format!("narsil-drawn-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap().success());
+        let path = dir.join("list.md");
+        std::fs::write(&path, "- kept\n@kept\n\tindented\nold\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "-m", "first"]);
+        std::fs::write(&path, "- kept\n@kept\n\tindented\nnew\n").unwrap();
+
+        let mut app = app(vec![], vec![]);
+        app.open_file(&files::Row { path, name: "list.md".into(), depth: 0, dir: false, open: false, mark: files::Mark::None, anchor: None, elsewhere: false });
+        let buffer = drawn(&mut app, 80, 24);
+        let rows = rows_of(&buffer);
+        let colour = |text: &str| {
+            let y = rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("{text:?} is not in {rows:#?}"));
+            let x = rows[y].chars().position(|c| c == text.chars().next().unwrap()).unwrap();
+            buffer[(x as u16, y as u16)].fg
+        };
+        // A list's own dash took nothing out, and a decorator heads no hunk.
+        assert_eq!((colour("- kept"), colour("@kept")), (Color::Reset, Color::Reset));
+        assert_eq!((colour("-old"), colour("+new"), colour("@@ ")), (Color::Red, Color::Green, Color::Cyan));
+        assert!(rows.iter().any(|r| r.contains("     indented")), "a tab is drawn as room: {rows:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_holds_more_lines_than_a_height_can_count() {
+        for lines in [65_530, 65_533, 65_540] {
+            let rows = rows_of(&drawn(&mut text_window(lines, 0), 100, 40));
+            assert_eq!(rows.iter().filter(|r| r.contains("line ")).count(), 32, "{lines} lines fill the window");
+        }
+    }
+
+    #[test]
+    fn a_window_moves_from_where_it_is_seen_to_be() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let top = |app: &mut App| {
+            let rows = rows_of(&drawn(app, 100, 44));
+            let first = rows.iter().find_map(|r| r.split_once("line ")).expect("a line in the window").1;
+            first.split('.').next().unwrap().parse::<usize>().unwrap()
+        };
+        let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+        // One that follows its end is set past it; the first press moves it all the same.
+        for (key, moved) in [(ctrl('u'), 18), (ctrl('b'), 36), (plain(KeyCode::PageUp), 36), (plain(KeyCode::Up), 1)] {
+            let mut app = text_window(500, 500);
+            app.live_view = Some(("/stats", Instant::now(), true));
+            assert_eq!(top(&mut app), 464);
+            rt.block_on(app.overlay_key(key));
+            assert_eq!(top(&mut app), 464 - moved, "{key:?}");
+            assert!(app.live_view.is_some_and(|v| !v.2), "and it follows no more");
+        }
+        // The wheel stops at the end, and stops the following too.
+        let mut app = text_window(100, 0);
+        for _ in 0..60 {
+            top(&mut app);
+            app.scroll_by(-3);
+        }
+        assert_eq!(top(&mut app), 64);
+        app.scroll_by(1);
+        assert_eq!(top(&mut app), 63, "one step back moves at once");
+        rt.block_on(app.overlay_key(plain(KeyCode::Char('k'))));
+        assert_eq!(top(&mut app), 62);
+        app.live_view = Some(("/stats", Instant::now(), true));
+        app.scroll_by(3);
+        assert_eq!((top(&mut app), app.live_view.map(|v| v.2)), (59, Some(false)));
+    }
+
+    #[test]
+    fn the_log_pages_down_on_ctrl_f_and_follows_on_f() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = text_window(500, 0);
+        app.logs = Some(LogView { min: 0, mine: false, find: String::new(), typing: false, wrap: false });
+        app.live_view = Some(("/logs", Instant::now(), false));
+        drawn(&mut app, 100, 44);
+        let press = |app: &mut App, c: char, mods: KeyModifiers| {
+            rt.block_on(app.overlay_key(KeyEvent::new(KeyCode::Char(c), mods)));
+            let Overlay::Text { scroll, .. } = &app.overlay else { panic!("the log is still open") };
+            (*scroll, app.live_view.is_some_and(|v| v.2))
+        };
+        assert_eq!(press(&mut app, 'f', KeyModifiers::CONTROL), (36, false), "a page down, the log left as it was");
+        // A g, something else, and a g is not gg.
+        press(&mut app, 'g', KeyModifiers::NONE);
+        press(&mut app, 'j', KeyModifiers::NONE);
+        assert_eq!(press(&mut app, 'g', KeyModifiers::NONE).0, 37);
+        assert_eq!(press(&mut app, 'g', KeyModifiers::NONE).0, 0);
+        assert!(press(&mut app, 'f', KeyModifiers::NONE).1, "f alone goes back to following");
     }
 }

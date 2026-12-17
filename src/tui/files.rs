@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -308,6 +309,8 @@ pub fn history(ops: &[Op]) -> Vec<String> {
     const SHOWN: usize = 10;
     let mut out = Vec::new();
     let part = |out: &mut Vec<String>, sign: char, text: &str| {
+        // Masked whole: a private key is only known by its first line.
+        let text = crate::secrets::kept(text);
         let lines: Vec<&str> = text.lines().collect();
         for line in lines.iter().take(SHOWN) {
             out.push(format!("  {sign} {line}"));
@@ -355,6 +358,152 @@ pub fn history(ops: &[Op]) -> Vec<String> {
         }
     }
     out
+}
+
+/// The most of a file that is read to be shown, and the most lines of it. Past this it is a
+/// log or a dump, and getting it ready would hold up the screen.
+const MOST_BYTES: u64 = 2 * 1024 * 1024;
+const MOST_LINES: usize = 50_000;
+
+/// What stands over the lines when the file is not as the last commit has it.
+pub const UNCOMMITTED: &str = "NOT YET COMMITTED";
+
+/// The whole of one file against git, read as a diff: every line of the file
+/// is there, `+` for what was added and `-` for what was taken out since the
+/// last commit, the rest as context. What a shell command did shows up here
+/// too, because git sees the tree, not the tools.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GitDiff {
+    /// Credentials in them are masked.
+    pub lines: Vec<String>,
+    /// `UNCOMMITTED` when there is a change to name; none when the file is just being read or
+    /// is outside any repository.
+    pub header: Option<&'static str>,
+    /// What the lines cannot say: that the file is binary, or empty, or too large to show whole.
+    pub note: Option<String>,
+}
+
+/// A file as it is on disk now, as much of it as is shown.
+#[derive(Default)]
+struct OnDisk {
+    text: String,
+    there: bool,
+    size: u64,
+    /// There is more of it than was read.
+    cut: bool,
+    binary: bool,
+    unreadable: Option<String>,
+}
+
+impl OnDisk {
+    fn read(path: &Path) -> OnDisk {
+        use std::io::Read;
+        // Only a plain file is opened: a pipe would be waited on for ever.
+        let Some(meta) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else { return OnDisk::default() };
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(path).and_then(|f| f.take(MOST_BYTES).read_to_end(&mut bytes));
+        let cut = meta.len() > MOST_BYTES;
+        if cut {
+            // What was cut off in the middle of a line goes with the rest.
+            bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(bytes.len(), |at| at + 1));
+        }
+        let binary = crate::tools::fs::looks_binary(&bytes);
+        OnDisk {
+            text: if binary { String::new() } else { String::from_utf8_lossy(&bytes).into_owned() },
+            there: true,
+            size: meta.len(),
+            cut,
+            binary,
+            unreadable: read.err().map(|e| e.to_string()),
+        }
+    }
+
+    /// Its lines, each behind `sign`, and what to say of it beside them.
+    fn shown(&self, sign: char, header: Option<&'static str>) -> GitDiff {
+        let note = match &self.unreadable {
+            Some(why) => Some(format!("It could not be read: {why}.")),
+            None if self.binary => Some(format!("A binary file, {}.", size(self.size))),
+            None if self.cut => Some(format!("A large file, {}: only the start of it is shown.", size(self.size))),
+            None if self.there && self.size == 0 => Some("An empty file.".to_string()),
+            None => None,
+        };
+        // Masked before it is cut into lines: a private key runs over many of them, and only
+        // the first of those looks like one.
+        let lines = crate::secrets::kept(&self.text).lines().map(|l| format!("{sign}{l}")).collect();
+        GitDiff { lines: at_most(lines), header, note }
+    }
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} bytes"),
+        1024..1_048_576 => format!("{:.1} kB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+fn at_most(mut lines: Vec<String>) -> Vec<String> {
+    if lines.len() > MOST_LINES {
+        let more = lines.len() - MOST_LINES;
+        lines.truncate(MOST_LINES);
+        lines.push(format!("… {more} more lines"));
+    }
+    lines
+}
+
+/// Diff one file against `git` HEAD, in whatever repository it sits in. A
+/// file git does not track is shown as all-added; a file outside any
+/// repository, or one that is unchanged, is shown as context so it can still
+/// be read.
+pub fn against_git(path: &Path) -> GitDiff {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let run = |args: &[&str], with_path: bool| -> Option<Vec<u8>> {
+        let mut cmd = Command::new("git");
+        // The path is a name, not a pattern: `[id].tsx` is not also `i.tsx`.
+        cmd.arg("--literal-pathspecs").arg("-C").arg(dir).args(args);
+        if with_path {
+            cmd.arg("--").arg(path);
+        }
+        cmd.stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    };
+    let now = OnDisk::read(path);
+    if run(&["rev-parse", "--is-inside-work-tree"], false).is_none() {
+        return now.shown(' ', None);
+    }
+    // As much context as the file has lines, so that all of it comes back as one hunk; of a file
+    // too large for that, only what is around each change. Read as git itself writes a diff,
+    // whatever tool the user has set to draw them.
+    let context = if now.cut { 3 } else { now.text.lines().count() + 1 };
+    match run(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", &format!("-U{context}"), "HEAD"], true) {
+        Some(out) if !out.is_empty() => changed(&String::from_utf8_lossy(&out), &now),
+        // Nothing changed in a file git has.
+        Some(_) if run(&["ls-files", "--error-unmatch"], true).is_some() => now.shown(' ', None),
+        // There is a last commit, but git has nothing to say against it.
+        None if run(&["rev-parse", "--verify", "-q", "HEAD"], false).is_some() => now.shown(' ', None),
+        // Not in git yet, or nothing is: the repository has no commits.
+        _ if now.there => now.shown('+', Some(UNCOMMITTED)),
+        _ => GitDiff::default(),
+    }
+}
+
+/// What `git diff` said of a file that is not as the last commit has it.
+fn changed(diff: &str, now: &OnDisk) -> GitDiff {
+    let header = Some(UNCOMMITTED);
+    // What comes before the first hunk (`diff --git`, `--- a/`, `+++ b/`) is left off.
+    if let Some(at) = diff.find("\n@@") {
+        let lines = crate::secrets::kept(&diff[at + 1..]).lines().map(str::to_string).collect();
+        let note = now.cut.then(|| format!("A large file, {}: only what changed in it is shown.", size(now.size)));
+        return GitDiff { lines: at_most(lines), header, note };
+    }
+    let says = |what: &str| diff.lines().any(|l| l.starts_with(what));
+    if says("deleted file mode") {
+        return GitDiff { header, note: Some("The file was deleted.".to_string()), ..Default::default() };
+    }
+    let mut same = now.shown(' ', header);
+    if says("old mode") && !says("Binary files") {
+        same.note = Some("Only its permissions changed.".to_string());
+    }
+    same
 }
 
 /// A path as a person would write it: `~/notes/todo.md`.
@@ -542,6 +691,158 @@ mod tests {
         let found = changed_on_disk(&root, SystemTime::now() - std::time::Duration::from_secs(60));
         assert!(found.contains(&root.join("src/main.rs")) && !found.iter().any(|p| p.starts_with(root.join("target")) || p.starts_with(root.join(".git"))), "{found:?}");
         assert!(changed_on_disk(&root, SystemTime::now() + std::time::Duration::from_secs(60)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git should run");
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn the_whole_file_is_shown_as_a_diff_against_git() {
+        let root = std::env::temp_dir().join(format!("narsil-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "init"]);
+        let file = root.join("src.rs");
+        std::fs::write(&file, "let a = 1;\nlet b = 2;\n").unwrap();
+
+        // Not yet tracked: the whole file was added.
+        let d = against_git(&file);
+        assert_eq!(d.header, Some("NOT YET COMMITTED"));
+        assert_eq!(d.lines, vec!["+let a = 1;", "+let b = 2;"]);
+
+        // Tracked, then changed: the diff shows what went and what came.
+        git(&root, &["add", "src.rs"]);
+        git(&root, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "-m", "add"]);
+        std::fs::write(&file, "let a = 2;\nlet b = 2;\nlet c = 3;\n").unwrap();
+        let d = against_git(&file);
+        assert_eq!(d.header, Some("NOT YET COMMITTED"));
+        assert!(d.lines.iter().any(|l| l == "-let a = 1;"), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == "+let a = 2;"), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == " let b = 2;"), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == "+let c = 3;"), "{:?}", d.lines);
+
+        // Back to what HEAD has: unchanged, read as context, no header.
+        std::fs::write(&file, "let a = 1;\nlet b = 2;\n").unwrap();
+        let d = against_git(&file);
+        assert_eq!(d.header, None);
+        assert_eq!(d.lines, vec![" let a = 1;", " let b = 2;"]);
+
+        // Outside any repository: the content, plain.
+        let plain = std::env::temp_dir().join(format!("narsil-nogit-{}.rs", std::process::id()));
+        std::fs::write(&plain, "x\n").unwrap();
+        let d = against_git(&plain);
+        assert_eq!(d.header, None);
+        assert_eq!(d.lines, vec![" x"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(&plain);
+    }
+
+    /// A repository of its own for one test, with the commit the rest is measured against.
+    fn repository(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("narsil-git-{name}-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        for (file, text) in files {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        if !files.is_empty() {
+            git(&root, &["add", "-A"]);
+            git(&root, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "-m", "first"]);
+        }
+        root
+    }
+
+    #[test]
+    fn a_private_key_is_masked_whole() {
+        let key = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0IG9uZQ\nc2VjcmV0IHR3bw\n-----END PRIVATE KEY-----\n";
+        let root = repository("key", &[("kept.pem", key), ("turned.pem", key)]);
+        std::fs::write(root.join("new.pem"), key).unwrap();
+        std::fs::write(root.join("turned.pem"), key.replace("IHR3bw", "IDIgbm93")).unwrap();
+        for file in ["kept.pem", "new.pem", "turned.pem"] {
+            let d = against_git(&root.join(file));
+            assert!(d.lines.iter().any(|l| l.contains("[masked by narsil: a private key]")), "{file}: {:?}", d.lines);
+            assert!(!d.lines.iter().any(|l| l.contains("c2Vjc")), "{file}: {:?}", d.lines);
+        }
+        // Nor is it in what narsil is shown to have written.
+        let wrote = Op { name: "write_file".into(), input: json!({ "content": key }), status: "done".into(), is_error: false, result: "Created".into(), at: 0, agent: String::new() };
+        let lines = history(&[wrote]);
+        assert!(lines.iter().any(|l| l.contains("[masked by narsil")) && !lines.iter().any(|l| l.contains("c2Vjc")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_is_asked_about_this_file_and_answers_as_git() {
+        let root = repository("asked", &[("[i].tsx", "bracket\n"), ("i.tsx", "plain\n")]);
+        std::fs::write(root.join("i.tsx"), "changed\n").unwrap();
+        // The name is not a pattern that another file answers to.
+        assert_eq!(against_git(&root.join("[i].tsx")), GitDiff { lines: vec![" bracket".into()], ..Default::default() });
+        // A tool the user has set to draw diffs is not what is read here.
+        git(&root, &["config", "diff.external", "echo side by side"]);
+        let d = against_git(&root.join("i.tsx"));
+        assert_eq!(d.header, Some(UNCOMMITTED));
+        assert_eq!(d.lines[1..], ["-plain", "+changed"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_the_lines_cannot_say_is_said_beside_them() {
+        // Staged, in a repository with no commits: nothing in it is committed.
+        let root = repository("none", &[]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&root, &["add", "a.rs"]);
+        assert_eq!(against_git(&root.join("a.rs")), GitDiff { lines: vec!["+fn a() {}".into()], header: Some(UNCOMMITTED), note: None });
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = repository("said", &[("run.sh", "true\n"), ("gone.rs", "fn gone() {}\n"), ("gone.txt", ""), ("latin.txt", "x\n")]);
+        std::fs::write(root.join("empty.py"), "").unwrap();
+        std::fs::write(root.join("logo.png"), [0x89, 0x50, 0xff, 0x00]).unwrap();
+        std::fs::write(root.join("latin.txt"), b"caf\xe9\n").unwrap();
+        std::fs::remove_file(root.join("gone.rs")).unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        let of = |file: &str| against_git(&root.join(file));
+        let noted = |note: &str| GitDiff { lines: vec![], header: Some(UNCOMMITTED), note: Some(note.into()) };
+        assert_eq!(of("empty.py"), noted("An empty file."));
+        assert_eq!(of("logo.png"), noted("A binary file, 4 bytes."));
+        assert_eq!(of("gone.txt"), noted("The file was deleted."));
+        assert_eq!(of("gone.rs").lines[1..], ["-fn gone() {}"]);
+        assert_eq!(of("latin.txt").lines[1..], ["-x", "+caf\u{fffd}"], "text that is not UTF-8 is still shown");
+        assert_eq!(of("never.rs"), GitDiff::default(), "a file that was never there");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(of("run.sh"), GitDiff { lines: vec![" true".into()], ..noted("Only its permissions changed.") });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_large_file_is_cut_and_says_so() {
+        // Long, but not large: every line of it comes back, however far it is from the change.
+        let long = |first: &str| format!("{first}\n{}", "x\n".repeat(40_000));
+        // Large: more than is read of any file.
+        let large = |first: &str| format!("{first}\n{}", format!("{}\n", "y".repeat(99)).repeat(30_000));
+        let root = repository("large", &[("long.txt", &long("one")), ("large.log", &large("one"))]);
+        std::fs::write(root.join("long.txt"), long("two")).unwrap();
+        assert_eq!(against_git(&root.join("long.txt")).lines.len(), 40_003, "the hunk's heading, both first lines, and the rest");
+
+        let d = against_git(&root.join("large.log"));
+        assert!(d.lines.len() < 30_000 && d.lines.last().unwrap().len() == 100, "cut at the end of a line: {}", d.lines.len());
+        assert_eq!(d.note.as_deref(), Some("A large file, 2.9 MB: only the start of it is shown."));
+        std::fs::write(root.join("large.log"), large("two")).unwrap();
+        let d = against_git(&root.join("large.log"));
+        assert_eq!(d.note.as_deref(), Some("A large file, 2.9 MB: only what changed in it is shown."));
+        assert_eq!(d.lines[1..3], ["-one", "+two"]);
+
+        std::fs::write(root.join("many.txt"), "z\n".repeat(MOST_LINES + 7)).unwrap();
+        let d = against_git(&root.join("many.txt"));
+        assert_eq!((d.lines.len(), d.lines.last().unwrap().as_str()), (MOST_LINES + 1, "… 7 more lines"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
