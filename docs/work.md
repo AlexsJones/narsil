@@ -39,6 +39,9 @@ Every employer appears on /work with role, dates and one line on what I did.
   closes it with `work_done`, which requires a result and evidence. Taking an item hands over what
   it rests on: the results of the items it depended on. Work found along the way is filed as a
   follow-up instead of being done on the spot or forgotten.
+- An agent that takes an item and ends its turn with nothing run for it (it said it was starting, or
+  answered "in progress" to a question about it) is told once, before the turn ends, to do the work
+  now or to release the item. A turn in which it ran something for the item ends when it says so.
 - Something only you can settle is a **question** item. It waits for you while everything that does
   not depend on it carries on.
 - A subagent can be given a ready item: it takes it before it starts, so no two agents hold the same
