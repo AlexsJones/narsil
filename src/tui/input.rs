@@ -2,6 +2,16 @@
 
 use unicode_width::UnicodeWidthChar;
 
+/// A multi-line paste held beside the text, shown as one chip.
+struct HeldPaste {
+    /// A private-use character standing in for the paste inside `text`.
+    marker: char,
+    text: String,
+}
+
+/// A chip as drawn: visual row, column, width, and the marker it stands for.
+type ChipHit = (usize, usize, usize, char);
+
 pub struct InputBox {
     pub text: String,
     /// Byte offset of the cursor in `text`.
@@ -9,11 +19,76 @@ pub struct InputBox {
     history: Vec<String>,
     hist_pos: Option<usize>,
     draft: String,
+    /// Multi-line pastes, in the order they were made. A paste whose marker is
+    /// no longer in `text` or `draft` is dropped.
+    pastes: Vec<HeldPaste>,
 }
 
 impl InputBox {
     pub fn new(history: Vec<String>) -> Self {
-        InputBox { text: String::new(), cursor: 0, history, hist_pos: None, draft: String::new() }
+        InputBox { text: String::new(), cursor: 0, history, hist_pos: None, draft: String::new(), pastes: Vec::new() }
+    }
+
+    /// Put a paste in at the cursor. One line stays as text. More than one line
+    /// becomes a single chip, `[pasted N lines]`, so the input does not fill
+    /// with it. The whole paste is what `take` hands back.
+    pub fn insert_paste(&mut self, raw: &str) {
+        let s = raw.replace("\r\n", "\n").replace('\r', "\n");
+        if s.lines().count() >= 2
+            && let Some(marker) = self.fresh_marker()
+        {
+            self.pastes.push(HeldPaste { marker, text: s });
+            let mut buf = [0u8; 4];
+            self.insert(marker.encode_utf8(&mut buf));
+            return;
+        }
+        self.insert(&s);
+    }
+
+    fn fresh_marker(&self) -> Option<char> {
+        (0..32).find_map(|i| {
+            let c = char::from_u32(0xE000 + i)?;
+            (!self.text.contains(c) && !self.draft.contains(c) && self.pastes.iter().all(|p| p.marker != c)).then_some(c)
+        })
+    }
+
+    /// Drop pastes whose chip is gone from the text and from the history draft.
+    pub fn prune(&mut self) {
+        self.pastes.retain(|p| self.text.contains(p.marker) || self.draft.contains(p.marker));
+    }
+
+    pub fn has_paste(&self) -> bool {
+        self.pastes.iter().any(|p| self.text.contains(p.marker))
+    }
+
+    /// The paste a chip stands for, when that chip is still in the text.
+    pub fn paste_body(&self, marker: char) -> Option<&str> {
+        self.pastes.iter().find(|p| p.marker == marker && self.text.contains(marker)).map(|p| p.text.as_str())
+    }
+
+    /// The latest paste still shown, for a hover that is not on a particular chip.
+    pub fn last_marker(&self) -> Option<char> {
+        self.pastes.iter().rev().find(|p| self.text.contains(p.marker)).map(|p| p.marker)
+    }
+
+    /// The chip drawn at this visual cell, if the pointer is on one.
+    pub fn chip_at(&self, width: usize, row: usize, col: usize) -> Option<char> {
+        self.walk(width).2.into_iter().find(|c| c.0 == row && (c.1..c.1 + c.2).contains(&col)).map(|c| c.3)
+    }
+
+    fn expand(&self, text: &str) -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            match self.pastes.iter().find(|p| p.marker == c) {
+                Some(p) => out.push_str(&p.text),
+                None => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn label(n: usize) -> String {
+        if n == 1 { "[pasted 1 line]".to_string() } else { format!("[pasted {n} lines]") }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -108,16 +183,21 @@ impl InputBox {
         self.text.clear();
         self.cursor = 0;
         self.hist_pos = None;
+        self.draft.clear();
+        self.pastes.clear();
     }
 
     pub fn set(&mut self, text: String) {
         self.cursor = text.len();
         self.text = text;
+        self.prune();
     }
 
     /// Take the text for sending and remember it in history.
     pub fn take(&mut self) -> String {
-        let text = std::mem::take(&mut self.text);
+        let raw = std::mem::take(&mut self.text);
+        let text = self.expand(&raw);
+        self.pastes.clear();
         self.cursor = 0;
         self.hist_pos = None;
         if !text.trim().is_empty() && self.history.last() != Some(&text) {
@@ -184,11 +264,19 @@ impl InputBox {
     }
 
     /// Wrap for display. Returns the visual lines and the cursor's (row, column).
+    /// A paste chip is one unit: `[pasted N lines]`, not the pasted text.
     pub fn layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+        let (lines, cursor, _) = self.walk(width);
+        (lines, cursor)
+    }
+
+    /// Visual lines, the cursor, and each chip as (row, column, width, marker).
+    fn walk(&self, width: usize) -> (Vec<String>, (usize, usize), Vec<ChipHit>) {
         let width = width.max(4);
         let mut lines = vec![String::new()];
         let mut col = 0usize;
         let mut cursor = (0usize, 0usize);
+        let mut chips = Vec::new();
         for (i, c) in self.text.char_indices() {
             if i == self.cursor {
                 cursor = (lines.len() - 1, col);
@@ -198,21 +286,26 @@ impl InputBox {
                 col = 0;
                 continue;
             }
-            let w = c.width().unwrap_or(0);
-            if col + w > width {
+            let chip = self.pastes.iter().find(|p| p.marker == c).map(|p| Self::label(p.text.lines().count()));
+            let shown = chip.clone().unwrap_or_else(|| c.to_string());
+            let w = chip.as_ref().map(|s| s.chars().count()).unwrap_or_else(|| c.width().unwrap_or(0));
+            if col + w > width && col > 0 {
                 lines.push(String::new());
                 col = 0;
                 if i == self.cursor {
                     cursor = (lines.len() - 1, 0);
                 }
             }
-            lines.last_mut().expect("at least one line").push(c);
+            if chip.is_some() {
+                chips.push((lines.len() - 1, col, w, c));
+            }
+            lines.last_mut().expect("at least one line").push_str(&shown);
             col += w;
         }
         if self.cursor >= self.text.len() {
             cursor = (lines.len() - 1, col);
         }
-        (lines, cursor)
+        (lines, cursor, chips)
     }
 }
 
@@ -267,5 +360,50 @@ mod tests {
         b.up();
         let (_, cursor) = b.layout(5);
         assert_eq!(cursor, (0, 2), "up moves to the same column of the previous logical line");
+    }
+
+    #[test]
+    fn a_multiline_paste_is_a_chip_until_it_is_sent() {
+        let mut b = InputBox::new(vec![]);
+        let body = "alpha\nbeta is the secret line\ngamma";
+        b.insert_paste(body);
+        assert!(!b.text.contains("secret"), "the body stays out of the editor: {}", b.text);
+        assert!(b.has_paste());
+        let (lines, cursor) = b.layout(40);
+        assert_eq!(lines, vec!["[pasted 3 lines]"]);
+        assert_eq!(cursor, (0, "[pasted 3 lines]".chars().count()));
+        // One line, or a line with a trailing newline, stays text.
+        let mut one = InputBox::new(vec![]);
+        one.insert_paste("just one line");
+        assert_eq!(one.text, "just one line");
+        one.insert_paste("also one\n");
+        assert!(one.text.contains("also one") && !one.has_paste());
+        // Sending hands the whole paste back, and remembers that, not the chip.
+        assert_eq!(b.take(), body);
+        assert!(!b.has_paste());
+        b.up();
+        assert_eq!(b.text, body);
+    }
+
+    #[test]
+    fn backspace_removes_a_paste_chip_as_one_character() {
+        let mut b = InputBox::new(vec![]);
+        b.insert("hi ");
+        b.insert_paste("a\nb\nc");
+        b.backspace();
+        assert_eq!(b.text, "hi ");
+        assert!(!b.has_paste());
+    }
+
+    #[test]
+    fn history_walk_keeps_the_paste_behind_the_chip() {
+        let mut b = InputBox::new(vec!["old".into()]);
+        b.insert_paste("one\ntwo");
+        b.up();
+        assert_eq!(b.text, "old");
+        b.down();
+        let (lines, _) = b.layout(40);
+        assert_eq!(lines, vec!["[pasted 2 lines]"]);
+        assert_eq!(b.take(), "one\ntwo");
     }
 }

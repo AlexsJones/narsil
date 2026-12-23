@@ -37,6 +37,10 @@ alt+enter or ctrl+j is a new line; up and down walk through what you sent before
 ctrl+w, ctrl+u and ctrl+k edit the line as a shell does; ctrl+c clears the input, then interrupts,
 then quits; esc clears the input too, and interrupts only once it is empty.
 
+A paste of more than one line is shown as `[pasted N lines]` rather than filling the input. Hover
+that, or anywhere in the input, and a box shows the top of what was pasted. Enter still sends the
+whole paste. One line is typed in as it is.
+
 ### Changing the keys
 
 Add a `[keys]` section to `~/.config/narsil/config.toml` with the names from the table. Only what you

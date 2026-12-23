@@ -502,6 +502,12 @@ struct App {
     file_view: Option<Option<i64>>,
     /// Its run ended while another tab was in front.
     unseen: bool,
+    /// Where the input was last drawn, and how many of its visual lines are scrolled off the top.
+    input_at: Rect,
+    input_scroll: usize,
+    /// The last cell the pointer was in, and which paste chip that should preview.
+    mouse_at: Option<(u16, u16)>,
+    preview_marker: Option<char>,
 }
 
 /// What a tab's background work reports back, tagged with the tab it belongs to.
@@ -1209,6 +1215,53 @@ pub async fn run(paths: Paths, cfg: Config, opts: Opts) -> Result<()> {
     result
 }
 
+/// How many visual lines of the input are scrolled off the top, so the cursor stays in view.
+fn input_scroll(cursor_row: usize, input_h: u16) -> usize {
+    let room = input_h.saturating_sub(2) as usize;
+    cursor_row.saturating_sub(room.saturating_sub(1))
+}
+
+/// Cut a line to `max` characters, keeping the tail marked.
+fn clip_width(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+/// The input line, with each `[pasted N lines]` chip drawn as a box.
+fn chip_spans(text: &str) -> Vec<Span<'static>> {
+    let chip = Style::new().fg(Color::Black).bg(Color::Cyan);
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[pasted ") {
+        let after = &rest[start..];
+        let Some(end) = chip_len(after) else { break };
+        if start > 0 {
+            spans.push(Span::raw(rest[..start].to_string()));
+        }
+        spans.push(Span::styled(after[..end].to_string(), chip));
+        rest = &after[end..];
+    }
+    if !rest.is_empty() || spans.is_empty() {
+        spans.push(Span::raw(rest.to_string()));
+    }
+    spans
+}
+
+/// Byte length of a paste chip at the start of `s`, if that is what it is.
+fn chip_len(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("[pasted ")?;
+    let (num, tail) = rest.split_once(' ')?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let word = if num == "1" && tail.starts_with("line]") { "line]" } else if tail.starts_with("lines]") { "lines]" } else { return None };
+    Some("[pasted ".len() + num.len() + 1 + word.len())
+}
+
 impl App {
     fn new(paths: Paths, cfg: Config, store: Store, cwd: String, conn: Conn, bg_tx: mpsc::UnboundedSender<Bg>, keys: Arc<KeyMap>) -> App {
         let history = store.history_recent(500).unwrap_or_default();
@@ -1323,6 +1376,10 @@ impl App {
             conn_id: 0,
             file_view: None,
             unseen: false,
+            input_at: Rect::default(),
+            input_scroll: 0,
+            mouse_at: None,
+            preview_marker: None,
         };
         app.check_vault();
         // Work still unfinished in this directory shows at once, before any session is open.
@@ -4588,16 +4645,29 @@ impl App {
                     // Files dragged onto the terminal arrive as a paste of their paths.
                     match crate::attach::dropped(&text) {
                         Some(paths) => self.input.insert(&crate::attach::as_input(&paths)),
-                        None => self.input.insert(&text),
+                        None => {
+                            // A multi-line paste is a chip. The pointer may already be over the input.
+                            self.input.insert_paste(&text);
+                            if let Some((x, y)) = self.mouse_at {
+                                self.note_pointer(x, y);
+                            }
+                        }
                     }
                 }
             }
-            TermEvent::Mouse(m) => match m.kind {
-                MouseEventKind::ScrollUp => self.scroll_by(3),
-                MouseEventKind::ScrollDown => self.scroll_by(-3),
-                MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
-                _ => return,
-            },
+            TermEvent::Mouse(m) => {
+                self.mouse_at = Some((m.column, m.row));
+                match m.kind {
+                    MouseEventKind::ScrollUp => self.scroll_by(3),
+                    MouseEventKind::ScrollDown => self.scroll_by(-3),
+                    MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
+                    MouseEventKind::Moved => {
+                        self.note_pointer(m.column, m.row);
+                        return;
+                    }
+                    _ => return,
+                }
+            }
             TermEvent::Resize(..) => {}
             _ => return,
         }
@@ -5980,7 +6050,33 @@ impl App {
 
     // ---- drawing ----------------------------------------------------------
 
+    /// The paste chip to preview while the pointer is over the input, if any.
+    /// A cell on a chip previews that paste; anywhere else on the input, the latest one.
+    fn preview_at(&self, x: u16, y: u16) -> Option<char> {
+        if !self.cfg.tui.mouse || !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || self.quick.is_some() {
+            return None;
+        }
+        if !self.input.has_paste() || !self.input_at.contains(Position { x, y }) {
+            return None;
+        }
+        let width = self.input_at.width.saturating_sub(4) as usize;
+        let row = y.saturating_sub(self.input_at.y + 1) as usize + self.input_scroll;
+        let col = x.saturating_sub(self.input_at.x + 2) as usize;
+        self.input.chip_at(width, row, col).or_else(|| self.input.last_marker())
+    }
+
+    /// Remember where the pointer is, and redraw when the paste preview changes.
+    fn note_pointer(&mut self, x: u16, y: u16) {
+        self.mouse_at = Some((x, y));
+        let next = self.preview_at(x, y);
+        if next != self.preview_marker {
+            self.preview_marker = next;
+            self.dirty = true;
+        }
+    }
+
     fn draw(&mut self, f: &mut Frame, area: Rect) {
+        self.input.prune();
         let (input_lines, cursor) = self.input.layout(area.width.saturating_sub(4) as usize);
         let input_h = input_lines.len().clamp(1, 8) as u16 + 2;
         let approval_h = match self.approvals.front() {
@@ -6020,10 +6116,53 @@ impl App {
         if approval_h > 0 {
             self.draw_approval(f, approval);
         }
+        self.input_at = input;
+        self.input_scroll = input_scroll(cursor.0, input_h);
         self.draw_input(f, input, &input_lines, cursor);
         self.draw_status(f, status);
         self.draw_quick(f, input, input.y - area.y);
         self.draw_overlay(f, area);
+        self.draw_paste_preview(f, area);
+    }
+
+    /// A small box over the input, with the top of the paste under the pointer.
+    fn draw_paste_preview(&self, f: &mut Frame, screen: Rect) {
+        let (x, y) = self.mouse_at.unwrap_or((0, 0));
+        let Some(marker) = self.preview_at(x, y) else { return };
+        let Some(text) = self.input.paste_body(marker) else { return };
+        let n = text.lines().count();
+        let max_inner = screen.width.saturating_sub(4).min(68) as usize;
+        if max_inner < 12 || self.input_at.y < 4 {
+            return;
+        }
+        // One column of padding sits in front of each line, so the text is clipped to leave room for it.
+        let text_w = max_inner.saturating_sub(1);
+        let mut rows: Vec<String> = text.lines().take(10).map(|l| clip_width(l, text_w)).collect();
+        let more = n.saturating_sub(rows.len());
+        if more > 0 {
+            rows.push(format!("… {more} more"));
+        }
+        if rows.is_empty() {
+            rows.push("(empty)".to_string());
+        }
+        let title = format!(" pasted {n} lines ");
+        let inner_w = rows.iter().map(|l| l.chars().count() + 1).max().unwrap_or(16).max(title.chars().count()).min(max_inner) as u16;
+        let width = (inner_w + 2).min(screen.width);
+        let height = (rows.len() as u16 + 2).min(self.input_at.y);
+        if height < 3 {
+            return;
+        }
+        let y = self.input_at.y.saturating_sub(height);
+        let x = self.input_at.x.min(screen.width.saturating_sub(width));
+        let rect = Rect { x, y, width, height };
+        let block = UiBlock::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Cyan))
+            .title(Span::styled(title, Style::new().fg(Color::Black).bg(Color::Cyan)));
+        let room = height.saturating_sub(2) as usize;
+        let lines: Vec<Line> = rows.into_iter().take(room).map(|l| Line::raw(format!(" {l}"))).collect();
+        f.render_widget(Clear, rect);
+        f.render_widget(Paragraph::new(lines).block(block), rect);
     }
 
     /// The quick bar and the tab it lives in. The tab is always there, on the right of the
@@ -6355,7 +6494,7 @@ impl App {
         let block = UiBlock::bordered().border_style(Style::new().fg(color)).title(title);
         let inner = block.inner(area);
         let room = inner.height as usize;
-        let first = cursor.0.saturating_sub(room.saturating_sub(1));
+        let first = input_scroll(cursor.0, area.height);
         let ghost = self.ghost().filter(|_| lines.len() == 1);
         let shell = self.shell_typed();
         let shown: Vec<Line> = lines
@@ -6363,15 +6502,21 @@ impl App {
             .enumerate()
             .skip(first)
             .take(room)
-            .map(|(n, l)| match &ghost {
+            .map(|(n, l)| {
                 // The `!` that makes it a command stands out from the command.
-                _ if shell && n == 0 && l.starts_with('!') => Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled("!", Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD)),
-                    Span::raw(l[1..].to_string()),
-                ]),
-                Some(rest) => Line::from(vec![Span::raw(format!(" {l}")), Span::styled(rest.clone(), Style::new().fg(Color::DarkGray))]),
-                None => Line::raw(format!(" {l}")),
+                if shell && n == 0 && l.starts_with('!') {
+                    return Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled("!", Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD)),
+                        Span::raw(l[1..].to_string()),
+                    ]);
+                }
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(chip_spans(l));
+                if let Some(rest) = &ghost {
+                    spans.push(Span::styled(rest.clone(), Style::new().fg(Color::DarkGray)));
+                }
+                Line::from(spans)
             })
             .collect();
         f.render_widget(Paragraph::new(shown).block(block), area);
@@ -8177,5 +8322,61 @@ mod tests {
         assert_eq!(side_widths(70, true, true, false), (0, 24));
         assert_eq!(side_widths(50, true, true, true), (0, 0));
         assert_eq!(side_widths(50, false, true, false), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_multiline_paste_is_a_chip_and_hover_shows_its_top() {
+        use crossterm::event::MouseEvent;
+        let mut app = app(Vec::new(), Vec::new());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let rows = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
+            let buf = term.backend().buffer();
+            (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string()).collect()
+        };
+        let mouse = |column, row| TermEvent::Mouse(MouseEvent { kind: MouseEventKind::Moved, column, row, modifiers: KeyModifiers::NONE });
+
+        // Two chips: hover on the first shows that paste, hover elsewhere shows the latest.
+        let first = "alpha\nsecret-alpha";
+        let second: String = (0..12).map(|i| format!("line {i:02} of the paste")).collect::<Vec<_>>().join("\n");
+        app.on_term(TermEvent::Paste(first.into())).await;
+        for c in " and ".chars() {
+            app.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))).await;
+        }
+        app.on_term(TermEvent::Paste(second)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        let whole = drawn.join("\n");
+        assert!(whole.contains("[pasted 2 lines] and [pasted 12 lines]"), "{whole}");
+        assert!(!whole.contains("secret-alpha") && !whole.contains("line 05 of the paste"), "the body stays out of the input: {whole}");
+        let at = app.input_at;
+        let chip = &term.backend().buffer()[(at.x + 2, at.y + 1)];
+        assert_eq!((chip.symbol(), chip.fg, chip.bg), ("[", Color::Black, Color::Cyan), "the chip is a box");
+
+        // On the first chip: that paste, not the later one.
+        app.on_term(mouse(at.x + 4, at.y + 1)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let whole = rows(&term).join("\n");
+        assert!(whole.contains("pasted 2 lines") && whole.contains("secret-alpha"), "{whole}");
+        assert!(!whole.contains("line 00 of the paste"), "a chip shows its own paste: {whole}");
+
+        // Anywhere else on the input: the latest paste, the top of it, and how much is left.
+        app.on_term(mouse(at.x + at.width - 3, at.y + 1)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let whole = rows(&term).join("\n");
+        assert!(whole.contains("pasted 12 lines") && whole.contains("line 00 of the paste") && whole.contains("line 09 of the paste"), "{whole}");
+        assert!(whole.contains("… 2 more") && !whole.contains("line 11 of the paste"), "{whole}");
+
+        // Off the input, the box goes away.
+        app.on_term(mouse(1, 1)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let whole = rows(&term).join("\n");
+        assert!(!whole.contains("secret-alpha") && !whole.contains("line 00 of the paste"), "{whole}");
+
+        // One line stays text.
+        app.input.clear();
+        app.on_term(TermEvent::Paste("just one line".into())).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let whole = rows(&term).join("\n");
+        assert!(whole.contains("just one line") && !whole.contains("[pasted"), "{whole}");
     }
 }
