@@ -113,6 +113,9 @@ pub struct Engine {
     unplanned: Mutex<HashMap<String, u32>>,
     /// The kinds of credential, and the credential stores, a session has already been told how to handle.
     handled: Mutex<HashMap<String, HashSet<String>>>,
+    /// Per session, in this run: whether it has touched the work graph, and how many other tool calls
+    /// it has made since the run began or since it last took an item.
+    holding: Mutex<HashMap<String, (bool, u32)>>,
     /// How many small looks and one-line edits a session has made one after another, a request each.
     piecemeal: Mutex<HashMap<String, u32>>,
     /// Models asked for while a session was in the middle of a turn: taken up at its next step.
@@ -318,6 +321,7 @@ impl Engine {
             stumbles: Mutex::new(HashMap::new()),
             unplanned: Mutex::new(HashMap::new()),
             handled: Mutex::new(HashMap::new()),
+            holding: Mutex::new(HashMap::new()),
             piecemeal: Mutex::new(HashMap::new()),
             pending_models: Mutex::new(HashMap::new()),
             no_images: Mutex::new(HashSet::new()),
@@ -1004,6 +1008,45 @@ impl Engine {
         ))
     }
 
+    /// Keep count for `held_and_left`: `took` is a `work_next` that took an item.
+    fn count_for_holding(&self, session: &Session, tool: &str, took: bool) {
+        let mut holding = self.holding.lock().unwrap_or_else(|e| e.into_inner());
+        let (touched, others) = holding.entry(session.id.clone()).or_insert((false, 0));
+        if tool.starts_with("work_") {
+            *touched = true;
+            if took {
+                *others = 0;
+            }
+        } else {
+            *others += 1;
+        }
+    }
+
+    /// When a turn is about to end with the session holding an item it has
+    /// run nothing for (it took the item and stopped, or it only looked at the
+    /// work and said it was getting on with it), what to tell it before it
+    /// ends. A model that announces the work instead of doing it leaves the
+    /// item in progress with nothing going on, and the user waiting for a
+    /// turn that is over. Asked once in a run by the caller.
+    fn held_and_left(&self, session: &Session) -> Option<String> {
+        let (touched, others) = self.holding.lock().unwrap_or_else(|e| e.into_inner()).get(&session.id).copied()?;
+        if !touched || others > 0 {
+            return None;
+        }
+        // The plan may have moved the session to another directory during the run.
+        let now = self.store.get_session(&session.id).ok().flatten()?;
+        let view = crate::work::Overview::of(&self.store, &context::project_dir(&now.cwd)).ok()?;
+        let item = view.items.iter().find(|i| i.status == "in_progress" && i.claimed_by == session.id && !view.root_of(i).closed())?;
+        tracing::info!(session = %session.id, item = %item.title, "the turn was ending with an item taken and nothing run for it; the agent was told to go on");
+        Some(format!(
+            "[narsil] You are ending your turn holding \"{}\" in progress, and you have run nothing for it. Saying that you \
+             will do it does not do it: nothing more happens once this turn ends, until the user writes again. Do the work \
+             now, with tool calls. If you cannot go on, set the item with work_update to `waiting` if it needs the user or \
+             to `open` to release it, and say what stops you.",
+            item.title
+        ))
+    }
+
     /// If a session has work laid out but has gone many tool calls without
     /// taking or closing anything, a line to add to its next tool result.
     /// Progress recorded only at the end is no record at all if the run is cut
@@ -1399,6 +1442,8 @@ impl Engine {
         // What failed in an earlier turn is that turn's business.
         self.stumbles.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
         self.unplanned.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
+        self.holding.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
+        let mut told_to_go_on = false;
         loop {
             if cancel.is_cancelled() {
                 return Ok(Outcome::Interrupted);
@@ -1442,6 +1487,13 @@ impl Engine {
                         // About to stop with a failure unrecorded: ask, once, whether it is a dead end.
                         if let Some(question) = self.unrecorded_failure(session) {
                             let msg = self.store.append_message(sid, Role::User, MsgKind::Note, &[Block::Text { text: question }])?;
+                            self.emit(session, Event::Message { msg });
+                            continue;
+                        }
+                        // About to stop holding an item nothing was run for: tell it, once, to go on.
+                        if let Some(go_on) = (!told_to_go_on).then(|| self.held_and_left(session)).flatten() {
+                            told_to_go_on = true;
+                            let msg = self.store.append_message(sid, Role::User, MsgKind::Note, &[Block::Text { text: go_on }])?;
                             self.emit(session, Event::Message { msg });
                             continue;
                         }
@@ -1544,6 +1596,8 @@ impl Engine {
             // For the reminders, a command that printed its own non-zero status failed,
             // whatever the shell returned for the line as a whole.
             let failed = out.is_error || reports_failure(&call, &out.content);
+            let took = call.name == "work_next" && !out.is_error && call.input.get("claim").and_then(|c| c.as_str()).is_some_and(|c| !c.is_empty());
+            self.count_for_holding(&session, &call.name, took);
             if let Some(reminder) = self.failure_reminder(&session, &call.name, failed) {
                 out.content.push_str(&reminder);
             }

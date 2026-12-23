@@ -299,3 +299,45 @@ fn clearing_drops_what_is_unfinished_and_keeps_what_was_done() {
     let fresh = narsil.ask(&dir, "What is there to do?");
     assert!(!fresh.prompt().contains("Ready now") && !fresh.prompt().contains("Second part"), "{}", fresh.prompt());
 }
+
+#[test]
+fn a_turn_that_takes_an_item_and_stops_is_told_once_to_go_on() {
+    let narsil = Narsil::new();
+    let dir = narsil.dir("preview");
+    let held = |s: &common::Session| s.notes().iter().filter(|n| n.contains("You are ending your turn holding")).count();
+
+    // It takes the item, says it is starting, and ends the turn: it is sent back to do the work.
+    let steps = script(&[
+        r#"!tool work_plan {"directory":".","items":[{"title":"Add the paste preview"}]}"#,
+        r#"!tool work_next {"claim":"Add the paste preview"}"#,
+        "!say Starting now, stand by.",
+        "!bash echo preview > preview.txt",
+        &format!(r#"!tool work_done {{"item":"Add the paste preview","result":"preview.txt written.",{DONE}}}"#),
+        "!say Done.",
+    ]);
+    let session = narsil.ask(&dir, &format!("Add a paste preview.\n{steps}"));
+    assert_eq!(held(&session), 1, "{:?}", session.notes());
+    assert!(session.notes().iter().any(|n| n.contains("holding \"Add the paste preview\" in progress")), "{:?}", session.notes());
+    assert!(dir.join("preview.txt").is_file(), "the work was done in the same turn");
+    assert_eq!(narsil.item("Add the paste preview"), "done");
+
+    // Asked where it stands on an item it holds, it only looks and says "in progress": told again,
+    // and told once, however it answers.
+    let dir = narsil.dir("status");
+    let steps = script(&[
+        r#"!tool work_plan {"directory":".","items":[{"title":"Write the parser"}]}"#,
+        r#"!tool work_next {"claim":"Write the parser"}"#,
+        "!bash echo started > parser.txt",
+        "!say The parser is started. Shall I go on?",
+    ]);
+    let session = narsil.ask(&dir, &format!("Write a parser.\n{steps}"));
+    assert_eq!(held(&session), 0, "it ran something for the item, so stopping to ask is its business: {:?}", session.notes());
+    let steps = script(&["!tool work_next {}", "!say In progress, I am on it.", "!say Still on it."]);
+    let session = narsil.ask_again(&session, &dir, &format!("status?\n{steps}"));
+    assert_eq!(held(&session), 1, "{:?}", session.notes());
+    assert_eq!(narsil.item("Write the parser"), "in_progress");
+
+    // A turn that never touches the work is left alone, whatever the session holds.
+    let session = narsil.ask_again(&session, &dir, "What is two and two?\n!say Four.");
+    assert_eq!(held(&session), 1, "{:?}", session.notes());
+}
