@@ -25,6 +25,7 @@ Every key in this table can be changed: see [Changing the keys](#changing-the-ke
 | ctrl+o | expand or fold tool output | `expand_tools` |
 | alt+t | show or hide the model's thinking | `thinking` |
 | f2 | voice input | `voice` |
+| alt+v, ctrl+v | paste a copied image as a chip. A terminal paste is text and never carries the picture; ctrl+v only reaches narsil where the terminal hands that key over | `paste_image` |
 | / | bring up the super bar of commands: in an empty input, and pressed twice it types itself | `super_bar` |
 | ctrl+d | quit; the daemon and any running work continue | `quit` |
 
@@ -39,7 +40,8 @@ then quits; esc clears the input too, and interrupts only once it is empty.
 
 A paste of more than one line is shown as `[pasted N lines]` rather than filling the input. Hover
 that, or anywhere in the input, and a box shows the top of what was pasted. Enter still sends the
-whole paste. One line is typed in as it is.
+whole paste. One line is typed in as it is. A copied picture is not a paste: the terminal never
+hands over the pixels. See [Files and images](#files-and-images).
 
 ### Changing the keys
 
@@ -345,6 +347,15 @@ gets no answer.
 Drag a file from your file manager onto the terminal and it goes into the input. A terminal has no
 drop of its own: it pastes the path of what was dropped, and narsil reads a paste that is nothing
 but paths to things that exist as a drop.
+
+A copied picture is not a paste either. A terminal only ever pastes text, so the pixels never
+arrive that way, and the terminal's own paste (often ctrl+v, or ctrl+shift+v) stays a text paste.
+alt+v reads the image clipboard and chips it as `[image]`; ctrl+v does the same where the terminal
+hands that key over, which is usual on macOS and not on Ghostty, Ptyxis or GNOME Terminal. Hover
+shows the path. Enter sends `[image: path]`, the same mark a dropped file uses, and the same rules
+below apply. There is no picture in the terminal, only the chip. Nothing copied, a picture that is
+not a PNG, JPEG, GIF or WebP, or a clipboard that does not answer, is said and nothing is inserted.
+Rebind it as `paste_image`.
 
 - **An image** (PNG, JPEG, GIF or WebP, told by its contents and not its name) becomes a mark:
   `[image: ~/Pictures/shot.png]`. The marks still in the text when you press enter are the images

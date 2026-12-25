@@ -257,6 +257,10 @@ pub struct KeysConfig {
     pub expand_tools: String,
     pub thinking: String,
     pub voice: String,
+    /// Reads a copied picture into the input. A terminal paste is text and never
+    /// carries the image. alt+v reaches narsil; ctrl+v does where the terminal
+    /// hands that key over.
+    pub paste_image: String,
     pub scroll_up: String,
     pub scroll_down: String,
     pub files: String,
@@ -284,6 +288,7 @@ impl Default for KeysConfig {
             expand_tools: "ctrl+o".into(),
             thinking: "alt+t".into(),
             voice: "f2".into(),
+            paste_image: "alt+v ctrl+v".into(),
             scroll_up: "pageup".into(),
             scroll_down: "pagedown".into(),
             files: "tab".into(),
@@ -309,6 +314,7 @@ impl KeysConfig {
             "expand_tools" => &self.expand_tools,
             "thinking" => &self.thinking,
             "voice" => &self.voice,
+            "paste_image" => &self.paste_image,
             "scroll_up" => &self.scroll_up,
             "scroll_down" => &self.scroll_down,
             "files" => &self.files,
@@ -1056,6 +1062,9 @@ pub fn render_config(c: &Config) -> String {
     ] {
         s.push_str(&format!("{name} = {}\n", q(c.keys.get(name))));
     }
+    s.push_str("# paste_image reads a copied picture. A terminal paste is text and never carries it.\n");
+    s.push_str("# alt+v reaches narsil; ctrl+v does where the terminal does not keep that key.\n");
+    s.push_str(&format!("paste_image = {}\n", q(&c.keys.paste_image)));
     s.push_str("# super_bar brings up the super bar of commands. A plain key such as / does so\n");
     s.push_str("# only in an empty input, and pressed twice types itself; \"ctrl+space\" works anywhere.\n");
     s.push_str("# (A ` here is read as /: it was the default for one release. \"backtick\" means the key itself.)\n");
@@ -1190,6 +1199,15 @@ mod tests {
         let back: Config = toml::from_str(&render_config(&c)).expect("rendered config parses");
         assert_eq!(back.ssh, c.ssh);
         assert_eq!(back.keys.quit, c.keys.quit, "what follows the hosts is still read");
+        assert_eq!(back.keys.paste_image, "alt+v ctrl+v");
+    }
+
+    #[test]
+    fn a_config_without_paste_image_keeps_the_default() {
+        let cfg: Config = toml::from_str("[keys]\nnew_tab = \"ctrl+n\"\n").unwrap();
+        assert_eq!(cfg.keys.new_tab, "ctrl+n");
+        assert_eq!(cfg.keys.paste_image, "alt+v ctrl+v");
+        assert!(render_config(&Config::default()).contains("paste_image = \"alt+v ctrl+v\""));
     }
 
     #[test]

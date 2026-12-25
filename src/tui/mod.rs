@@ -2,6 +2,7 @@
 //! reopening it shows the session exactly as the daemon has it.
 
 mod clipboard;
+mod clipimage;
 mod complete;
 mod files;
 mod help;
@@ -1246,12 +1247,12 @@ fn clip_width(s: &str, max: usize) -> String {
     }
 }
 
-/// The input line, with each `[pasted N lines]` chip drawn as a box.
+/// The input line, with each paste chip and each `[image]` chip drawn as a box.
 fn chip_spans(text: &str) -> Vec<Span<'static>> {
     let chip = Style::new().fg(Color::Black).bg(Color::Cyan);
     let mut spans = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find("[pasted ") {
+    while let Some(start) = next_chip(rest) {
         let after = &rest[start..];
         let Some(end) = chip_len(after) else { break };
         if start > 0 {
@@ -1266,8 +1267,20 @@ fn chip_spans(text: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// Byte length of a paste chip at the start of `s`, if that is what it is.
+/// Where the next chip starts, if the line has one. A dropped file's mark is
+/// `[image: path]`, which is not the chip `[image]`.
+fn next_chip(s: &str) -> Option<usize> {
+    match (s.find("[pasted "), s.find("[image]")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Byte length of a chip at the start of `s`, if that is what it is.
 fn chip_len(s: &str) -> Option<usize> {
+    if s.starts_with("[image]") {
+        return Some("[image]".len());
+    }
     let rest = s.strip_prefix("[pasted ")?;
     let (num, tail) = rest.split_once(' ')?;
     if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
@@ -1275,6 +1288,11 @@ fn chip_len(s: &str) -> Option<usize> {
     }
     let word = if num == "1" && tail.starts_with("line]") { "line]" } else if tail.starts_with("lines]") { "lines]" } else { return None };
     Some("[pasted ".len() + num.len() + 1 + word.len())
+}
+
+/// The path a copied-image chip holds: the inside of its mark.
+fn image_chip_path(mark: &str) -> &str {
+    mark.strip_prefix("[image: ").and_then(|s| s.strip_suffix(']')).unwrap_or(mark)
 }
 
 impl App {
@@ -3835,6 +3853,20 @@ impl App {
         self.dirty = true;
     }
 
+    /// Read the image clipboard and chip it. An error is said; the chip is the confirmation.
+    async fn paste_image(&mut self) {
+        let dir = self.paths.runtime_dir.join("clips");
+        match clipimage::read_image(&dir).await {
+            Ok(path) => {
+                self.input.insert_image(&path);
+                if let Some((x, y)) = self.mouse_at {
+                    self.note_pointer(x, y);
+                }
+            }
+            Err(e) => self.flash(format!("{e:#}")),
+        }
+    }
+
     fn toggle_voice(&mut self) {
         if self.transcribing {
             return;
@@ -4880,6 +4912,9 @@ impl App {
             Some(Action::ExpandTools) => return self.expanded = !self.expanded,
             Some(Action::Thinking) => return self.show_thinking = !self.show_thinking,
             Some(Action::Voice) => return self.toggle_voice(),
+            // A copied picture never arrives as a terminal paste. This asks the
+            // clipboard and waits, briefly: a Wayland clipboard with no owner does not answer.
+            Some(Action::PasteImage) => return self.paste_image().await,
             Some(Action::ScrollUp) => return self.scroll_by(page),
             Some(Action::ScrollDown) => return self.scroll_by(-page),
             Some(Action::Quit) => {
@@ -6165,7 +6200,9 @@ impl App {
     fn draw_paste_preview(&self, f: &mut Frame, screen: Rect) {
         let (x, y) = self.mouse_at.unwrap_or((0, 0));
         let Some(marker) = self.preview_at(x, y) else { return };
-        let Some(text) = self.input.paste_body(marker) else { return };
+        let Some(held) = self.input.paste_body(marker) else { return };
+        let image = self.input.paste_is_image(marker);
+        let text = if image { image_chip_path(held) } else { held };
         let n = text.lines().count();
         let max_inner = screen.width.saturating_sub(4).min(68) as usize;
         if max_inner < 12 || self.input_at.y < 4 {
@@ -6181,7 +6218,7 @@ impl App {
         if rows.is_empty() {
             rows.push("(empty)".to_string());
         }
-        let title = format!(" pasted {n} lines ");
+        let title = if image { " image ".to_string() } else { format!(" pasted {n} lines ") };
         let inner_w = rows.iter().map(|l| l.chars().count() + 1).max().unwrap_or(16).max(title.chars().count()).min(max_inner) as u16;
         let width = (inner_w + 2).min(screen.width);
         let height = (rows.len() as u16 + 2).min(self.input_at.y);
@@ -8459,6 +8496,35 @@ mod tests {
         term.draw(|f| app.draw(f, f.area())).unwrap();
         let whole = rows(&term).join("\n");
         assert!(whole.contains("just one line") && !whole.contains("[pasted"), "{whole}");
+    }
+
+    #[tokio::test]
+    async fn a_copied_image_is_a_chip_and_hover_shows_its_path() {
+        use crossterm::event::MouseEvent;
+        let mut app = app(Vec::new(), Vec::new());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let rows = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
+            let buf = term.backend().buffer();
+            (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string()).collect()
+        };
+        let mouse = |column, row| TermEvent::Mouse(MouseEvent { kind: MouseEventKind::Moved, column, row, modifiers: KeyModifiers::NONE });
+        let path = std::path::Path::new("/var/tmp/clipboard-shot.png");
+
+        app.input.insert_image(path);
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let drawn = rows(&term);
+        let whole = drawn.join("\n");
+        assert!(whole.contains("[image]"), "{whole}");
+        assert!(!whole.contains("clipboard-shot"), "the path stays out until hover: {whole}");
+        let at = app.input_at;
+        let chip = &term.backend().buffer()[(at.x + 2, at.y + 1)];
+        assert_eq!((chip.symbol(), chip.fg, chip.bg), ("[", Color::Black, Color::Cyan), "the chip is a box");
+
+        app.on_term(mouse(at.x + 4, at.y + 1)).await;
+        term.draw(|f| app.draw(f, f.area())).unwrap();
+        let whole = rows(&term).join("\n");
+        assert!(whole.contains("image") && whole.contains("/var/tmp/clipboard-shot.png"), "{whole}");
+        assert!(!whole.contains("[image: "), "hover shows the path, not the mark: {whole}");
     }
 
     #[test]

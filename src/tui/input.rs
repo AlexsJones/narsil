@@ -2,11 +2,14 @@
 
 use unicode_width::UnicodeWidthChar;
 
-/// A multi-line paste held beside the text, shown as one chip.
+/// A multi-line paste, or a copied image, held beside the text and shown as one chip.
 struct HeldPaste {
     /// A private-use character standing in for the paste inside `text`.
     marker: char,
+    /// The paste itself, or for an image the mark that sends it.
     text: String,
+    /// A copied image: drawn `[image]`, and `text` is `[image: path]`.
+    image: bool,
 }
 
 /// A chip as drawn: visual row, column, width, and the marker it stands for.
@@ -37,12 +40,26 @@ impl InputBox {
         if s.lines().count() >= 2
             && let Some(marker) = self.fresh_marker()
         {
-            self.pastes.push(HeldPaste { marker, text: s });
+            self.pastes.push(HeldPaste { marker, text: s, image: false });
             let mut buf = [0u8; 4];
             self.insert(marker.encode_utf8(&mut buf));
             return;
         }
         self.insert(&s);
+    }
+
+    /// Put a copied image in at the cursor as one chip, `[image]`. What `take`
+    /// hands back is the mark that sends it, the same one a dropped file uses.
+    /// With no marker left, that mark goes in as text.
+    pub fn insert_image(&mut self, path: &std::path::Path) {
+        let mark = crate::attach::mark(path);
+        if let Some(marker) = self.fresh_marker() {
+            self.pastes.push(HeldPaste { marker, text: mark, image: true });
+            let mut buf = [0u8; 4];
+            self.insert(marker.encode_utf8(&mut buf));
+            return;
+        }
+        self.insert(&mark);
     }
 
     fn fresh_marker(&self) -> Option<char> {
@@ -64,6 +81,11 @@ impl InputBox {
     /// The paste a chip stands for, when that chip is still in the text.
     pub fn paste_body(&self, marker: char) -> Option<&str> {
         self.pastes.iter().find(|p| p.marker == marker && self.text.contains(marker)).map(|p| p.text.as_str())
+    }
+
+    /// Whether that chip is a copied image rather than a multi-line paste.
+    pub fn paste_is_image(&self, marker: char) -> bool {
+        self.pastes.iter().any(|p| p.marker == marker && p.image && self.text.contains(marker))
     }
 
     /// The latest paste still shown, for a hover that is not on a particular chip.
@@ -89,6 +111,10 @@ impl InputBox {
 
     fn label(n: usize) -> String {
         if n == 1 { "[pasted 1 line]".to_string() } else { format!("[pasted {n} lines]") }
+    }
+
+    fn shown(p: &HeldPaste) -> String {
+        if p.image { "[image]".to_string() } else { Self::label(p.text.lines().count()) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -286,7 +312,7 @@ impl InputBox {
                 col = 0;
                 continue;
             }
-            let chip = self.pastes.iter().find(|p| p.marker == c).map(|p| Self::label(p.text.lines().count()));
+            let chip = self.pastes.iter().find(|p| p.marker == c).map(Self::shown);
             let shown = chip.clone().unwrap_or_else(|| c.to_string());
             let w = chip.as_ref().map(|s| s.chars().count()).unwrap_or_else(|| c.width().unwrap_or(0));
             if col + w > width && col > 0 {
@@ -393,6 +419,62 @@ mod tests {
         b.backspace();
         assert_eq!(b.text, "hi ");
         assert!(!b.has_paste());
+    }
+
+    #[test]
+    fn a_copied_image_is_a_chip_until_it_is_sent() {
+        let mut b = InputBox::new(vec![]);
+        let path = std::path::Path::new("/tmp/clipboard-shot.png");
+        b.insert("see ");
+        b.insert_image(path);
+        assert!(!b.text.contains("clipboard-shot"), "the path stays out of the editor: {}", b.text);
+        assert!(b.has_paste());
+        let (lines, cursor) = b.layout(40);
+        assert_eq!(lines, vec!["see [image]"]);
+        assert_eq!(cursor, (0, "see [image]".chars().count()));
+        b.backspace();
+        assert_eq!(b.text, "see ");
+        assert!(!b.has_paste(), "backspace removes the chip as one character");
+        b.insert_image(path);
+        let sent = b.take();
+        assert_eq!(sent, format!("see {}", crate::attach::mark(path)));
+        assert_eq!(crate::attach::marked(&sent), vec!["/tmp/clipboard-shot.png".to_string()]);
+        assert!(!b.has_paste());
+    }
+
+    #[test]
+    fn history_walk_keeps_the_image_behind_the_chip() {
+        let mut b = InputBox::new(vec!["old".into()]);
+        let path = std::path::Path::new("/tmp/clipboard-shot.png");
+        b.insert_image(path);
+        b.up();
+        assert_eq!(b.text, "old");
+        b.down();
+        let (lines, _) = b.layout(40);
+        assert_eq!(lines, vec!["[image]"]);
+        assert_eq!(b.take(), crate::attach::mark(path));
+    }
+
+    #[test]
+    fn a_typed_image_mark_is_not_a_chip() {
+        let mut b = InputBox::new(vec![]);
+        b.insert("[image: /tmp/shot.png]");
+        let (lines, _) = b.layout(80);
+        assert_eq!(lines, vec!["[image: /tmp/shot.png]"]);
+        assert!(!b.has_paste());
+    }
+
+    #[test]
+    fn an_image_with_no_marker_left_is_the_mark_as_text() {
+        let mut b = InputBox::new(vec![]);
+        let path = std::path::Path::new("/tmp/shot.png");
+        for _ in 0..32 {
+            b.insert_image(path);
+        }
+        let before = b.text.clone();
+        b.insert_image(path);
+        assert!(b.text.contains("[image: /tmp/shot.png]"), "the mark goes in as text: {}", b.text);
+        assert!(b.text.starts_with(&before));
     }
 
     #[test]
