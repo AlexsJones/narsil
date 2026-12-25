@@ -147,6 +147,20 @@ impl Entry {
                 Some(text)
             }
             Item::Receipt { text, .. } | Item::Error { text } => Some(text.clone()),
+            // A `!` command is the same idea: nothing while it is still running, and once it
+            // has ended the command and its full output, masked as the screen masks them.
+            Item::Shell { command, host, output, .. } => {
+                let out = output.as_ref()?;
+                let place = host.as_ref().map(|h| format!(" @{h}")).unwrap_or_default();
+                let mut text = format!("! {}{place}", crate::secrets::kept(command).trim_end());
+                let body = crate::secrets::kept(out);
+                let body = body.trim_end();
+                if !body.is_empty() {
+                    text.push('\n');
+                    text.push_str(body);
+                }
+                Some(text)
+            }
             Item::Divider { .. } => None,
         }
     }
@@ -850,6 +864,28 @@ mod tests {
         let expected = format!("bash {{\"command\":\"seq 20\"}}\n{}", "line 1\nline 2".repeat(6));
         assert_eq!(copies[0].text, expected, "the copy holds the whole output, untruncated");
         assert!(lines.len() < 20, "while the screen still collapses it");
+
+        // A `!` command still running offers nothing; once it has ended, the command and
+        // the whole output, including where it ran.
+        let mut shell = Entry::new(Item::Shell {
+            id: "1".into(),
+            command: "ls -la".into(),
+            host: Some("forge".into()),
+            output: None,
+            is_error: false,
+            seen: false,
+        });
+        assert!(shell.rendered(60, false, 0, "").1.is_empty());
+        shell.item = Item::Shell {
+            id: "1".into(),
+            command: "ls -la".into(),
+            host: Some("forge".into()),
+            output: Some("file.rs\n".into()),
+            is_error: false,
+            seen: true,
+        };
+        shell.touch();
+        assert_eq!(shell.rendered(60, false, 0, "").1[0].text, "! ls -la @forge\nfile.rs");
 
         // A running call has nothing finished to copy.
         let mut running = Entry::new(Item::Tool {
