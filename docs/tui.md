@@ -195,7 +195,8 @@ your own messages, the `●` or `○` of a tool call, the `·` of a note, the fi
 entry's first line — copies that whole entry, unwrapped, to the clipboard. A tool call copies its
 name and input followed by its full output, even when the screen shows only the first five lines of
 it; what the screen masks (credentials) stays masked in the copy. A call still running offers
-nothing to copy. Entries with nothing to say (dividers) have no mark to click.
+nothing to copy, and a `!` command is the same until it has ended, when the copy is the command
+and its full output. Entries with nothing to say (dividers) have no mark to click.
 
 The copy is sent through the terminal as an OSC 52
 sequence, so it works the same on macOS and Linux, and over SSH. It needs a terminal that accepts
