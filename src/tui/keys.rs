@@ -18,6 +18,7 @@ pub enum Action {
     ExpandTools,
     Thinking,
     Voice,
+    PasteImage,
     Quit,
     ScrollUp,
     ScrollDown,
@@ -137,7 +138,7 @@ pub struct KeyMap {
 }
 
 /// Every rebindable action: its name in `[keys]`, what it does, and the group it is listed under.
-const ACTIONS: [(Action, &str, &str, &str); 17] = [
+const ACTIONS: [(Action, &str, &str, &str); 18] = [
     (Action::NewTab, "new_tab", "open a new tab with a fresh session", "Tabs"),
     (Action::CloseTab, "close_tab", "close this tab (its work carries on)", "Tabs"),
     (Action::NextTab, "next_tab", "next tab", "Tabs"),
@@ -149,6 +150,7 @@ const ACTIONS: [(Action, &str, &str, &str); 17] = [
     (Action::ExpandTools, "expand_tools", "expand or fold tool output", "Session"),
     (Action::Thinking, "thinking", "show or hide the model's thinking", "Session"),
     (Action::Voice, "voice", "start or stop voice input", "Session"),
+    (Action::PasteImage, "paste_image", "paste a copied image; a terminal paste stays text", "Session"),
     (Action::ScrollUp, "scroll_up", "scroll the conversation up", "Session"),
     (Action::ScrollDown, "scroll_down", "scroll the conversation down", "Session"),
     (Action::Files, "files", "complete a command; else pop the file explorer in and out", "Session"),
@@ -304,9 +306,12 @@ mod tests {
         assert_eq!(map.tab_number(&key(KeyCode::Char('3'), KeyModifiers::ALT)), None, "alt+digit belongs to the terminal unless asked for");
         assert_eq!(map.tab_number(&key(KeyCode::Char('3'), KeyModifiers::NONE)), None);
         assert_eq!(map.label(Action::Keys), "f1 / alt+k");
+        assert_eq!(map.action(&key(KeyCode::Char('v'), KeyModifiers::ALT)), Some(Action::PasteImage));
+        assert_eq!(map.action(&key(KeyCode::Char('v'), KeyModifiers::CONTROL)), Some(Action::PasteImage));
+        assert_eq!(map.label(Action::PasteImage), "alt+v / ctrl+v");
         let listing = map.listing().join("\n");
         assert!(!listing.contains("alt+1"), "a key the terminal may keep is not listed unless it was asked for");
-        for expected in ["ctrl+t", "new_tab", "ctrl+g", "then 1 … 9", "Typing (fixed)", "clear_objective", "left/right switch objective"] {
+        for expected in ["ctrl+t", "new_tab", "ctrl+g", "then 1 … 9", "Typing (fixed)", "clear_objective", "left/right switch objective", "paste_image", "alt+v"] {
             assert!(listing.contains(expected), "{expected}");
         }
     }
