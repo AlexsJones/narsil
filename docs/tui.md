@@ -194,6 +194,16 @@ terminal's own palette is. On a terminal without 24-bit colour the nearest of 25
 
 ## Copying out of the conversation
 
+Drag over the conversation to select any part of it: press, pull, let go, and what was lit is on
+the clipboard. The selection stays inside the conversation, so the side panel is never part of it,
+and it copies the text as it was written and not as the window laid it out: a line the window
+wrapped comes back as one line, a long path it had to break comes back whole, and the marks and
+indents in front of a line (the `›` of a message, the indent of a code block) are left behind.
+Pull past the top or the bottom and the page follows. A double click takes the word under the
+pointer, a path or an address without the brackets and full stops around it, and a triple click
+the whole line. What was copied stays lit until the next click or key; Esc lets go of it, and so
+does the interrupt key, which then does nothing else.
+
 Each fenced code block in a reply from the model has a `[Copy]` tag at the end of its header line,
 after the language name. Click the tag to copy the block's text to the clipboard exactly as the model
 wrote it, without the wrapping the window applies.
@@ -210,7 +220,8 @@ The copy is sent through the terminal as an OSC 52
 sequence, so it works the same on macOS and Linux, and over SSH. It needs a terminal that accepts
 OSC 52 clipboard writes, and the mouse on (`mouse` under `[tui]`, the default). Only marks on
 screen can be clicked, and clicks are ignored while a window is open. narsil confirms each copy in the
-status line. To select text the terminal's own way instead, hold shift while dragging: the terminal
+status line. A selection can be made in the conversation only, and not in a window over it. To
+select anything else, or to select the terminal's own way, hold shift while dragging: the terminal
 then takes the drag, not narsil (it selects whole screen rows, side panel included).
 
 ## Kubernetes

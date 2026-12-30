@@ -15,6 +15,10 @@ pub fn osc52_sequence(text: &str) -> String {
 /// Write `text` to the clipboard by sending its OSC 52 sequence to stdout. The
 /// sequence moves no cursor and draws nothing, so it does not disturb the frame.
 pub fn write_clipboard(text: &str) -> std::io::Result<()> {
+    // A test that clicks must not reach the clipboard of whoever is running it.
+    if cfg!(test) {
+        return Ok(());
+    }
     let mut out = std::io::stdout().lock();
     out.write_all(osc52_sequence(text).as_bytes())?;
     out.flush()

@@ -63,7 +63,8 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
             title: "Keys",
             rows: vec![
                 Row::new("", "f1 or /keys lists every binding, with the [keys] name that rebinds it in config.toml. The ones here are the main actions, as they are bound now."),
-                Row::new("", "With the mouse on: a click on a message's mark (›, ● and the like, the first two columns of its first line) copies the whole message to the clipboard, unwrapped and including a tool's full output; a click on [Copy] at the top of a code block copies just the block. Hold shift to drag a plain terminal selection instead."),
+                Row::new("", "With the mouse on: a click on a message's mark (›, ● and the like, the first two columns of its first line) copies the whole message to the clipboard, unwrapped and including a tool's full output; a click on [Copy] at the top of a code block copies just the block."),
+                Row::new("", "Drag over the conversation to select any part of it; letting go copies it as it was written, wrapped lines joined and marks left behind. A double click takes a word or a path, a triple click the line. Esc lets go of the selection. Hold shift to drag a plain terminal selection instead."),
                 Row::new(k(Action::Interrupt), "clear what is typed in the input; with nothing typed, interrupt the agent, or from a subagent go back"),
                 Row::new(format!("{} / {}", k(Action::ScrollUp), k(Action::ScrollDown)), "scroll the conversation up and down"),
                 Row::new("↑ / ↓", "earlier and later messages you sent (input history)"),
