@@ -81,12 +81,16 @@ pub enum Item {
     Divider { text: String },
 }
 
+/// An entry as last laid out: the width, whether tools were expanded, and what came of it.
+type Cached = (usize, bool, Vec<Line<'static>>, Vec<CopyBox>, Vec<Mark>);
+
 pub struct Entry {
     pub item: Item,
     /// The transcript message this item came from (0 for local notices).
     pub msg_id: i64,
-    /// Rendered lines and their copy boxes, valid for one (width, expanded) combination.
-    cache: Option<(usize, bool, Vec<Line<'static>>, Vec<CopyBox>)>,
+    /// Rendered lines, their copy boxes and how each line came to be, valid for one
+    /// (width, expanded) combination.
+    cache: Option<Cached>,
 }
 
 impl Entry {
@@ -111,16 +115,19 @@ impl Entry {
         };
         let stale = !matches!(&self.cache, Some((w, e, ..)) if *w == width && *e == expanded);
         if stale || animated {
-            let (lines, mut copies) = match &self.item {
-                Item::Assistant { text } => markdown_with_copies(text, width),
-                _ => (render(&self.item, width, expanded, spin, cwd), Vec::new()),
+            let (lines, mut copies, marks) = match &self.item {
+                Item::Assistant { text } => markdown_laid(text, width),
+                _ => {
+                    let (lines, marks) = render_marked(&self.item, width, expanded, spin, cwd);
+                    (lines, Vec::new(), marks)
+                }
             };
             // Every entry offers itself: a click on its first line's mark copies the whole
             // entry, unwrapped. The span is the two columns the mark occupies there.
             if let Some(text) = self.copyable_text(cwd) {
                 copies.push(CopyBox { line: 0, col_start: 0, col_end: 2, text });
             }
-            self.cache = Some((width, expanded, lines, copies));
+            self.cache = Some((width, expanded, lines, copies, marks));
         }
     }
 
@@ -166,7 +173,7 @@ impl Entry {
     }
 
     /// `cwd` is the session's working directory; paths under it are shown relative.
-    /// The transcript draws through [`Entry::rendered`], which also has the copy boxes.
+    /// The transcript draws through [`Entry::laid`], which also has the copy boxes.
     #[cfg(test)]
     pub fn lines(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) -> &[Line<'static>] {
         self.rendered(width, expanded, spin, cwd).0
@@ -174,10 +181,18 @@ impl Entry {
 
     /// The lines as [`Entry::lines`] gives them, and the `[Copy]` boxes on them (their
     /// `line` indexes the lines returned here).
+    #[cfg(test)]
     pub fn rendered(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) -> (&[Line<'static>], &[CopyBox]) {
-        self.refresh(width, expanded, spin, cwd);
-        let (_, _, lines, copies) = self.cache.as_ref().expect("just rendered");
+        let (lines, copies, _) = self.laid(width, expanded, spin, cwd);
         (lines, copies)
+    }
+
+    /// As [`Entry::rendered`], with a [`Mark`] for each line: what a selection dragged
+    /// over the lines needs to copy the text and not the wrapping.
+    pub fn laid(&mut self, width: usize, expanded: bool, spin: usize, cwd: &str) -> (&[Line<'static>], &[CopyBox], &[Mark]) {
+        self.refresh(width, expanded, spin, cwd);
+        let (_, _, lines, copies, marks) = self.cache.as_ref().expect("just rendered");
+        (lines, copies, marks)
     }
 }
 
@@ -186,19 +201,54 @@ fn dim() -> Style {
 }
 
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_marked(text, width).into_iter().map(|(piece, _)| piece).collect()
+}
+
+/// How a laid line came to be, for copying a selection as the text was written and not
+/// as the window wrapped it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mark {
+    /// The columns at the start of the line that are the window's own: an entry's mark,
+    /// a code block's indent, the indent a wrapped line hangs under. Never copied.
+    pub lead: u16,
+    /// For a line that carries on the one above it after a wrap: what the wrap took out
+    /// between the two, a space or two between words and nothing inside a long word.
+    /// `None` for a line the text itself began.
+    pub cont: Option<String>,
+}
+
+/// As [`wrap`], and for each piece after the first of its line, what was dropped between
+/// it and the piece before.
+fn wrap_marked(text: &str, width: usize) -> Vec<(String, Option<String>)> {
     let width = width.max(8);
     let mut out = Vec::new();
     for line in text.split('\n') {
         let line = line.replace('\t', "    ");
         if line.trim().is_empty() {
-            out.push(String::new());
+            out.push((String::new(), None));
             continue;
         }
-        for piece in textwrap::wrap(&line, textwrap::Options::new(width).break_words(true)) {
-            out.push(piece.into_owned());
+        let mut at = 0;
+        for (i, piece) in textwrap::wrap(&line, textwrap::Options::new(width).break_words(true)).into_iter().enumerate() {
+            let found = line.get(at..).and_then(|rest| rest.find(piece.as_ref())).map(|n| at + n);
+            let gap = match found {
+                Some(start) if line[at..start].chars().all(char::is_whitespace) => {
+                    let gap = line[at..start].to_string();
+                    at = start + piece.len();
+                    gap
+                }
+                // Not where it was expected: the wrap changed the piece. A space is the safe guess.
+                _ => " ".to_string(),
+            };
+            out.push((piece.into_owned(), (i > 0).then_some(gap)));
         }
     }
     out
+}
+
+/// Bring `marks` up to `len` lines, the ones not spoken for being lines of their own.
+fn pad_marks(marks: &mut Vec<Mark>, len: usize) {
+    marks.resize(len, Mark::default());
 }
 
 /// Inline `code` and **bold**. State carries across the wrapped pieces of one source line.
@@ -351,8 +401,15 @@ pub fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
 /// As [`markdown`], but also reports a `[Copy]` box for every fenced code block,
 /// so a click on it can send the block's exact, unwrapped text to the clipboard.
 pub fn markdown_with_copies(text: &str, width: usize) -> (Vec<Line<'static>>, Vec<CopyBox>) {
+    let (lines, copies, _) = markdown_laid(text, width);
+    (lines, copies)
+}
+
+/// As [`markdown_with_copies`], with a [`Mark`] for each line.
+pub fn markdown_laid(text: &str, width: usize) -> (Vec<Line<'static>>, Vec<CopyBox>, Vec<Mark>) {
     let base = Style::new();
     let mut lines = Vec::new();
+    let mut marks: Vec<Mark> = Vec::new();
     let mut copies: Vec<CopyBox> = Vec::new();
     let mut fenced = false;
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -394,15 +451,19 @@ pub fn markdown_with_copies(text: &str, width: usize) -> (Vec<Line<'static>>, Ve
                 }
                 copy.text.push_str(raw);
             }
-            for piece in wrap(raw, width.saturating_sub(2)) {
+            pad_marks(&mut marks, lines.len());
+            for (piece, cont) in wrap_marked(raw, width.saturating_sub(2)) {
                 lines.push(Line::styled(format!("  {piece}"), Style::new().fg(Color::Cyan)));
+                marks.push(Mark { lead: 2, cont });
             }
             continue;
         }
         if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim();
-            for piece in wrap(title, width) {
+            pad_marks(&mut marks, lines.len());
+            for (piece, cont) in wrap_marked(title, width) {
                 lines.push(Line::styled(piece, Style::new().add_modifier(Modifier::BOLD).fg(Color::White)));
+                marks.push(Mark { lead: 0, cont });
             }
             continue;
         }
@@ -410,12 +471,15 @@ pub fn markdown_with_copies(text: &str, width: usize) -> (Vec<Line<'static>>, Ve
         let hang = Some(list_indent(raw)).filter(|h| *h <= width / 2).unwrap_or(0);
         let (marker, body) = raw.split_at(hang);
         let (mut bold, mut code) = (false, false);
-        for (i, piece) in wrap(body, width.saturating_sub(hang)).into_iter().enumerate() {
+        pad_marks(&mut marks, lines.len());
+        for (i, (piece, cont)) in wrap_marked(body, width.saturating_sub(hang)).into_iter().enumerate() {
             let mut spans = inline(&piece, base, &mut bold, &mut code);
             if hang > 0 {
                 spans.insert(0, Span::raw(if i == 0 { marker.replace('\t', " ") } else { " ".repeat(hang) }));
             }
             lines.push(Line::from(spans));
+            // The first line keeps its list marker; the ones under it only hang there.
+            marks.push(Mark { lead: if i == 0 { 0 } else { hang as u16 }, cont });
         }
     }
     if !rows.is_empty() {
@@ -427,15 +491,22 @@ pub fn markdown_with_copies(text: &str, width: usize) -> (Vec<Line<'static>>, Ve
     {
         copies.push(copy);
     }
-    (lines, copies)
+    pad_marks(&mut marks, lines.len());
+    (lines, copies, marks)
 }
 
-fn prefixed(text: &str, width: usize, first: &str, rest: &str, style: Style) -> Vec<Line<'static>> {
+/// Text under a mark: `first` before its first line and `rest` before the others. An
+/// entry made of nothing else, so its marks start where `marks` does.
+fn prefixed(text: &str, width: usize, first: &str, rest: &str, style: Style, marks: &mut Vec<Mark>) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(first.chars().count()).max(8);
-    wrap(text.trim_end(), inner)
+    wrap_marked(text.trim_end(), inner)
         .into_iter()
         .enumerate()
-        .map(|(i, piece)| Line::styled(format!("{}{piece}", if i == 0 { first } else { rest }), style))
+        .map(|(i, (piece, cont))| {
+            let lead = if i == 0 { first } else { rest };
+            marks.push(Mark { lead: lead.width() as u16, cont });
+            Line::styled(format!("{lead}{piece}"), style)
+        })
         .collect()
 }
 
@@ -471,18 +542,26 @@ fn relative_to(text: &str, cwd: &str) -> String {
     out
 }
 
-fn render(item: &Item, width: usize, expanded: bool, spin: usize, cwd: &str) -> Vec<Line<'static>> {
+/// An entry's lines, and a [`Mark`] for each.
+fn render_marked(item: &Item, width: usize, expanded: bool, spin: usize, cwd: &str) -> (Vec<Line<'static>>, Vec<Mark>) {
+    let mut marks = Vec::new();
+    let lines = render(item, width, expanded, spin, cwd, &mut marks);
+    pad_marks(&mut marks, lines.len());
+    (lines, marks)
+}
+
+fn render(item: &Item, width: usize, expanded: bool, spin: usize, cwd: &str, marks: &mut Vec<Mark>) -> Vec<Line<'static>> {
     let relative = |s: &str| relative_to(s, cwd);
     match item {
-        Item::User { text } => prefixed(text, width, "› ", "  ", Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD)),
+        Item::User { text } => prefixed(text, width, "› ", "  ", Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD), marks),
         Item::Assistant { text } => markdown(text, width),
         Item::Thinking { text } => {
             let body = if expanded { text.clone() } else { first_line(text, width.saturating_sub(6).max(20)) };
-            prefixed(&body, width, "∴ ", "  ", dim().add_modifier(Modifier::ITALIC))
+            prefixed(&body, width, "∴ ", "  ", dim().add_modifier(Modifier::ITALIC), marks)
         }
         // What narsil found in the vault for a request is shown as the vault's.
-        Item::Note { text } if text.starts_with("Obsidian:") => prefixed(text, width, "◈ ", "  ", Style::new().fg(VAULT)),
-        Item::Note { text } => prefixed(text, width, "· ", "  ", dim()),
+        Item::Note { text } if text.starts_with("Obsidian:") => prefixed(text, width, "◈ ", "  ", Style::new().fg(VAULT), marks),
+        Item::Note { text } => prefixed(text, width, "· ", "  ", dim(), marks),
         Item::Shell { command, host, output, is_error, seen, .. } => {
             let (mark, mark_style) = match output {
                 None => (SPINNER[spin % SPINNER.len()], Style::new().fg(Color::Yellow)),
@@ -502,11 +581,13 @@ fn render(item: &Item, width: usize, expanded: bool, spin: usize, cwd: &str) -> 
             }
             let mut lines = vec![Line::from(spans)];
             if let Some(out) = output {
-                let all = wrap(crate::secrets::kept(out).trim_end(), width.saturating_sub(4));
+                let all = wrap_marked(crate::secrets::kept(out).trim_end(), width.saturating_sub(4));
                 let limit = if expanded { 400 } else { 12 };
                 let style = if *is_error { Style::new().fg(Color::Red) } else { Style::new() };
-                for (i, piece) in all.iter().take(limit).enumerate() {
+                pad_marks(marks, lines.len());
+                for (i, (piece, cont)) in all.iter().take(limit).enumerate() {
                     lines.push(Line::styled(format!("{}{piece}", if i == 0 { "  ⎿ " } else { "    " }), style));
+                    marks.push(Mark { lead: 4, cont: cont.clone() });
                 }
                 if all.len() > limit {
                     lines.push(Line::styled(format!("    … {} more lines (ctrl+o to expand)", all.len() - limit), dim()));
@@ -517,8 +598,8 @@ fn render(item: &Item, width: usize, expanded: bool, spin: usize, cwd: &str) -> 
             }
             lines
         }
-        Item::Receipt { text, .. } => prefixed(text, width, "∑ ", "  ", dim()),
-        Item::Error { text } => prefixed(text, width, "✗ ", "  ", Style::new().fg(Color::Red)),
+        Item::Receipt { text, .. } => prefixed(text, width, "∑ ", "  ", dim(), marks),
+        Item::Error { text } => prefixed(text, width, "✗ ", "  ", Style::new().fg(Color::Red), marks),
         Item::Divider { text } => {
             let pad = width.saturating_sub(text.chars().count() + 2) / 2;
             vec![Line::styled(format!("{} {text} {}", "─".repeat(pad), "─".repeat(pad)), dim())]
@@ -554,11 +635,13 @@ fn render(item: &Item, width: usize, expanded: bool, spin: usize, cwd: &str) -> 
             // The agent rows already say how each one ended; the full reports are one keypress away.
             let show_output = output.is_some() && (!roster || expanded);
             if let (Some(out), true) = (output, show_output) {
-                let all = wrap(crate::secrets::kept(&relative(out)).trim_end(), width.saturating_sub(4));
+                let all = wrap_marked(crate::secrets::kept(&relative(out)).trim_end(), width.saturating_sub(4));
                 let limit = if expanded { 400 } else { 5 };
                 let style = if *is_error { Style::new().fg(Color::Red) } else { dim() };
-                for (i, piece) in all.iter().take(limit).enumerate() {
+                pad_marks(marks, lines.len());
+                for (i, (piece, cont)) in all.iter().take(limit).enumerate() {
                     lines.push(Line::styled(format!("{}{piece}", if i == 0 { "  ⎿ " } else { "    " }), style));
+                    marks.push(Mark { lead: 4, cont: cont.clone() });
                 }
                 if all.len() > limit {
                     lines.push(Line::styled(format!("    … {} more lines (ctrl+o to expand)", all.len() - limit), dim()));
