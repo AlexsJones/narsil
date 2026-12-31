@@ -74,10 +74,33 @@ struct WithPacks {
     calls: Vec<crate::pack::PackCommand>,
 }
 
-static PACKS: std::sync::OnceLock<WithPacks> = std::sync::OnceLock::new();
+/// What the packs in use add to narsil's own lists: read everywhere, replaced when they change.
+#[cfg(not(test))]
+pub(super) struct Shared<T>(std::sync::RwLock<T>);
 
-/// Take up the commands of the packs in use, after narsil's own. Done once, as
-/// the TUI starts: the list is handed out as `'static` from then on.
+#[cfg(not(test))]
+impl<T: Copy> Shared<T> {
+    pub(super) const fn new(first: T) -> Self {
+        Self(std::sync::RwLock::new(first))
+    }
+    pub(super) fn get(&self) -> T {
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(super) fn set(&self, to: T) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = to;
+    }
+}
+
+#[cfg(not(test))]
+static PACKS: Shared<Option<&'static WithPacks>> = Shared::new(None);
+// Each test has its own, so that a pack one of them adds is not in another's lists.
+#[cfg(test)]
+thread_local!(static PACKS: std::cell::Cell<Option<&'static WithPacks>> = const { std::cell::Cell::new(None) });
+
+/// Take up the commands of the packs in use, after narsil's own, in place of any taken up
+/// before. The TUI does it once, as it starts, and keeps commands by their place in the
+/// list; the window does it whenever the packs change. The list is handed out as `'static`,
+/// so one that is replaced is never freed: it is small, and packs change by hand.
 pub fn add_packs(packs: &[crate::pack::Pack]) {
     let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
     let calls: Vec<crate::pack::PackCommand> = packs.iter().flat_map(|p| p.commands.iter().cloned()).filter(|c| !builtin(&c.name)).collect();
@@ -86,17 +109,22 @@ pub fn add_packs(packs: &[crate::pack::Pack]) {
         .map(|c| cmd(c.name, c.args, c.does))
         .chain(calls.iter().map(|c| Cmd { name: leak(&c.name), args: leak(&c.args), does: leak(&c.does) }))
         .collect();
-    let _ = PACKS.set(WithPacks { all: Box::leak(all.into_boxed_slice()), calls });
+    let made: &'static WithPacks = Box::leak(Box::new(WithPacks { all: Box::leak(all.into_boxed_slice()), calls }));
+    PACKS.set(Some(made));
+}
+
+fn with_packs() -> Option<&'static WithPacks> {
+    PACKS.get()
 }
 
 /// Every command there is: narsil's own (`COMMANDS`, in its order), then the packs'.
 pub fn commands() -> &'static [Cmd] {
-    PACKS.get().map_or(COMMANDS, |p| p.all)
+    with_packs().map_or(COMMANDS, |p| p.all)
 }
 
 /// How to call a pack's command, by its name.
 pub fn pack_command(name: &str) -> Option<&'static crate::pack::PackCommand> {
-    PACKS.get()?.calls.iter().find(|c| c.name == name)
+    with_packs()?.calls.iter().find(|c| c.name == name)
 }
 
 /// True while the text is a command name still being typed: it starts with a

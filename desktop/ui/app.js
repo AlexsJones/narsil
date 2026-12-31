@@ -1237,6 +1237,8 @@ function took(r, cmd, quiet) {
   if (r.panel) togglePanel();
   if (r.close) shut();
   if (r.sheet) show(r.sheet, cmd);
+  if (r.offered) offer(r.offered);
+  if (r.reread && sheetAgain && !$("veil").hidden) run(sheetAgain);
   if (r.flash) trouble(r.flash, true);
   if (r.insert !== undefined) {
     shut();
@@ -1260,6 +1262,26 @@ function took(r, cmd, quiet) {
   // The list a session was deleted from is read again, less that one.
   if (r.gone && sheetId === "sessions" && !$("veil").hidden) call("command", { text: "/sessions" }).then((again) => took(again, "/sessions"));
 }
+
+// The commands there are to run: narsil's own and the packs', which come and go.
+function offer(o) {
+  commands = o.commands;
+  sections = o.sections;
+}
+
+// A pack is being added or updated: its sheet is read again as it goes on, and
+// with the sheet closed what matters is said in a line.
+let packsTimer = null;
+listen("narsil:packs", (event) => {
+  const { word, good, offered } = event.payload;
+  if (offered) offer(offered);
+  if ($("veil").hidden || sheetId !== "packs-job") {
+    if (word) trouble(word, good);
+    return;
+  }
+  clearTimeout(packsTimer);
+  packsTimer = setTimeout(() => sheetId === "packs-job" && run("//pack job"), 60);
+});
 
 async function run(text, quiet) {
   const name = text.split(/\s/)[0];
@@ -1351,7 +1373,10 @@ function block(b) {
   } else if (b.type === "table") {
     const table = el("table");
     const head = el("tr");
-    for (const c of b.columns) head.appendChild(el("th", "", c));
+    // Figures are set to the right; in a table that says it has words too, a column of words is not.
+    const cellsOf = (r) => (Array.isArray(r) ? r : r.cells);
+    const words = b.columns.map((_, i) => !!b.words && b.rows.some((r) => !/^[-+\d.,%\s]*$/.test(cellsOf(r)[i] ?? "")));
+    b.columns.forEach((c, i) => head.appendChild(el("th", words[i] ? "word" : "", c)));
     table.appendChild(head);
     for (const r of b.rows) {
       // A row is its cells, or its cells with how it stands and what it opens.
@@ -1359,7 +1384,7 @@ function block(b) {
       const more = r.more?.length ? el("tr", "more") : null;
       const tr = el("tr", `filtered${r.run || more ? " can" : ""}`);
       cells.forEach((cell, i) => {
-        const td = el("td", "", cell);
+        const td = el("td", words[i] ? "word" : "", cell);
         if (i === 0 && r.status) td.prepend(el("span", `stat ${r.status}`));
         if (i === 0 && r.part != null) {
           td.classList.add("shared");
@@ -1506,6 +1531,47 @@ function block(b) {
       acts.appendChild(button);
     }
     box.appendChild(acts);
+  } else if (b.type === "form") {
+    // A few fields sent together, by their names, after the command `run`.
+    const form = el("form");
+    const inputs = b.fields.map((f) => {
+      const label = el("label", "", f.label);
+      const input = el("input");
+      input.type = "text";
+      input.name = f.name;
+      input.spellcheck = false;
+      input.autocapitalize = "off";
+      input.setAttribute("autocorrect", "off");
+      input.placeholder = f.placeholder;
+      input.value = f.value;
+      label.appendChild(input);
+      form.appendChild(label);
+      return input;
+    });
+    const go = el("button", "plain", b.label);
+    go.type = "submit";
+    const need = inputs.find((i) => i.name === b.need);
+    const ready = () => (go.disabled = !!need && !need.value.trim());
+    form.oninput = ready;
+    ready();
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      if (!go.disabled) run(`${b.run} ${JSON.stringify(Object.fromEntries(inputs.map((i) => [i.name, i.value])))}`);
+    };
+    form.appendChild(go);
+    box.appendChild(form);
+    if (b.caption) box.appendChild(el("p", "caption", b.caption));
+  } else if (b.type === "question") {
+    // Something asked by what the sheet shows: it stays in sight while that is read.
+    box.appendChild(el("p", "", b.text));
+    for (const a of b.items) {
+      const button = el("button", `plain${a.yes ? " yes" : ""}`, a.label);
+      button.type = "button";
+      button.onclick = () => run(a.run);
+      box.appendChild(button);
+    }
+  } else if (b.type === "working") {
+    box.append(el("i", "dot"), el("p", "", b.text));
   } else if (b.type === "trace") {
     box.appendChild(traceBlock(b));
   } else {
@@ -2064,6 +2130,7 @@ function superBar() {
     invoke("bar", {}).then((info) => {
       const same = JSON.stringify(info) === JSON.stringify(bar.info);
       bar.info = info;
+      if (info.offered) offer(info.offered);
       if (bar.open && !same) superBar();
     }, () => {});
   }

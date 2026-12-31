@@ -905,6 +905,7 @@ body, #side, main > header, #composer, #sheet { transition: background-color 0.1
 .block table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .block th { padding: 4px 8px; font-size: 11px; font-weight: 600; color: var(--soft); text-align: right; border-bottom: 1px solid var(--line); }
 .block td { padding: 5px 8px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.block th.word, .block td.word { text-align: left; }
 .block th:first-child, .block td:first-child { text-align: left; padding-left: 0; white-space: normal; overflow-wrap: anywhere; }
 .block tr:last-child td { border-bottom: 0; }
 
@@ -1112,3 +1113,20 @@ body:not(.noside) #side-toggle { color: var(--accent); }
 .scope button:hover { color: var(--text); background: var(--hover); }
 .scope button.on { border-color: transparent; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
 .row-acts button.danger { color: var(--bad); }
+
+/* ---- packs: a form in a sheet, what is asked of a pack, and one being worked on ---------- */
+
+.block.form form { display: flex; align-items: flex-end; gap: 10px; }
+.block.form label { flex: 1; min-width: 0; color: var(--soft); font-size: 11px; }
+.block.form label:first-child:not(:nth-last-child(2)) { flex: 2; }
+.block.form input { display: block; width: 100%; margin-top: 3px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 7px; outline: 0; background: var(--field); color: var(--text); font: 12px/1.5 var(--mono); user-select: text; -webkit-user-select: text; }
+.block.form input:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.block.form .plain:disabled { opacity: 0.45; }
+.block.form .caption { margin-top: 8px; }
+.block.question { position: sticky; bottom: -18px; z-index: 1; display: flex; align-items: center; gap: 8px; margin: 0 -18px -18px; padding: 12px 18px 14px; border-top: 1px solid var(--line); background: var(--bg); }
+.block.question p { flex: 1; min-width: 0; margin: 0; font-weight: 500; }
+.block .plain:hover:not(:disabled) { background: var(--hover); }
+.block.question .plain.yes { border-color: transparent; background: var(--accent); color: var(--on-accent); }
+.block.question .plain.yes:hover { background: color-mix(in srgb, var(--accent) 88%, #000); }
+.block.working { display: flex; align-items: center; gap: 8px; color: var(--soft); }
+.block.working p { margin: 0; }

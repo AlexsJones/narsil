@@ -61,6 +61,16 @@ fn registry_file(paths: &Paths) -> PathBuf {
     paths.config_dir.join("packs.toml")
 }
 
+/// When the files that say which packs are in use were last written: packs.toml, and
+/// config.toml, whose own servers a pack may clash with. Another stamp, another reading.
+#[cfg(feature = "desktop")]
+pub fn stamp(paths: &Paths) -> [Option<(std::time::SystemTime, u64)>; 2] {
+    [registry_file(paths), paths.config_file()].map(|file| {
+        let meta = std::fs::metadata(file).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    })
+}
+
 /// Where the packs' clones are kept.
 pub fn packs_dir(paths: &Paths) -> PathBuf {
     paths.data_dir.join("packs")
