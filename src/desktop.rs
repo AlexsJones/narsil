@@ -360,28 +360,42 @@ impl Desk {
         Ok(conn)
     }
 
-    /// Stop the daemon and start it again, as `narsil restart` does, and take up
-    /// with the new one where the window was. What the new daemon says its version is.
-    async fn restart(&self, app: &AppHandle) -> Result<String> {
+    /// Run narsil itself to do something that ends the daemon the window is talking to
+    /// (`restart`, `update`), and take up with the next one where the window was.
+    /// What it printed.
+    async fn renew(&self, app: &AppHandle, what: &str) -> Result<String> {
         self.restarting.store(true, Ordering::SeqCst);
-        let program = crate::service::program();
-        let ran = tauri::async_runtime::spawn_blocking(move || std::process::Command::new(&program).arg("restart").stdin(std::process::Stdio::null()).output()).await;
+        let mut run = std::process::Command::new(crate::service::program());
+        run.arg(what);
+        // For trying the window out: what to run in place of narsil's own update. Not in a release build.
+        if let Some(instead) = std::env::var("NARSIL_UI_UPDATE_CMD").ok().filter(|_| cfg!(debug_assertions) && what == "update") {
+            run = std::process::Command::new("sh");
+            run.args(["-c", &instead]);
+        }
+        let ran = tauri::async_runtime::spawn_blocking(move || run.stdin(std::process::Stdio::null()).output()).await;
         // Whatever happened, the old connection is gone: connect afresh (which starts a daemon if none is up).
         *self.conn.lock().await = None;
         let conn = self.conn(app).await;
         self.restarting.store(false, Ordering::SeqCst);
-        let conn = conn?;
-        match ran {
-            Ok(Ok(out)) if out.status.success() => {}
-            Ok(Ok(out)) => anyhow::bail!("{}", first_line(String::from_utf8_lossy(&out.stderr).trim(), 200)),
-            Ok(Err(e)) => anyhow::bail!("could not run narsil restart: {e}"),
+        conn?;
+        let printed = match ran {
+            Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            Ok(Ok(out)) => anyhow::bail!("{}", first_line(String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("it did not say why"), 300)),
+            Ok(Err(e)) => anyhow::bail!("could not run narsil {what}: {e}"),
             Err(e) => anyhow::bail!("{e}"),
-        }
+        };
         let open = self.talk.lock().await.session.as_ref().map(|s| s.id.clone());
         if let Some(id) = open {
             let _ = app.emit("narsil:patch", self.show(app, &id).await?);
         }
-        let status = conn.call(Command::Status).await.ok();
+        Ok(printed)
+    }
+
+    /// Stop the daemon and start it again, as `narsil restart` does. What the new
+    /// daemon says its version is.
+    async fn restart(&self, app: &AppHandle) -> Result<String> {
+        self.renew(app, "restart").await?;
+        let status = self.conn(app).await?.call(Command::Status).await.ok();
         Ok(status.as_ref().and_then(|s| s["version"].as_str()).unwrap_or("?").to_string())
     }
 
@@ -692,13 +706,16 @@ async fn follow(
     // The connection is over. It is let go of, so that the next thing asked makes
     // another (starting a daemon if none is up) in place of waiting on this one;
     // unless another has been made already, which is not this one's to let go of.
-    {
+    // One that was let go of on purpose (to restart or update) is no news.
+    let was_the_one = {
         let mut held = held.lock().await;
-        if held.as_ref().is_some_and(|now| this.upgrade().is_some_and(|this| Arc::ptr_eq(now, &this))) {
+        let it_is = held.as_ref().is_some_and(|now| this.upgrade().is_some_and(|this| Arc::ptr_eq(now, &this)));
+        if it_is {
             *held = None;
         }
-    }
-    if !restarting.load(Ordering::SeqCst) {
+        it_is
+    };
+    if was_the_one && !restarting.load(Ordering::SeqCst) {
         let _ = app.emit("narsil:lost", "the daemon closed the connection");
     }
 }
@@ -753,6 +770,8 @@ async fn boot(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
         // For the documentation's screenshots, as NARSIL_MOCK_SCRIPT is for the TUI's: what
         // to type as the window opens, apart by `;;`. Not in a release build.
         "demo": if cfg!(debug_assertions) { std::env::var("NARSIL_UI_DEMO").ok() } else { None },
+        // Whether to ask, unasked, if there is a newer release: not while being tried out.
+        "checks": (!cfg!(debug_assertions) || std::env::var_os("NARSIL_UI_LATEST").is_some()) && std::env::var_os("NARSIL_UI_QUIET").is_none(),
         "talk": talk,
     });
     witness("boot", &start);
@@ -864,13 +883,73 @@ async fn bar(app: AppHandle, desk: State<'_, Desk>, choices: Option<String>) -> 
     sheets::bar(&desk, &app, choices.as_deref()).await.map_err(said)
 }
 
-/// What there is to say of a daemon that is not this version of narsil: it goes on as
-/// it was until it is restarted. Nothing, when there is nothing to say or no daemon to ask.
+/// How the daemon stands, for the light at the foot of the sidebar: whether it
+/// answers, which narsil it is and how long it has been up, and what there is to
+/// say of one that is not this version (it goes on as it was until it is restarted).
 #[tauri::command]
-async fn stale(app: AppHandle, desk: State<'_, Desk>) -> Result<Option<String>, String> {
-    let Ok(conn) = desk.conn(&app).await else { return Ok(None) };
-    let Ok(status) = conn.call(Command::Status).await else { return Ok(None) };
-    Ok(crate::service::outdated(&status).map(|word| word.replace("/daemonrestart in the TUI", "/daemonrestart here")))
+async fn daemon_state(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
+    let down = |word: String| json!({ "up": false, "ours": crate::VERSION, "word": word });
+    let conn = match desk.conn(&app).await {
+        Ok(conn) => conn,
+        Err(e) => return Ok(down(said(e))),
+    };
+    // Not waited on for long: a daemon that does not say how it is is not up.
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(5), conn.call(Command::Status)).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return Ok(down(said(e))),
+        Err(_) => return Ok(down("the daemon is not answering".into())),
+    };
+    Ok(json!({
+        "up": true,
+        "ours": crate::VERSION,
+        "version": status["version"],
+        "uptime": status["uptime_secs"],
+        "working": status["running"].as_array().map(|running| running.len()).unwrap_or(0),
+        "stale": crate::service::outdated(&status).map(|word| word.replace("(or /daemonrestart in the TUI) ", "").replace("Run `narsil restart`", "Restart it here")),
+    }))
+}
+
+/// The latest release of narsil, and whether it is newer than this one.
+#[tauri::command]
+async fn update_check() -> Result<Value, String> {
+    // For trying the window out: the release to take as the latest. Not in a release build.
+    let latest = match std::env::var("NARSIL_UI_LATEST").ok().filter(|_| cfg!(debug_assertions)) {
+        Some(said) => said,
+        None => crate::update::latest_release().await.map_err(said)?,
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let install = crate::update::detect(&exe.canonicalize().unwrap_or(exe));
+    Ok(json!({
+        "latest": latest,
+        "ours": crate::VERSION,
+        "newer": crate::update::newer(&latest, crate::VERSION),
+        "how": install.how(),
+        "checkout": install.of_a_checkout(),
+    }))
+}
+
+/// Update narsil the way it was installed, as `narsil update` does, which also puts
+/// the daemon on the new version. What it said, and the version there is now.
+#[tauri::command]
+async fn update_run(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
+    let printed = desk.renew(&app, "update").await.map_err(said)?;
+    let now = tauri::async_runtime::spawn_blocking(|| std::process::Command::new(crate::service::program()).arg("--version").output()).await;
+    let now = now.ok().and_then(|out| out.ok()).map(|out| String::from_utf8_lossy(&out.stdout).trim().trim_start_matches("narsil ").to_string()).unwrap_or_default();
+    Ok(json!({
+        "said": printed.lines().last().unwrap_or_default(),
+        "version": now,
+        "changed": !now.is_empty() && now != crate::VERSION,
+    }))
+}
+
+/// Close this window and open narsil again, on the conversation it was showing:
+/// after an update, the window is the old program until it is.
+#[tauri::command]
+async fn reopen(app: AppHandle, desk: State<'_, Desk>) -> Result<(), String> {
+    let session = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone());
+    install::open_again(session.as_deref()).map_err(said)?;
+    app.exit(0);
+    Ok(())
 }
 
 /// Say something in a window of the system's own: for what goes wrong before there
@@ -962,7 +1041,7 @@ pub fn run(open: Open) -> Result<()> {
     tauri::Builder::default()
         .manage(desk)
         .invoke_handler(tauri::generate_handler![
-            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, stale, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of
+            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, daemon_state, update_check, update_run, reopen, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of
         ])
         .setup(move |app| {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

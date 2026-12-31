@@ -534,6 +534,8 @@ function menu(e, items) {
   box.replaceChildren(
     ...items.map((it) => {
       if (!it) return el("hr");
+      // A row that only says something.
+      if (it.note) return el("div", `note${it.warn ? " warn" : ""}`, it.note);
       const item = el("button", it.danger ? "danger" : "", it.label);
       item.type = "button";
       item.setAttribute("role", "menuitem");
@@ -2411,7 +2413,116 @@ listen("narsil:lost", async (event) => {
   } catch (e) {
     trouble(`the daemon is not answering: ${e}. /daemonrestart starts it again.`);
   }
+  readDaemon();
 });
+
+// ---- the daemon's light ---------------------------------------------------------
+//
+// At the foot of the sidebar: lit while the daemon answers, and saying which narsil
+// this is. A click says more and restarts it; beside it, when there is a newer
+// narsil, the way to it.
+
+let version = "";
+let daemon = null;
+let release = null;
+let renewing = "";
+
+function lasted(secs) {
+  if (secs < 90) return "a minute";
+  if (secs < 5400) return `${Math.round(secs / 60)} minutes`;
+  if (secs < 129600) return `${Math.round(secs / 3600)} hours`;
+  return `${Math.round(secs / 86400)} days`;
+}
+
+function drawDaemon() {
+  const light = $("daemon");
+  light.className = renewing ? "busy" : !daemon ? "" : !daemon.up ? "down" : daemon.stale ? "stale" : "up";
+  $("daemon-word").textContent = renewing || `narsil ${version}`;
+  light.title = renewing
+    ? ""
+    : !daemon
+      ? "The daemon"
+      : !daemon.up
+        ? `The daemon is not answering: ${daemon.word}`
+        : `The daemon is narsil ${daemon.version}, up ${lasted(daemon.uptime)}. Click to restart it.`;
+  const up = $("update");
+  up.hidden = !release?.newer || !!renewing;
+  if (release?.newer) up.title = `narsil ${release.latest} is out: update`;
+}
+
+async function readDaemon() {
+  try {
+    daemon = await invoke("daemon_state");
+  } catch (e) {
+    daemon = { up: false, word: String(e) };
+  }
+  drawDaemon();
+  return daemon;
+}
+
+// Ask whether there is a newer narsil. `loud` says what was found either way.
+async function checkRelease(loud) {
+  try {
+    release = await invoke("update_check");
+    if (loud) trouble(release.newer ? `narsil ${release.latest} is out` : `this is the latest narsil (${release.latest})`, true);
+  } catch (e) {
+    if (loud) trouble(`could not ask for the latest release: ${e}`);
+  }
+  drawDaemon();
+}
+
+async function restartDaemon() {
+  if (renewing) return;
+  renewing = "restarting…";
+  drawDaemon();
+  await run("/daemonrestart", true);
+  renewing = "";
+  await readDaemon();
+}
+
+async function updateNarsil() {
+  if (renewing || !release) return;
+  const yes = await ask({
+    title: `Update narsil to ${release.latest}?`,
+    text:
+      `This is narsil ${release.ours}, installed with ${release.how}. ` +
+      (release.checkout ? `It is built again from that checkout as it stands: pull it first to have ${release.latest}. ` : "") +
+      "The daemon is restarted on the new version; sessions and work in flight are kept.",
+    yes: "Update",
+    no: "Not now",
+  });
+  if (!yes) return;
+  renewing = "updating…";
+  drawDaemon();
+  const done = await call("update_run");
+  renewing = "";
+  await readDaemon();
+  if (!done) return;
+  if (!done.changed) return trouble(done.said || "nothing was changed", true);
+  release = { ...release, newer: false };
+  drawDaemon();
+  const again = await ask({
+    title: `narsil ${done.version} is installed`,
+    text: "The daemon is running it already. This window is the old narsil until it is opened again.",
+    yes: "Open it again",
+    no: "Later",
+  });
+  if (again) call("reopen");
+}
+
+$("daemon").onclick = (e) => {
+  if (renewing) return;
+  const d = daemon;
+  const items = [
+    { note: !d ? "The daemon" : d.up ? `Daemon · narsil ${d.version} · up ${lasted(d.uptime)}${d.working ? ` · ${d.working} at work` : ""}` : `The daemon is not answering` },
+    d?.stale && { note: d.stale, warn: true },
+    null,
+    { label: d?.up === false ? "Start the daemon" : "Restart the daemon", run: restartDaemon },
+    release?.newer ? { label: `Update to ${release.latest}…`, run: updateNarsil } : { label: "Check for updates", run: () => checkRelease(true) },
+  ].filter((it) => it !== undefined && it !== false);
+  menu(e, items);
+};
+$("update").onclick = updateNarsil;
 
 (async () => {
   const start = await call("boot");
@@ -2420,7 +2531,8 @@ listen("narsil:lost", async (event) => {
   mac = start.mac;
   document.body.classList.toggle("mac", mac);
   setSide(kept.get("side", true));
-  $("about").textContent = `narsil ${start.version}`;
+  version = start.version;
+  drawDaemon();
   $("where").textContent = cwd;
   const hint = $("hint");
   hint.append(el("kbd", "", "/"), document.createTextNode(" or "), el("kbd", "", mac ? "⌘K" : "Ctrl+K"), document.createTextNode(" for everything narsil can do"));
@@ -2449,6 +2561,12 @@ listen("narsil:lost", async (event) => {
   readVault();
   grow();
   // A daemon older than this window is said to be: it does nothing new until it is restarted.
-  invoke("stale").then((word) => word && trouble(word), () => {});
+  readDaemon().then((d) => d.stale && trouble(d.stale));
+  setInterval(readDaemon, 20000);
+  // Whether there is a newer narsil: asked once the window is up, and a few times a day after.
+  if (start.checks) {
+    setTimeout(() => checkRelease(false), 4000);
+    setInterval(() => checkRelease(false), 6 * 3600 * 1000);
+  }
   for (const typed of (start.demo || "").split(";;").map((t) => t.trim()).filter(Boolean)) await run(typed);
 })();

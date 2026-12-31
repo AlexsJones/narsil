@@ -99,6 +99,17 @@ output, sending and interrupting, and approvals; and around those:
 - **Deleting every session** is *Delete all…* at the top of `/sessions`, and in the menu of
   any session in the sidebar. It says how many go and asks first; sessions at work are left,
   and goals still being worked on are cancelled.
+- **The daemon's light** is at the foot of the sidebar, beside the version: green while the
+  daemon answers, amber when the daemon is an older narsil than the window, red when it does
+  not answer. A click says which narsil the daemon is and how long it has been up, and
+  restarts it (sessions and work in flight are kept). When the daemon goes away under an open
+  window (restarted from a terminal, updated) the window takes up with the next one by itself.
+- **Updating from the window.** When there is a newer release an arrow glows beside the light.
+  A click asks first, then updates narsil the way it was installed (as `narsil update` does:
+  Homebrew, cargo, or the release's binary), restarts the daemon on the new version, and
+  offers to open the window again, which is the old program until it is. To know of a newer
+  release the window asks GitHub for the latest one when it opens and a few times a day;
+  *Check for updates* in the light's menu asks at once.
 - **The bar over the conversation** says where the session works and with which model, and both
   are for clicking: the model opens the choosing of another, and the directory opens the system's
   own window for choosing one (as `/cd` with nothing after it does). With no session yet, the

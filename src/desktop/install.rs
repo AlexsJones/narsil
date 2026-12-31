@@ -116,6 +116,32 @@ pub fn keep_listed() {
     }
 }
 
+/// Start narsil's window again, as a program of its own that outlives this one, on
+/// `session` if one is given. It is started by a name an update does not move: the
+/// file this program was started from may be gone.
+pub fn open_again(session: Option<&str>) -> Result<()> {
+    let exe = std::env::current_exe().context("finding this program")?;
+    let mut again = match bundle_of(&exe).filter(|_| cfg!(target_os = "macos")) {
+        // A Mac's application is opened as one, so that it is the application that runs.
+        Some(app) => {
+            let mut open = std::process::Command::new("open");
+            open.arg("-n").arg(app).arg("--args");
+            open
+        }
+        None => {
+            let named = stable(&exe);
+            std::process::Command::new(if named.is_file() { named } else { crate::service::program() })
+        }
+    };
+    again.arg("ui");
+    if let Some(session) = session {
+        again.args(["--session", session]);
+    }
+    again.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    again.spawn().context("opening narsil again")?;
+    Ok(())
+}
+
 /// The file that says narsil was taken from among the applications on purpose.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn unlisted() -> PathBuf {
@@ -203,7 +229,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// version in a folder of its own and a link to the current one in its `bin`:
 /// the entry is to start the link, or the icon would stop working at the next
 /// update. Failing a link, the program is named as it is.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn stable(exe: &Path) -> PathBuf {
     let home = home();
     let mut places: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
@@ -213,7 +238,6 @@ fn stable(exe: &Path) -> PathBuf {
     stable_among(exe, &places)
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn stable_among(exe: &Path, places: &[PathBuf]) -> PathBuf {
     places
         .iter()

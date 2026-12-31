@@ -27,6 +27,23 @@ pub enum Install {
     Standalone { exe: PathBuf },
 }
 
+impl Install {
+    /// How it was installed, in words.
+    pub fn how(&self) -> String {
+        match self {
+            Install::Brew { prefix } => format!("Homebrew ({})", prefix.display()),
+            Install::Cargo { source: Source::Path(dir), .. } => format!("cargo, from the checkout at {}", dir.display()),
+            Install::Cargo { source: Source::Git(url), .. } => format!("cargo, from {url}"),
+            Install::Standalone { exe } => format!("a downloaded binary at {}", exe.display()),
+        }
+    }
+
+    /// Built from a checkout, it is updated to whatever the checkout holds, not to a release.
+    pub fn of_a_checkout(&self) -> bool {
+        matches!(self, Install::Cargo { source: Source::Path(_), .. })
+    }
+}
+
 /// What `cargo install` built from.
 #[derive(Debug, PartialEq)]
 pub enum Source {
@@ -48,6 +65,12 @@ pub fn detect(exe: &Path) -> Install {
         if let Some(at) = text.find(marker) {
             return Install::Brew { prefix: PathBuf::from(&text[..at]) };
         }
+    }
+    // A Mac's application is moved out of Homebrew's folder to where applications are
+    // kept: it is Homebrew's all the same, if Homebrew has a narsil.
+    let brews = ["/opt/homebrew", "/usr/local"].iter().map(Path::new).find(|prefix| prefix.join("Caskroom/narsil").is_dir());
+    if let Some(prefix) = brews.filter(|_| text.contains(".app/Contents/MacOS/")) {
+        return Install::Brew { prefix: prefix.to_path_buf() };
     }
     // cargo keeps a record of what it installed, beside the `bin` folder.
     if let Some(root) = exe.parent().filter(|bin| bin.file_name().is_some_and(|n| n == "bin")).and_then(Path::parent) {
@@ -160,7 +183,7 @@ async fn replace_from_release(version: &str, exe: &Path) -> Result<()> {
     let name = asset_name(version)?;
     // An application of a Mac is a folder, signed as a whole: its program is not swapped for another.
     if exe.to_string_lossy().contains(".app/Contents/MacOS/") {
-        bail!("this is narsil.app, which is updated whole: put the narsil.app of {name} (from the release's page) in its place, or install narsil with Homebrew, which keeps it up to date. Nothing was changed.");
+        bail!("this is narsil.app, which is updated whole. One made with `narsil ui --install` is made again by `narsil update` in a terminal; otherwise put the narsil.app of {name} (from the release's page) in its place, or install narsil with Homebrew, which keeps it up to date. Nothing was changed.");
     }
     let base = format!("https://github.com/{}/releases/download/v{version}", repository());
     let client = http()?;
@@ -243,16 +266,15 @@ pub async fn update(paths: &Paths, opts: Opts) -> Result<()> {
     let install = detect(&exe);
     let current = crate::VERSION;
     // Where the program will be once updated: Homebrew moves it to a folder named for the new version.
-    let (how, launcher) = match &install {
-        Install::Brew { prefix } => (format!("Homebrew ({})", prefix.display()), prefix.join("bin/narsil")),
-        Install::Cargo { root, source: Source::Path(dir) } => (format!("cargo, from the checkout at {}", dir.display()), root.join("bin/narsil")),
-        Install::Cargo { root, source: Source::Git(url) } => (format!("cargo, from {url}"), root.join("bin/narsil")),
-        Install::Standalone { exe } => (format!("a downloaded binary at {}", exe.display()), exe.clone()),
+    let launcher = match &install {
+        Install::Brew { prefix } => prefix.join("bin/narsil"),
+        Install::Cargo { root, .. } => root.join("bin/narsil"),
+        Install::Standalone { exe } => exe.clone(),
     };
-    println!("narsil {current}, installed with {how}");
+    println!("narsil {current}, installed with {}", install.how());
 
     // A checkout is updated to whatever it holds; everything else to the latest release.
-    let from_checkout = matches!(install, Install::Cargo { source: Source::Path(_), .. });
+    let from_checkout = install.of_a_checkout();
     let latest = if from_checkout { None } else { Some(latest_release().await?) };
     if let Some(latest) = &latest {
         if !newer(latest, current) {
