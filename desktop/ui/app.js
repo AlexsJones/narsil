@@ -1979,7 +1979,9 @@ function superBar() {
         return tab;
       }),
     );
-    tabs.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    // The first section is shown from the start of the row, not from wherever it was left.
+    if (bar.section === 0 || want.query) tabs.scrollLeft = 0;
+    else tabs.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   bar.picks = barPicks(want);
