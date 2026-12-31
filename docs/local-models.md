@@ -50,6 +50,9 @@ llama-server -hf unsloth/Qwen3.6-27B-GGUF:Q4_K_M -c 32768 -ngl all --jinja --por
 narsil setup --provider local --base-url http://127.0.0.1:8080/v1
 ```
 
+Or, if narsil is not set up yet, open `narsil ui`: it finds a server running on this machine and
+offers it.
+
 Setup reads the context size from the server and sets the conversation to be compacted before it is
 reached. `/model` then switches between the local model and any other.
 

@@ -2663,5 +2663,7 @@ $("update").onclick = updateNarsil;
     setTimeout(() => checkRelease(false), 4000);
     setInterval(() => checkRelease(false), 6 * 3600 * 1000);
   }
+  // Not set up yet: that comes before anything else can be done here.
+  if (start.setup) welcome(start.setup);
   for (const typed of (start.demo || "").split(";;").map((t) => t.trim()).filter(Boolean)) await run(typed);
 })();

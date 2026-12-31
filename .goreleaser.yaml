@@ -127,7 +127,7 @@ release:
     brew install AlexsJones/narsil/narsil
     ```
 
-    macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Then `narsil setup`.
+    macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Then `narsil ui`, or `narsil setup` to stay in the terminal.
 
     `narsil` opens it in the terminal and `narsil ui` in a window of its own; on a Mac the window is also narsil.app.
 

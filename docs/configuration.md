@@ -23,7 +23,8 @@ and after the next compaction. `config.toml` applies after `narsil restart` or `
 select, and use tab to choose what the selection applies to: this session, new sessions
 (`[model] default`) or subagents (`[model] subagent`). `/model haiku` opens the list already filtered,
 and a full `/model provider/model-id` switches at once. `/provider` lists the providers and
-`/provider <name>` one provider's models. Providers are added with `narsil setup`.
+`/provider <name>` one provider's models. The first is chosen when narsil is set up, in
+[the window](desktop.md#the-first-opening) or with `narsil setup`; more are added with `narsil setup`.
 
 A session can change model at any time, including to another provider. The transcript records the
 change, so the new model knows the earlier turns were not its own, and reasoning signed by the old
