@@ -61,6 +61,9 @@ Every employer appears on /work with role, dates and one line on what I did.
 
 `narsil work` prints the graph for the current directory; the TUI side panel shows it live.
 
+For when a goal is needed and how to stay in charge of work in flight, see
+[Goals and work, in practice](goals.md).
+
 ## Without a goal
 
 Work does not have to be given as a goal to be laid out. Ask for something in passing ("build me a
