@@ -450,10 +450,8 @@ main > header {
   flex-direction: column;
   border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
   border-radius: 16px;
-  /* All but solid: where the page behind cannot be blurred, it must not show through as print. */
-  background: color-mix(in srgb, var(--field) 97%, transparent);
-  -webkit-backdrop-filter: blur(26px) saturate(1.7);
-  backdrop-filter: blur(26px) saturate(1.7);
+  /* Solid: the conversation behind showed through anything less as faint print over the commands. */
+  background: var(--field);
   box-shadow: 0 20px 54px rgba(0, 0, 0, 0.3), 0 0 70px -18px color-mix(in srgb, var(--accent) 60%, transparent);
   overflow: hidden;
   z-index: 5;
