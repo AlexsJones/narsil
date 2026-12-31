@@ -92,6 +92,13 @@ output, sending and interrupting, and approvals; and around those:
   in front (`NARSIL_UI_QUIET` silences it), links opened in the browser, the window named after its
   conversation, its size kept between openings, and Ctrl +/-/0 to draw everything larger or smaller.
 
+- **Work is the session's own.** The side panel lists what this session and its subagents
+  planned or worked on, in the trees it belongs to, and not what other sessions in the same
+  directory are doing. *This directory* beside it lists all of it, and says how much more
+  there is.
+- **Deleting every session** is *Delete all…* at the top of `/sessions`, and in the menu of
+  any session in the sidebar. It says how many go and asks first; sessions at work are left,
+  and goals still being worked on are cancelled.
 - **The bar over the conversation** says where the session works and with which model, and both
   are for clicking: the model opens the choosing of another, and the directory opens the system's
   own window for choosing one (as `/cd` with nothing after it does). With no session yet, the

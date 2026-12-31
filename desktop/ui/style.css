@@ -1066,3 +1066,11 @@ body:not(.noside) #side-toggle { color: var(--accent); }
 #place:hover, #place:focus-visible, #meta .model:hover, #meta .model:focus-visible, #where:hover, #where:focus-visible { background: var(--hover); color: var(--text); }
 #place:empty { display: none; }
 #where { display: inline-block; }
+
+/* ---- whose work the panel lists ------------------------------------------------------- */
+
+.scope { display: flex; gap: 4px; margin: 0 0 8px; }
+.scope button { padding: 1px 9px; border: 1px solid var(--line); border-radius: 999px; background: none; color: var(--soft); font-size: 11px; }
+.scope button:hover { color: var(--text); background: var(--hover); }
+.scope button.on { border-color: transparent; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.row-acts button.danger { color: var(--bad); }

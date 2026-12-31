@@ -303,6 +303,20 @@ pub fn last_sessions(store: &Store, project: &str) -> Result<HashMap<String, Str
     Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
 }
 
+/// The items that any of `sessions` did something to: planned, took, noted, finished.
+#[cfg(feature = "desktop")]
+pub fn touched_by(store: &Store, sessions: &[String]) -> Result<std::collections::HashSet<String>> {
+    let db = store.conn();
+    let mut stmt = db.prepare("SELECT DISTINCT item FROM work_events WHERE session = ?1")?;
+    let mut touched = std::collections::HashSet::new();
+    for session in sessions {
+        for item in stmt.query_map(params![session], |r| r.get::<_, String>(0))? {
+            touched.insert(item?);
+        }
+    }
+    Ok(touched)
+}
+
 /// For each item a session touched, the latest place in its transcript where it did.
 pub fn anchors(store: &Store, session: &str) -> Result<HashMap<String, i64>> {
     let db = store.conn();
