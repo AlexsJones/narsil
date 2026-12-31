@@ -118,7 +118,9 @@ with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl
 - **The daemon's light** is at the foot of the sidebar, beside the version: green while the
   daemon answers, amber when the daemon is an older narsil than the window, red when it does
   not answer. A click says which narsil the daemon is and how long it has been up, and
-  restarts it (sessions and work in flight are kept). When the daemon goes away under an open
+  restarts it (sessions and work in flight are kept). An older daemon is told of in words
+  once, as the window opens; after that the amber light, with the daemon's version beside
+  it, is what says so. When the daemon goes away under an open
   window (restarted from a terminal, updated) the window takes up with the next one by itself.
 - **Updating from the window.** When there is a newer release an arrow glows beside the light.
   A click asks first, then updates narsil the way it was installed (as `narsil update` does:
