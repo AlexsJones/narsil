@@ -187,6 +187,19 @@ pub fn current_user() -> String {
         .unwrap_or_default()
 }
 
+/// A line of `text` from round where `word` first is in it, `width` letters or so
+/// long, with a mark at each end that is not an end of the text.
+pub fn round_the_word(text: &str, word: &str, width: usize) -> String {
+    let letters: Vec<char> = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let lower: Vec<char> = letters.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let word: Vec<char> = word.chars().collect();
+    let at = if word.is_empty() { 0 } else { lower.windows(word.len()).position(|w| w == word.as_slice()).unwrap_or(0) };
+    let from = at.saturating_sub(width / 3);
+    let to = (from + width).min(letters.len());
+    let line: String = letters[from..to].iter().collect();
+    format!("{}{}{}", if from > 0 { "…" } else { "" }, line.trim(), if to < letters.len() { "…" } else { "" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +230,17 @@ mod tests {
         let b = new_id();
         assert_eq!(a.len(), 8);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn what_was_said_is_shown_round_the_word_looked_for() {
+        assert_eq!(round_the_word("add retry with backoff", "backoff", 90), "add retry with backoff");
+        let long = format!("{}\nthe Backoff waits\thalf a second {}", "a".repeat(200), "b".repeat(200));
+        let shown = round_the_word(&long, "backoff", 60);
+        assert!(shown.starts_with('…') && shown.ends_with('…'), "{shown}");
+        assert!(shown.contains("the Backoff waits half a second"), "{shown}");
+        assert!(shown.chars().count() <= 62, "{shown}");
+        // A word that is not there, or none: from the start.
+        assert_eq!(round_the_word("déjà vu, again", "", 7), "déjà vu…");
     }
 }

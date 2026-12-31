@@ -239,6 +239,14 @@ enum SessionsCmd {
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: i64,
     },
+    /// Find the sessions in which something was said, by you or by the agent
+    Find {
+        /// The words to look for: a session is found when one message has them all
+        #[arg(required = true)]
+        words: Vec<String>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Print a session's transcript
     Show { id: String },
     /// Delete a session and its subagents
@@ -1036,6 +1044,20 @@ async fn cmd_sessions(paths: &Paths, cmd: SessionsCmd) -> Result<()> {
             println!("{:<8}  {:<11} {:<12} {:>4}  {:>6}  {}", "id", "state", "kind", "age", "ctx", "title");
             for s in sessions {
                 println!("{}", session_line(&s));
+            }
+            println!("\nresume with: narsil resume <id>");
+        }
+        SessionsCmd::Find { words, limit } => {
+            let words: Vec<String> = words.iter().flat_map(|w| w.split_whitespace()).map(str::to_lowercase).collect();
+            let found = store.sessions_saying(&words, limit)?;
+            if found.is_empty() {
+                println!("no session says that");
+                return Ok(());
+            }
+            println!("id        state       kind          age     ctx  title");
+            for (s, _, said) in &found {
+                println!("{}", session_line(s));
+                println!("          {}", crate::secrets::kept(&crate::util::round_the_word(said, &words[0], 100)));
             }
             println!("\nresume with: narsil resume <id>");
         }
