@@ -12,7 +12,7 @@ mod keys;
 mod mcp;
 mod ssh;
 mod models;
-mod packs;
+pub(crate) mod packs;
 mod packview;
 pub(crate) mod quick;
 mod render;

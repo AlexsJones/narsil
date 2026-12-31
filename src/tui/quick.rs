@@ -93,7 +93,10 @@ pub const SECTIONS: &[Section] = &[
     section("System", &["/doctor", "/config", "/reload", "/keys", "/mcp", "/packs", "/daemonrestart", "/help"]),
 ];
 
-static WITH_PACKS: std::sync::OnceLock<&'static [Section]> = std::sync::OnceLock::new();
+#[cfg(not(test))]
+static WITH_PACKS: super::complete::Shared<&'static [Section]> = super::complete::Shared::new(SECTIONS);
+#[cfg(test)]
+thread_local!(static WITH_PACKS: std::cell::Cell<&'static [Section]> = const { std::cell::Cell::new(SECTIONS) });
 
 /// The sections with the packs' commands after them: a section to each pack
 /// while there are digits to go round (one to a section), or else one for all.
@@ -112,12 +115,12 @@ pub fn add_packs(packs: &[crate::pack::Pack]) {
         let every: Vec<&'static str> = packs.iter().flat_map(|p| names(p)).collect();
         all.push(section("Packs", Box::leak(every.into_boxed_slice())));
     }
-    let _ = WITH_PACKS.set(Box::leak(all.into_boxed_slice()));
+    WITH_PACKS.set(Box::leak(all.into_boxed_slice()));
 }
 
 /// Every section: narsil's own (`SECTIONS`), then the packs'.
 pub fn sections() -> &'static [Section] {
-    WITH_PACKS.get().copied().unwrap_or(SECTIONS)
+    WITH_PACKS.get()
 }
 
 /// The section of the commands run last, in front of the others once there are any.

@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use tauri::AppHandle;
 
-use super::{Desk, Talk, native, session_row};
+use super::{Desk, Talk, native, packs, session_row};
 use crate::config::Config;
 use crate::proto::{Command, ProviderModels};
 use crate::telemetry::fmt_ms;
@@ -36,7 +36,7 @@ pub(super) const NOT_YET: &[&str] = &[];
 
 // ---- what a sheet is made of ---------------------------------------------------
 
-fn sheet(id: &str, title: &str, blocks: Vec<Value>) -> Value {
+pub(super) fn sheet(id: &str, title: &str, blocks: Vec<Value>) -> Value {
     json!({ "sheet": { "id": id, "title": title, "blocks": blocks } })
 }
 
@@ -63,11 +63,11 @@ fn table(title: &str, columns: &[&str], rows: Vec<Vec<String>>) -> Value {
     json!({ "type": "table", "title": title, "columns": columns, "rows": rows })
 }
 
-fn text(title: &str, body: impl Into<String>, mono: bool) -> Value {
+pub(super) fn text(title: &str, body: impl Into<String>, mono: bool) -> Value {
     json!({ "type": "text", "title": title, "text": body.into(), "mono": mono })
 }
 
-fn list(title: &str, items: Vec<Value>) -> Value {
+pub(super) fn list(title: &str, items: Vec<Value>) -> Value {
     json!({ "type": "list", "title": title, "items": items })
 }
 
@@ -539,84 +539,6 @@ async fn trace_step(desk: &Desk, arg: &str) -> Result<Value> {
         .map(|(tone, line)| json!([match tone { Tone::Head => "head", Tone::Label => "label", Tone::Text => "text", Tone::Dim => "dim", Tone::Bad => "bad" }, line]))
         .collect();
     Ok(json!({ "step": { "id": id, "lines": lines } }))
-}
-
-fn packs(desk: &Desk, said: Option<String>) -> Value {
-    let items: Vec<Value> = crate::pack::scan(&desk.paths)
-        .into_iter()
-        .map(|l| {
-            let mut about = Vec::new();
-            match &l.pack {
-                Ok(p) => {
-                    if !p.description.is_empty() {
-                        about.push(p.description.clone());
-                    }
-                    about.extend(p.commands.iter().map(|c| format!("{} {}", c.name, c.args).trim_end().to_string()));
-                }
-                Err(e) => about.push(format!("It could not be read: {e}")),
-            }
-            about.push(l.entry.source.clone());
-            let switch = if l.entry.enabled { ("Switch off", "off") } else { ("Switch on", "on") };
-            json!({
-                "title": l.name,
-                "sub": about.join("\n"),
-                "badge": if l.entry.enabled { "on" } else { "off" },
-                "on": l.entry.enabled,
-                "bad": l.pack.is_err(),
-                "actions": [{ "label": switch.0, "run": format!("//pack {} {}", switch.1, l.name) }],
-            })
-        })
-        .collect();
-    let mut blocks = Vec::new();
-    if let Some(said) = said.filter(|s| !s.trim().is_empty()) {
-        blocks.push(text("", said, false));
-    }
-    if items.is_empty() {
-        blocks.push(text("", "No packs yet. `narsil pack add <git url or directory>` adds one.", false));
-    } else {
-        blocks.push(list("", items));
-        blocks.push(text("", "Adding, updating and removing a pack is `narsil pack` in a terminal for now.", false));
-    }
-    sheet("packs", "Packs", blocks)
-}
-
-/// What a pack command has to say, kept to be shown when it is done.
-#[derive(Default)]
-struct Said(std::sync::Mutex<Vec<String>>);
-
-impl crate::pack::Ui for Said {
-    fn say(&self, text: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string());
-    }
-    fn alert(&self, text: &str) {
-        self.say(text);
-    }
-    fn confirm(&self, _question: &str) -> Result<bool> {
-        // Switching a pack on or off asks nothing. What would ask (adding one, with a
-        // build to run) is not done from here.
-        Ok(false)
-    }
-    fn terminal(&self) -> bool {
-        false
-    }
-}
-
-async fn pack_switch(desk: &Desk, app: &AppHandle, name: &str, on: bool) -> Result<Value> {
-    let (paths, name) = (desk.paths.clone(), name.to_string());
-    // The pack code is not written to be moved between threads: it gets one of its own.
-    let said = tokio::task::spawn_blocking(move || {
-        let said = Said::default();
-        let done = tokio::runtime::Handle::current().block_on(crate::pack::enable(&paths, &name, on, &said));
-        let mut lines = said.0.into_inner().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = done {
-            lines.push(format!("{e:#}"));
-        }
-        lines.join("\n")
-    })
-    .await?;
-    // The daemon reads the packs when it reads its configuration.
-    let _ = desk.conn(app).await?.call(Command::Reload).await;
-    Ok(packs(desk, Some(said)))
 }
 
 fn sessions(desk: &Desk) -> Result<Value> {
@@ -1171,7 +1093,9 @@ pub(super) async fn bar(desk: &Desk, app: &AppHandle, choices: Option<&str>) -> 
         }
     }
     let pairs = |v: Vec<(&str, String)>| v.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>();
-    Ok(json!({ "off": pairs(off.into_iter().map(|(k, v)| (k, v.to_string())).collect()), "state": pairs(state) }))
+    // A pack added from a terminal, say, since the window was last told what there is.
+    let changed = desk.packs.take_up(&desk.paths).then(packs::commands);
+    Ok(json!({ "offered": changed, "off": pairs(off.into_iter().map(|(k, v)| (k, v.to_string())).collect()), "state": pairs(state) }))
 }
 
 /// A directory of this machine: its folders, then its files. A folder opens; a file is shown.
@@ -1778,7 +1702,7 @@ fn pack_shown(said: &Value, server: &str, title: &str) -> Value {
             json!({ "cells": cells, "status": r["status"].as_str().unwrap_or(""), "run": run })
         })
         .collect::<Vec<_>>();
-    let mut blocks = vec![json!({ "type": "table", "title": "", "columns": columns, "rows": rows })];
+    let mut blocks = vec![json!({ "type": "table", "title": "", "columns": columns, "rows": rows, "words": true })];
     let notes: Vec<String> = view["notes"].as_array().into_iter().flatten().map(words).collect();
     if !notes.is_empty() {
         blocks.push(text("", notes.join("\n"), false));
@@ -1832,11 +1756,8 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
         "/stats" => stats(desk).await,
         "/trace" | "//trace" => trace(desk, arg).await,
         "//tracestep" => trace_step(desk, arg).await,
-        "/packs" => Ok(packs(desk, None)),
-        "//pack" => match arg.split_once(' ') {
-            Some((switch @ ("on" | "off"), name)) => pack_switch(desk, app, name, switch == "on").await,
-            _ => bail!("that is not something the window does to a pack"),
-        },
+        "/packs" => Ok(packs::sheet(desk)),
+        "//pack" => packs::run(desk, app, arg).await,
         "/sessions" | "/resume" if arg.is_empty() => sessions(desk),
         "/resume" | "//open" => {
             let id = desk.store.resolve_session(arg)?;

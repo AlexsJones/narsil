@@ -23,6 +23,7 @@ use crate::view::{self, Item, Transcript};
 
 pub mod install;
 mod native;
+mod packs;
 mod sheets;
 
 /// What `narsil ui` was asked to open.
@@ -340,6 +341,8 @@ struct Desk {
     place: Mutex<Option<String>>,
     /// What `/voice` is recording, while it is.
     recorder: Mutex<Option<crate::voice::Recorder>>,
+    /// What is being done to the packs, or was last: see `packs`.
+    packs: Arc<packs::Packs>,
     /// The cluster as `/kubenodes` last read it: what a node or a pod opened from it is drawn from.
     #[cfg(feature = "k8s")]
     cluster: Mutex<Option<crate::tui::k8sview::Cluster>>,
@@ -483,7 +486,7 @@ impl Desk {
         };
         let work = crate::work::load(&self.store, Some(&project)).unwrap_or_default();
         let agents = match &session {
-            Some(s) => self.store.subagents(&s.root_id).unwrap_or_default(),
+            Some(s) => at_work(&self.store, self.store.subagents(&s.root_id).unwrap_or_default()),
             None => Vec::new(),
         };
         // Where in this conversation each item was last touched, and for the ones it
@@ -1017,22 +1020,57 @@ async fn zoom(app: AppHandle, level: f64) -> Result<(), String> {
     window.set_zoom(level.clamp(0.5, 3.0)).map_err(|e| e.to_string())
 }
 
+/// For the documentation's pictures, beside NARSIL_UI_DEMO: with NARSIL_UI_DRIVE naming a
+/// file, a debug build runs each line added to it as a script in the page. A Mac has no
+/// WebDriver for a window like this one, and this is what docs/screenshots/desktop-mac.py
+/// drives it with.
+fn drive(window: tauri::WebviewWindow) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(file) = std::env::var_os("NARSIL_UI_DRIVE") else { return };
+    std::thread::spawn(move || {
+        let mut done = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            // Only whole lines: the last may still be being written.
+            let whole = text.rfind('\n').map_or(0, |at| at + 1);
+            for line in text.get(done..whole).unwrap_or_default().lines() {
+                if window.eval(line).is_err() {
+                    return;
+                }
+            }
+            done = done.max(whole);
+        }
+    });
+}
+
+/// The subagents, with those at work said to be. The record of one that has started and not
+/// ended reads as cut off, which it is only if its session is not running.
+fn at_work(store: &Store, mut agents: Vec<crate::store::AgentInfo>) -> Vec<crate::store::AgentInfo> {
+    for a in agents.iter_mut().filter(|a| a.state == "interrupted" && a.ended_at == 0) {
+        if store.require_session(&a.id).is_ok_and(|s| s.run_state == "running") {
+            a.state = "running".into();
+        }
+    }
+    agents
+}
+
 /// Open the window and stay until it is closed. Runs on the thread it is called
 /// from, which on macOS has to be the first.
 pub fn run(open: Open) -> Result<()> {
     let paths = Paths::resolve();
     paths.ensure()?;
     let store = Store::open(&paths.db_file())?;
-    let desk = Desk { paths, open, store, conn: Arc::new(Mutex::new(None)), opening: Mutex::new(()), restarting: Arc::new(AtomicBool::new(false)), shells: AtomicU64::new(0), talk: Arc::new(Mutex::new(Talk::default())), pending_model: Mutex::new(None), pending_mode: Mutex::new(None), place: Mutex::new(None), recorder: Mutex::new(None), #[cfg(feature = "k8s")] cluster: Mutex::new(None) };
+    let desk = Desk { paths, open, store, conn: Arc::new(Mutex::new(None)), opening: Mutex::new(()), restarting: Arc::new(AtomicBool::new(false)), shells: AtomicU64::new(0), talk: Arc::new(Mutex::new(Talk::default())), pending_model: Mutex::new(None), pending_mode: Mutex::new(None), place: Mutex::new(None), recorder: Mutex::new(None), packs: Arc::default(), #[cfg(feature = "k8s")] cluster: Mutex::new(None) };
     // The cluster is read through the context the TUI was last told to use.
     #[cfg(feature = "k8s")]
     if let Some(choice) = crate::config::Config::load(&desk.paths).ok().and_then(|cfg| crate::k8s::resolve(&cfg.tui.kube_context).ok()) {
         crate::k8s::choose(choice);
     }
     // The packs' own commands are offered beside narsil's.
-    let packs = crate::pack::load(&desk.paths);
-    crate::tui::complete::add_packs(&packs);
-    crate::tui::quick::add_packs(&packs);
+    desk.packs.take_up(&desk.paths);
     let (width, height) = native::size_kept(&desk.paths).unwrap_or((1180.0, 780.0));
     let kept_in = desk.paths.clone();
     native::name_the_application();
@@ -1055,7 +1093,8 @@ pub fn run(open: Open) -> Result<()> {
             // top and the traffic lights sit in it, as in the system's own applications.
             #[cfg(target_os = "macos")]
             let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
-            window.build()?;
+            let window = window.build()?;
+            drive(window);
             Ok(())
         })
         .on_window_event(move |window, event| {
@@ -1094,6 +1133,22 @@ mod tests {
         assert_eq!(shown(&["plan"]), ["a", "b", "b1", "plan"]);
         assert_eq!(shown(&["b1"]), ["b", "b1", "plan"]);
         assert!(shown(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_subagent_at_work_is_not_said_to_be_interrupted() {
+        let store = Store::open_memory().unwrap();
+        let parent = store.create_session(crate::store::NewSession { cwd: "/w".into(), model: "p/m".into(), ..Default::default() }).unwrap();
+        let child = store.create_session(crate::store::NewSession { parent: Some(parent.clone()), kind: "subagent".into(), cwd: "/w".into(), model: "p/m".into(), ..Default::default() }).unwrap();
+        store.subagent_add(&child.id, "call_1", "write the lexer", "").unwrap();
+        let state = || at_work(&store, store.subagents(&parent.id).unwrap())[0].state.clone();
+        assert_eq!(state(), "queued");
+        store.subagent_started(&child.id).unwrap();
+        store.set_run_state(&child.id, "running").unwrap();
+        assert_eq!(state(), "running");
+        // The daemon went away in the middle of it.
+        store.mark_running_as_interrupted().unwrap();
+        assert_eq!(state(), "interrupted");
     }
 
     #[test]
