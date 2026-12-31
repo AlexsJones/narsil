@@ -12,7 +12,7 @@ It is the same program. The window is a client of the daemon, as the TUI is, so 
 same ones: start something in the terminal and open it in the window, or the other way round. Closing
 the window stops nothing; the daemon carries on.
 
-![The window: sessions and the vault's notes on the left, the conversation, and the plan with its subagents on the right](img/desktop.png)
+![The window on a Mac: sessions and the vault's notes on the left, the conversation, and the plan with its subagents on the right](img/mac.png)
 
 ## Installing it
 
@@ -140,6 +140,7 @@ with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl
 - **Settings.** `/config` lists every setting of config.toml with its help. A switch is clicked, the
   rest are typed; each is kept in the file as it is changed and read by the daemon at once, what
   narsil will not have is said and put back, and Default returns one to how narsil comes.
+- **Packs.** `/packs` does all that `narsil pack` does: see [Packs](#packs) below.
 - **Sheets that go deeper.** A row of a pack's table opens the page behind it, a node of
   `/kubenodes` opens its pods, warnings and accelerators, a pod its containers and their logs. The
   arrow in the sheet's corner (Alt+←) goes back to where it was opened from, at the place and
@@ -158,7 +159,33 @@ with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl
 - **Long lines** in a file, a log or a pod's output are folded to the width of the sheet. "Wrap
   lines" over the text lets them run on instead, to be scrolled along; the choice is kept.
 
-![The trace: the steps on the left, the step chosen on the right](img/desktop-trace.png)
+![The trace: the steps on the left, the step chosen on the right](img/mac-trace.png)
+
+### Packs
+
+`/packs` lists the [packs](packs.md) added, and is where they are looked after. **Add a pack** takes a
+repository (`owner/repo`, a git url, or a directory) and, if it is not to be the default branch, a
+branch or tag. The pack is cloned and what it will run on your machine is shown; nothing of it is
+kept until you say you trust it.
+
+![Adding the demo pack: its MCP server, its commands and its context listed, over the question whether to trust it](img/mac-pack-trust.png)
+
+A click on a pack opens it: its commands (one that needs nothing more said runs at a click, the
+others are put in the message to be finished), its servers, and its context. There it is
+switched off and on, updated, moved to another branch or tag, and removed. An update or a move shows
+what changed and asks again. A clone or a build goes on if the sheet is closed, and `/packs`
+comes back to it.
+
+![The demo pack: its two commands, the server and the context it brings, the branch it goes by, and the buttons to switch it off, update and remove it](img/mac-pack.png)
+
+A pack's commands are there as soon as it is added, in the super bar under the pack's name, and gone
+as soon as it is switched off; one added with `narsil pack add` in a terminal is taken up when the
+bar is next opened. A command that returns a [view](packs.md#drawing-a-view) is drawn as a table, whose rows open.
+
+![The demo pack's sites in a table, each with a light for how its machines stand](img/mac-pack-sites.png)
+
+A repository that asks for a password cannot be reached from the window, as there is nowhere to type
+it: add that one with `narsil pack add` in a terminal.
 
 Every command of the TUI is answered in the window: a test holds each one to be, so a command added
 to the TUI is noticed here.

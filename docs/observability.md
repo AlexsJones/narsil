@@ -12,7 +12,11 @@ narsil trace              # the latest session; or: narsil trace <session or goa
 
 <p align="center"><sub><code>/trace</code> in the TUI. Above, the steps: one line each, with how long the model took to ask for it and how long it took to do. Below, the step under the cursor in full. At the foot, where the time went.</sub></p>
 
-In the window, up and down move through the steps; left and right shut and open a request or a
+<p align="center"><img src="img/mac-trace.png" alt="The trace in the desktop application: the steps and the subagents' steps under them on the left, and on the right the step chosen, with what the tool was called with and what came back" width="880"></p>
+
+<p align="center"><sub>The same trace in <a href="desktop.md">the desktop application</a>.</sub></p>
+
+In the TUI's window, up and down move through the steps; left and right shut and open a request or a
 subagent; page up and down read on through the detail (what the tool was called with, what came
 back, what the model said, its tokens); enter goes to the step in the conversation, opening the
 subagent if it was one's; `e` leaves only what failed; `f` keeps to the latest step while the

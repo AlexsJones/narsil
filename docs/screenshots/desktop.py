@@ -58,8 +58,9 @@ Why not more: the command line is used by people standing on a quay. See [[Feed 
 }
 
 
-def seed(env):
-    """A home with one session in it (a plan, two subagents, an MCP server's tools) and a vault."""
+def seed(env, play=True, wait="2"):
+    """A home with one session in it (a plan, two subagents, an MCP server's tools) and a vault.
+    Without `play` the session is left to be had in the window, its subagents taking `wait` seconds."""
     subprocess.run([BIN, "stop"], env=env, capture_output=True)
     shutil.rmtree(DEMO, ignore_errors=True)
     project = DEMO / "home/tideline"
@@ -73,7 +74,7 @@ def seed(env):
         note.parent.mkdir(parents=True, exist_ok=True)
         note.write_text(text)
     # The subagents take two seconds over their slow step: there is nobody to watch them at it.
-    subprocess.run([sys.executable, str(HERE / "script.py"), str(DEMO / "script.txt"), "2"], check=True, capture_output=True)
+    subprocess.run([sys.executable, str(HERE / "script.py"), str(DEMO / "script.txt"), wait], check=True, capture_output=True)
     subprocess.run([BIN, "setup", "--yes", "--provider", "mock", "--name", "demo", "--model", "scripted"], env=env, check=True, capture_output=True)
     config = DEMO / "nh/config/config.toml"
     lines, table = [], ""
@@ -90,6 +91,8 @@ def seed(env):
     config.write_text("\n".join(lines) + "\n")
     shutil.copy(HERE / "tracker-mcp.sh", DEMO / "tracker-mcp.sh")
     subprocess.run([BIN, "mcp", "add", "tracker", "--", str(DEMO / "tracker-mcp.sh")], env=env, check=True, capture_output=True)
+    if not play:
+        return project, None
     said = subprocess.run([BIN, "run", "add retry with backoff to the client, and cover it with tests"], env=env, cwd=project, check=True, capture_output=True, text=True)
     # `narsil run` ends by naming the session it made, among the steps it writes beside the answer.
     return project, (said.stdout + said.stderr).rsplit("(session ", 1)[1].split(")")[0]

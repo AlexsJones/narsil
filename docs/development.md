@@ -88,6 +88,14 @@ WebKitGTK's WebDriver, taking each picture from what the web view drew. It needs
 build (`cargo build --features desktop`), `WebKitWebDriver` (with WebKitGTK), and a display; under
 `xvfb-run` it needs none of yours.
 
+`docs/screenshots/desktop-mac.py` makes the pictures of it on a Mac (`mac*.png`), each of the real
+window as macOS draws it, and `docs/screenshots/desktop-film.py` films it: the tour at the top of the
+README (`docs/img/mac-tour.gif`) and a clip of each scene, as MP4 and GIF, to post elsewhere. The
+`mac*.png` there now are frames of those clips. The screen has to be unlocked for either. A Mac has
+no WebDriver for the window, so a debug build runs the scripts added to the file `NARSIL_UI_DRIVE`
+names. Both need a debug build (`cargo build --features desktop`) and leave for the terminal to record
+the screen; the film needs macOS 15, ffmpeg and Pillow too.
+
 `docs/screenshots/vault.sh` films the `/vault` window for `docs/img/vault.gif`, with a vault whose
 drive goes away and comes back.
 
