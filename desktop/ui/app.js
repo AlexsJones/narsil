@@ -981,7 +981,8 @@ let troubleTimer;
 
 // A line said over the foot of the window: something that went wrong, or
 // (`said`) something that was done.
-function trouble(text, said) {
+// `said` is a word in passing and not something gone wrong; `ms` is how long it stays.
+function trouble(text, said, ms) {
   const box = $("trouble");
   box.textContent = text;
   box.classList.toggle("said", !!said);
@@ -989,7 +990,7 @@ function trouble(text, said) {
   box.style.bottom = `${$("composer").parentElement.clientHeight - $("composer").offsetTop + 8}px`;
   box.hidden = false;
   clearTimeout(troubleTimer);
-  troubleTimer = setTimeout(() => (box.hidden = true), said ? 3200 : 7000);
+  troubleTimer = setTimeout(() => (box.hidden = true), ms || (said ? 3200 : 7000));
 }
 
 async function call(name, args) {
@@ -2449,17 +2450,29 @@ function lasted(secs) {
   return `${Math.round(secs / 86400)} days`;
 }
 
+// A daemon older than the window is told of in words once, as the window opens, and
+// not again for the same daemon: after that the light is amber and says which it is.
+function sayStale(d) {
+  const which = d.stale ? `${d.version} under ${version}` : "";
+  if (which && kept.get("staleSaid", "") !== which) trouble(d.stale, true, 12000);
+  kept.set("staleSaid", which);
+}
+
 function drawDaemon() {
   const light = $("daemon");
   light.className = renewing ? "busy" : !daemon ? "" : !daemon.up ? "down" : daemon.stale ? "stale" : "up";
-  $("daemon-word").textContent = renewing || `narsil ${version}`;
+  // One that is another narsil than the window is named beside it.
+  const other = daemon?.up && daemon.stale && daemon.version !== version ? ` · daemon ${daemon.version}` : "";
+  $("daemon-word").textContent = renewing || `narsil ${version}${other}`;
   light.title = renewing
     ? ""
     : !daemon
       ? "The daemon"
       : !daemon.up
         ? `The daemon is not answering: ${daemon.word}`
-        : `The daemon is narsil ${daemon.version}, up ${lasted(daemon.uptime)}. Click to restart it.`;
+        : daemon.stale
+          ? `${daemon.stale} Click for more.`
+          : `The daemon is narsil ${daemon.version}, up ${lasted(daemon.uptime)}. Click to restart it.`;
   const up = $("update");
   up.hidden = !release?.newer || !!renewing;
   if (release?.newer) up.title = `narsil ${release.latest} is out: update`;
@@ -2576,7 +2589,7 @@ $("update").onclick = updateNarsil;
   readVault();
   grow();
   // A daemon older than this window is said to be: it does nothing new until it is restarted.
-  readDaemon().then((d) => d.stale && trouble(d.stale));
+  readDaemon().then(sayStale);
   setInterval(readDaemon, 20000);
   // Whether there is a newer narsil: asked once the window is up, and a few times a day after.
   if (start.checks) {
