@@ -2,29 +2,26 @@
 
 <p align="center"><b>Break it. It reforges.</b></p>
 
-<p align="center">A daemon that keeps your agents working through crashes, reboots and closed terminals, on any model, with every step on record. An agent session engine: the work outlives any single run.</p>
+<p align="center">
+  <img src="docs/img/mac-tour.gif" alt="narsil's desktop application on a Mac: a request is typed and worked on, its plan and two subagents ticking off on the right; the trace of every step is walked through; a pack is added, shown and trusted, and its table of sites opened; then the whole window changes colours, theme by theme" width="920">
+</p>
 
 ```sh
 brew install AlexsJones/narsil/narsil && narsil setup
 ```
 
-<p align="center">One line, on macOS and Linux. It installs the terminal program and the desktop application together.</p>
+<p align="center">
+  <img src="docs/img/overview.png" alt="the same narsil in a terminal: the files it is touching on the left, the conversation with each tool call in the middle, and on the right the objective, its plan with two subagents at work, and a meter of what narsil is doing" width="920">
+</p>
+
+<p align="center">A daemon that keeps your agents working through crashes, reboots and closed terminals, on any model, with every step on record. An agent session engine: the work outlives any single run.</p>
+
+One line installs both, on macOS and Linux:
 
 | | macOS | Linux |
 | --- | --- | --- |
-| **In the terminal** (the TUI) | `narsil` | `narsil` |
 | **In a window** (the app) | `narsil ui`, or open **narsil** from Spotlight or the Launchpad (`open -a narsil`) | `narsil ui`, or open **narsil** from your applications |
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/img/overview.png" alt="narsil in a terminal: the files it is touching on the left, the conversation with each tool call in the middle, and on the right the objective, its plan with two subagents at work, and a meter of what narsil is doing"></td>
-    <td width="50%"><img src="docs/img/desktop.png" alt="the same session in narsil's desktop window: sessions and the notes of an Obsidian vault on the left, the conversation in the middle, and the plan and its subagents on the right"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>In the terminal</b><br><code>narsil</code></td>
-    <td align="center"><b>In a window</b><br><code>narsil ui</code>, or the narsil application</td>
-  </tr>
-</table>
+| **In the terminal** (the TUI) | `narsil` | `narsil` |
 
 ## Use it however you want
 

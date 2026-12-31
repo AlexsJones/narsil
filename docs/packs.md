@@ -53,8 +53,8 @@ Its servers and build run as you, with your credentials. Trust it? [y/N]
 | `narsil pack disable` / `enable <name>` | Stop using a pack, keeping it; use it again |
 | `narsil pack remove <name>` | Remove the pack and its clone |
 
-A running daemon picks up a change at once. A TUI that is already open picks up new slash commands
-when it is next started.
+A running daemon picks up a change at once, and so does the desktop application. A TUI that is
+already open picks up new slash commands when it is next started.
 
 `narsil pack update` with no name updates every pack. One that cannot be updated is reported and
 the others still are; the command then fails, naming those left behind. An update that stops for
@@ -97,7 +97,14 @@ Adding and updating show what the pack will run, as on the command line, and ask
 The window stays while a clone or a build is under way. A
 repository that asks for a password or passphrase cannot be reached from here, as there is nowhere
 to type it: add that one with `narsil pack add` in a terminal. To move a pack to another branch or
-tag, use `narsil pack update <name> --rev`.
+tag, use `narsil pack update <name> --rev`, or the desktop application.
+
+## In the desktop application
+
+`/packs` in [the window](desktop.md#packs) does the same with a pointer, and moves a pack to another
+branch or tag as well. Its commands can be used as soon as a pack is added.
+
+<p align="center"><img src="img/mac-packs.png" alt="The Packs sheet of the desktop application: the demo pack, on, with its commands and where it is from, and the fields to add another" width="880"></p>
 
 ## What is trusted
 
