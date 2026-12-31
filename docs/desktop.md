@@ -92,6 +92,10 @@ output, sending and interrupting, and approvals; and around those:
   in front (`NARSIL_UI_QUIET` silences it), links opened in the browser, the window named after its
   conversation, its size kept between openings, and Ctrl +/-/0 to draw everything larger or smaller.
 
+- **The bar over the conversation** says where the session works and with which model, and both
+  are for clicking: the model opens the choosing of another, and the directory opens the system's
+  own window for choosing one (as `/cd` with nothing after it does). With no session yet, the
+  directory chosen is where the next one will work.
 - **Tabs.** Ctrl+T (⌘T) opens another, Ctrl+W closes the one in front (its session goes on), and
   Ctrl+Tab or Ctrl+1…9 go between them; Ctrl+click or middle-click a session to open it in a tab of
   its own. A tab shows when its session is working. They are kept for the next opening. While the

@@ -1864,11 +1864,36 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
             Ok(json!({ "talk": talk.patch(true) }))
         }
         "/cd" => {
-            let id = need_session(desk).await?;
-            if arg.is_empty() {
-                return Ok(json!({ "flash": "say which directory", "insert": "/cd " }));
-            }
-            desk.conn(app).await?.call(Command::SetDir { session: id, dir: arg.to_string() }).await?;
+            let here = desk.here().await;
+            let away = crate::remote::split(&here).is_some();
+            let dir = if !arg.is_empty() {
+                arg.to_string()
+            } else if away {
+                // On another machine there is no window to choose a directory of it in.
+                return Ok(json!({ "flash": "say which directory of that machine", "insert": "/cd " }));
+            } else {
+                // No directory said: the system's own window for choosing one.
+                match native::choose_directory(app, &here).await {
+                    Some(chosen) => chosen,
+                    None if std::env::var_os("NARSIL_UI_QUIET").is_some() => return Ok(json!({ "flash": "say which directory", "insert": "/cd " })),
+                    None => return Ok(json!({})),
+                }
+            };
+            let open = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone());
+            let Some(id) = open else {
+                // No session yet: the next one starts there.
+                if away {
+                    bail!("say something first: a session on that machine is moved once it is begun");
+                }
+                let target = crate::tools::resolve(&here, &dir);
+                if !target.is_dir() {
+                    bail!("{} is not a directory", target.display());
+                }
+                let target = std::fs::canonicalize(&target).unwrap_or(target).to_string_lossy().into_owned();
+                *desk.place.lock().await = Some(target.clone());
+                return Ok(json!({ "flash": format!("the next session will work in {target}"), "cwd": target }));
+            };
+            desk.conn(app).await?.call(Command::SetDir { session: id, dir }).await?;
             let mut talk = desk.talk.lock().await;
             Ok(json!({ "talk": refreshed(desk, &mut talk).await, "sessions": true }))
         }
