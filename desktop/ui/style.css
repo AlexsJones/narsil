@@ -165,9 +165,38 @@ button { font: inherit; color: inherit; cursor: default; }
 
 #about {
   flex: none;
-  padding: 8px 16px 10px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px 7px;
   font-size: 11px;
   color: var(--faint);
+}
+
+/* The daemon's light: lit while it answers. The glow is a layer of its own that only
+   fades in and out, so that it costs nothing to keep breathing. */
+#daemon { display: inline-flex; align-items: center; gap: 8px; min-width: 0; padding: 3px 8px; border: 0; border-radius: 6px; background: none; color: var(--faint); font-size: 11px; outline: 0; }
+#daemon:hover, #daemon:focus-visible { background: var(--hover); color: var(--text); }
+#daemon .light { position: relative; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); --lit: var(--faint); }
+#daemon .light::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--lit) 75%, transparent) 0%, transparent 68%); opacity: 0; will-change: opacity; }
+#daemon.up .light { background: var(--good); --lit: var(--good); }
+#daemon.up .light::after { animation: lit 3.4s ease-in-out infinite; }
+#daemon.stale .light { background: var(--busy); --lit: var(--busy); }
+#daemon.stale .light::after { animation: lit 1.8s ease-in-out infinite; }
+#daemon.down .light { background: var(--bad); --lit: var(--bad); }
+#daemon.down .light::after { opacity: 0.9; }
+#daemon.busy .light { background: var(--accent); --lit: var(--accent); }
+#daemon.busy .light::after { animation: lit 0.7s ease-in-out infinite; }
+@keyframes lit { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
+
+/* A newer narsil: the way to it, glowing a little so that it is seen. */
+#update { position: relative; flex: none; width: 19px; height: 19px; margin-left: auto; padding: 0; border: 0; border-radius: 50%; background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); font-size: 12px; font-weight: 700; line-height: 19px; }
+#update::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--accent) 55%, transparent) 0%, transparent 70%); opacity: 0; animation: lit 2.2s ease-in-out infinite; will-change: opacity; pointer-events: none; }
+#update:hover { background: var(--accent); color: var(--on-accent, #fff); }
+#menu .note { max-width: 300px; padding: 4px 10px; color: var(--soft); font-size: 11.5px; line-height: 1.4; }
+#menu .note.warn { color: var(--text); }
+@media (prefers-reduced-motion: reduce) {
+  #daemon .light::after, #update::after { animation: none; opacity: 0.6; }
 }
 
 /* ---- the conversation ------------------------------------------------------ */
