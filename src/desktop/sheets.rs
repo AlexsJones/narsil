@@ -664,9 +664,13 @@ fn family_of(desk: &Desk, id: &str) -> Result<Vec<String>> {
 }
 
 /// Delete every session that is not at work. Asked for, it is asked about, saying how
-/// many go and what is left; said to be meant (`yes`), it is done.
+/// many go and what is left; said to be meant (`yes`, and which sessions were meant),
+/// it is done to those and no others: a session begun or finished while the question
+/// stood is not one that was agreed to.
 async fn delete_all(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
-    let sure = arg.trim() == "yes";
+    let mut said = arg.split_whitespace();
+    let meant: Option<Vec<&str>> = (said.next() == Some("yes")).then(|| said.collect()).filter(|ids: &Vec<&str>| !ids.is_empty());
+    let sure = meant.is_some();
     let sessions = desk.store.list_sessions(false, 100_000)?;
     if sessions.is_empty() {
         return Ok(flash("there are no sessions to delete"));
@@ -679,9 +683,12 @@ async fn delete_all(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
         let family = family_of(desk, &session.id)?;
         if session.run_state == "running" || family.iter().any(at_work) {
             left += 1;
-        } else {
+        } else if meant.as_ref().is_none_or(|meant| meant.contains(&session.id.as_str())) {
             going.push((session, family));
         }
+    }
+    if going.is_empty() && sure {
+        return Ok(json!({ "flash": "none of those sessions is there to delete any more", "sessions": true }));
     }
     if going.is_empty() {
         bail!("every session is at work: stop them first, then delete them");
@@ -694,7 +701,7 @@ async fn delete_all(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
     }
     let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
     if !sure {
-        let mut text = "Every conversation, with its subagents and the trace of what was done, is deleted for good. The files they changed stay as they are, and so does what narsil remembers.".to_string();
+        let mut text = "Every conversation, with its subagents and the trace of what was done, is deleted for good. The files they changed stay as they are.".to_string();
         if left > 0 {
             text.push_str(&format!("\n\n{} at work {} left: stop {} to delete {} too.", plural(left, "session", "sessions"), if left == 1 { "is" } else { "are" }, if left == 1 { "it" } else { "them" }, if left == 1 { "it" } else { "them" }));
         }
@@ -708,7 +715,7 @@ async fn delete_all(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
             "yes": format!("Delete {}", going.len()),
             "no": "Keep them",
             "danger": true,
-            "run": "//deleteall yes",
+            "run": format!("//deleteall yes {}", going.iter().map(|(session, _)| session.id.as_str()).collect::<Vec<_>>().join(" ")),
         } }));
     }
     for goal in goals {
@@ -719,11 +726,11 @@ async fn delete_all(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
         desk.store.delete_session(&session.id)?;
         gone.extend(family.iter().cloned());
     }
-    let mut said = format!("deleted {}", plural(going.len(), "session", "sessions"));
+    let mut told = format!("deleted {}", plural(going.len(), "session", "sessions"));
     if left > 0 {
-        said.push_str(&format!("; {} at work {} left", plural(left, "session", "sessions"), if left == 1 { "was" } else { "were" }));
+        told.push_str(&format!("; {} at work {} left", plural(left, "session", "sessions"), if left == 1 { "was" } else { "were" }));
     }
-    let mut done = json!({ "flash": said, "sessions": true, "gone": gone });
+    let mut done = json!({ "flash": told, "sessions": true, "gone": gone });
     let mut talk = desk.talk.lock().await;
     if talk.session.as_ref().is_some_and(|shown| done["gone"].as_array().is_some_and(|gone| gone.iter().any(|id| id.as_str() == Some(shown.id.as_str())))) {
         *talk = Talk::default();
@@ -773,7 +780,8 @@ async fn delete(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
         conn.call(Command::GoalAction { id: goal.id, action: "cancel".into() }).await?;
     }
     desk.store.delete_session(&id)?;
-    let mut done = json!({ "flash": format!("deleted “{title}”"), "sessions": true, "gone": id });
+    // (Its subagents go with it, and so do the tabs they were in.)
+    let mut done = json!({ "flash": format!("deleted “{title}”"), "sessions": true, "gone": family });
     // The conversation in the window, if it was that one or one of its subagents', is no more.
     let mut talk = desk.talk.lock().await;
     if talk.session.as_ref().is_some_and(|shown| family.contains(&shown.id)) {
@@ -1210,7 +1218,12 @@ const FILE_SHOWN: u64 = 400 * 1024;
 fn file(arg: &str) -> Result<Value> {
     let path = std::path::PathBuf::from(arg);
     let shown = crate::attach::show(&path);
-    let size = std::fs::metadata(&path).map_err(|e| anyhow!("{shown} could not be read: {e}"))?.len();
+    let about = std::fs::metadata(&path).map_err(|e| anyhow!("{shown} could not be read: {e}"))?;
+    // A device or a pipe has no end to read to.
+    if !about.is_file() {
+        bail!("{shown} is not a file");
+    }
+    let size = about.len();
     let ways = list(
         "",
         vec![
@@ -1224,7 +1237,10 @@ fn file(arg: &str) -> Result<Value> {
     } else if size > FILE_SHOWN {
         text("", format!("{} is too large to show here ({} KB). Open it in your editor, or ask the agent about it.", shown, size / 1024), false)
     } else {
-        let bytes = std::fs::read(&path).map_err(|e| anyhow!("{shown} could not be read: {e}"))?;
+        // No more than is shown is read, whatever the file has grown to since it was measured.
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path).and_then(|file| file.take(FILE_SHOWN).read_to_end(&mut bytes)).map_err(|e| anyhow!("{shown} could not be read: {e}"))?;
         match String::from_utf8(bytes) {
             Ok(said) if !said.contains('\0') => text("", crate::secrets::kept(&said), true),
             _ => text("", "This is not a file of text.", false),

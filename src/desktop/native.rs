@@ -181,9 +181,22 @@ pub(super) fn open_link(url: &str) -> Result<()> {
     hand_to(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, &[url])
 }
 
-/// Open a file of narsil's own in whatever the system opens such files with.
+/// Open a file in whatever the system opens such files with. It is a file that is
+/// opened, and one that is there: not a link of some kind, and not a program, which
+/// on a Mac "opening" would run. A program is shown in its folder.
 pub(super) fn open_file(path: &Path) -> Result<()> {
-    hand_to(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, &[&path.to_string_lossy()])
+    use std::os::unix::fs::PermissionsExt;
+    let about = std::fs::metadata(path).map_err(|_| anyhow::anyhow!("{} is not a file that is there", path.display()))?;
+    if !path.is_absolute() || !about.is_file() {
+        bail!("{} is not a file to open", path.display());
+    }
+    let whole = path.to_string_lossy();
+    if cfg!(target_os = "macos") {
+        let runs = about.permissions().mode() & 0o111 != 0 || path.extension().is_some_and(|ext| ["command", "tool", "app", "terminal", "workflow", "scpt", "action"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)));
+        if runs { hand_to("open", &["-R", &whole]) } else { hand_to("open", &[&whole]) }
+    } else {
+        hand_to("xdg-open", &[&whole])
+    }
 }
 
 /// Open a note in Obsidian itself, which answers to links of its own kind.
@@ -227,11 +240,29 @@ pub(super) fn notify(title: &str, body: &str) {
         return;
     }
     let _ = if cfg!(target_os = "macos") {
-        // The words go in as arguments, never as part of the script.
-        hand_to("osascript", &["-e", "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run", title, body])
+        // The words are written into the script as words, in quotes they cannot close:
+        // given as arguments, ones that begin with a dash would be read as options.
+        hand_to("osascript", &["-e", &format!("display notification {} with title {}", in_quotes(body), in_quotes(title))])
     } else {
-        hand_to("notify-send", &["--app-name=narsil", "--icon=narsil", title, body])
+        // After `--` nothing is an option, whatever it begins with.
+        hand_to("notify-send", &["--app-name=narsil", "--icon=narsil", "--", title, body])
     };
+}
+
+/// Words as AppleScript writes them: in quotes, with the two marks that mean
+/// something inside quotes written so that they do not, and on one line.
+fn in_quotes(words: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in words.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            c if c.is_control() => quoted.push(' '),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 // ---- the window's size ---------------------------------------------------------------
@@ -271,52 +302,136 @@ pub fn name_the_application() {}
 /// short one: nothing a shell profile adds is on it (Homebrew, ~/.cargo/bin).
 /// The daemon the window may start, and the commands the window itself runs,
 /// are to find what a terminal would. So, with no terminal, the login shell is
-/// asked for its PATH, and given two seconds to say.
+/// asked for its PATH, and given five seconds to say. A shell that does not say
+/// (it is slow to start, or it is not one that reads `"$PATH"`) leaves the PATH
+/// as it was, with the usual places for installed programs added to it.
 pub fn path_of_the_shell() {
     use std::io::{IsTerminal, Read};
     if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
         return;
     }
-    let Some(shell) = std::env::var_os("SHELL").filter(|shell| Path::new(shell).is_absolute()) else { return };
-    let Ok(mut asked) = std::process::Command::new(shell)
-        .args(["-l", "-i", "-c", "printf '\\n<narsil-path>%s</narsil-path>\\n' \"$PATH\""])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while matches!(asked.try_wait(), Ok(None)) {
-        if std::time::Instant::now() > until {
-            let _ = asked.kill();
-            let _ = asked.wait();
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let mut said = String::new();
-    if let Some(mut out) = asked.stdout.take() {
-        let _ = out.read_to_string(&mut said);
-    }
-    if let Some(path) = path_said(&said) {
-        // Nothing else is running yet: this is before the window and its threads.
-        unsafe { std::env::set_var("PATH", path) };
+    let path = said_by_the_shell().unwrap_or_else(|| {
+        let now = std::env::var("PATH").unwrap_or_default();
+        with_the_usual_places(&now, &std::env::var("HOME").unwrap_or_default(), &|dir| Path::new(dir).is_dir())
+    });
+    // Nothing else is running yet: this is before the window and its threads.
+    unsafe { std::env::set_var("PATH", path) };
+
+    fn said_by_the_shell() -> Option<String> {
+        let shell = std::env::var_os("SHELL").filter(|shell| Path::new(shell).is_absolute())?;
+        let mut asked = std::process::Command::new(shell)
+            .args(["-l", "-i", "-c", "printf '\\n<narsil-path>%s</narsil-path>\\n' \"$PATH\""])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        // What it prints is read as it comes, on a thread of its own: a profile may leave
+        // something running that holds the pipe open long after the shell has said its PATH.
+        let mut out = asked.stdout.take()?;
+        let (tell, told) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut some = [0u8; 4096];
+            while let Ok(n) = out.read(&mut some) {
+                if n == 0 || tell.send(some[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut said = Vec::new();
+        let path = loop {
+            let text = String::from_utf8_lossy(&said);
+            if let Some(path) = path_said(&text) {
+                break Some(path.to_string());
+            }
+            if text.contains("</narsil-path>") {
+                break None;
+            }
+            match told.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+                Ok(more) => said.extend(more),
+                Err(_) => break None,
+            }
+        };
+        let _ = asked.kill();
+        let _ = asked.wait();
+        path
     }
 }
 
 /// The PATH in what a shell printed, between the marks it was asked to put
-/// round it: a profile may print things of its own before and after.
+/// round it: a profile may print things of its own before and after. A PATH
+/// begins with a directory; a shell that does not read `"$PATH"` as one says
+/// something else, which is not taken for one.
 fn path_said(said: &str) -> Option<&str> {
     let (_, rest) = said.rsplit_once("<narsil-path>")?;
     let (path, _) = rest.split_once("</narsil-path>")?;
-    (!path.trim().is_empty()).then_some(path)
+    let path = path.trim();
+    path.starts_with('/').then_some(path)
+}
+
+/// A PATH with the places programs are usually installed to added to its end, where
+/// they are on this machine and not on it already.
+fn with_the_usual_places(path: &str, home: &str, there: &dyn Fn(&str) -> bool) -> String {
+    let mut dirs: Vec<String> = path.split(':').filter(|dir| !dir.is_empty()).map(String::from).collect();
+    let mut usual = vec!["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string(), "/home/linuxbrew/.linuxbrew/bin".to_string()];
+    if !home.is_empty() {
+        usual.extend([format!("{home}/.cargo/bin"), format!("{home}/.local/bin")]);
+    }
+    for dir in usual {
+        if !dirs.contains(&dir) && there(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.join(":")
+}
+
+/// Say something in a window of the system's own, and wait for it to be read. For what
+/// goes wrong before there is a window to say it in, when narsil was started from an
+/// icon and has no terminal to print to.
+pub fn tell(text: &str) {
+    if std::env::var_os("NARSIL_UI_QUIET").is_some() {
+        return;
+    }
+    rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("narsil").set_description(text).set_buttons(rfd::MessageButtons::Ok).show();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_taken_only_from_a_shell_that_said_one() {
+        assert_eq!(path_said("welcome!\n<narsil-path>/usr/bin:/bin</narsil-path>\nbye"), Some("/usr/bin:/bin"));
+        // A shell that does not read "$PATH" prints the words it was given.
+        assert_eq!(path_said("\n<narsil-path>$PATH</narsil-path>\n"), None);
+        assert_eq!(path_said("<narsil-path></narsil-path>"), None);
+        assert_eq!(path_said("<narsil-path>/usr/bin"), None);
+    }
+
+    #[test]
+    fn the_usual_places_are_added_where_they_exist() {
+        let there = |dir: &str| matches!(dir, "/opt/homebrew/bin" | "/usr/local/bin" | "/home/me/.cargo/bin");
+        assert_eq!(with_the_usual_places("/usr/bin:/usr/local/bin", "/home/me", &there), "/usr/bin:/usr/local/bin:/opt/homebrew/bin:/home/me/.cargo/bin");
+        assert_eq!(with_the_usual_places("", "", &there), "/opt/homebrew/bin:/usr/local/bin");
+    }
+
+    #[test]
+    fn words_in_a_script_stay_words() {
+        assert_eq!(in_quotes("Tide tables"), "\"Tide tables\"");
+        // Nothing said can close the quotes it is in, or begin a line of its own.
+        assert_eq!(in_quotes(r#"a "b" \ c"#), r#""a \"b\" \\ c""#);
+        assert_eq!(in_quotes("one\ntwo\r"), "\"one two \"");
+        assert_eq!(in_quotes(r#"-e do shell script "x""#), r#""-e do shell script \"x\"""#);
+    }
+
+    #[test]
+    fn only_a_file_that_is_there_is_opened() {
+        assert!(open_file(Path::new("/no/such/file")).is_err());
+        assert!(open_file(Path::new("/dev/null")).is_err());
+        assert!(open_file(Path::new("/tmp")).is_err());
+        assert!(open_file(Path::new("https://example.org")).is_err());
+    }
 
     #[test]
     fn a_notification_reads_as_words_not_markdown() {

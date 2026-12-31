@@ -779,38 +779,49 @@ impl Store {
         }
         // The database narrows it to messages that hold the words somewhere; what was
         // said is then read out of each, since the words may be in a tool's part of it.
-        let escaped = |w: &String| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        // (As the message is kept: a quote or a backslash in a word is written the way JSON writes it.)
+        let escaped = |w: &String| {
+            let kept = serde_json::to_string(w).unwrap_or_default();
+            let kept = kept.get(1..kept.len().saturating_sub(1)).unwrap_or_default();
+            format!("%{}%", kept.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+        };
         let holds = vec!["m.blocks LIKE ? ESCAPE '\\'"; words.len()].join(" AND ");
-        let found: Vec<(String, i64, String)> = {
+        // Newest first, one message at a time, until enough sessions are found: however
+        // many messages hold the words in a tool's part of them, none is left unread.
+        let mut found: Vec<(String, i64, String)> = Vec::new();
+        {
             let db = self.db();
             let mut stmt = db.prepare(&format!(
                 "SELECT m.session_id, m.id, m.blocks FROM messages m JOIN sessions s ON s.id = m.session_id \
-                 WHERE s.parent_id IS NULL AND {holds} ORDER BY m.id DESC LIMIT 4000"
+                 WHERE s.parent_id IS NULL AND {holds} ORDER BY m.id DESC"
             ))?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(words.iter().map(escaped)), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
+            let mut rows = stmt.query(rusqlite::params_from_iter(words.iter().map(escaped)))?;
+            while let Some(row) = rows.next()? {
+                if found.len() >= limit {
+                    break;
+                }
+                let session: String = row.get(0)?;
+                if found.iter().any(|(s, _, _)| *s == session) {
+                    continue;
+                }
+                let blocks: String = row.get(2)?;
+                let said: Vec<String> = serde_json::from_str::<Vec<Block>>(&blocks)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text } => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                let said = said.join("\n");
+                let lower = said.to_lowercase();
+                if words.iter().all(|w| lower.contains(w.as_str())) {
+                    found.push((session, row.get(1)?, said));
+                }
+            }
+        }
         let mut out: Vec<(Session, i64, String)> = Vec::new();
-        for (session, id, blocks) in found {
-            if out.len() >= limit {
-                break;
-            }
-            if out.iter().any(|(s, _, _)| s.id == session) {
-                continue;
-            }
-            let said: Vec<String> = serde_json::from_str::<Vec<Block>>(&blocks)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|b| match b {
-                    Block::Text { text } => Some(text),
-                    _ => None,
-                })
-                .collect();
-            let said = said.join("\n");
-            let lower = said.to_lowercase();
-            if !words.iter().all(|w| lower.contains(w.as_str())) {
-                continue;
-            }
+        for (session, id, said) in found {
             if let Some(s) = self.get_session(&session)? {
                 out.push((s, id, said));
             }
@@ -2052,5 +2063,17 @@ mod tests {
         assert!(store.sessions_saying(&words("1_0"), 10).unwrap().is_empty());
         assert!(store.sessions_saying(&words("type"), 10).unwrap().is_empty());
         assert!(store.sessions_saying(&[], 10).unwrap().is_empty());
+        // A word with a quote or a backslash in it is found, though the message is kept as JSON.
+        store.append_message(&harbour.id, Role::User, MsgKind::Message, &text(r#"it says "refused" under C:\tides\feed"#)).unwrap();
+        assert_eq!(store.sessions_saying(&words(r#""refused""#), 10).unwrap().len(), 1);
+        assert_eq!(store.sessions_saying(&words(r"c:\tides"), 10).unwrap().len(), 1);
+        // However many messages hold a word only in a tool's part of them, what was said is still reached.
+        let noise = Block::ToolUse { id: "t2".into(), name: "bash".into(), input: serde_json::json!({ "command": "echo lobster" }), extra: None };
+        let old = session(&store);
+        store.append_message(&old.id, Role::User, MsgKind::Message, &text("count the lobster pots")).unwrap();
+        for _ in 0..50 {
+            store.append_message(&harbour.id, Role::Assistant, MsgKind::Message, std::slice::from_ref(&noise)).unwrap();
+        }
+        assert_eq!(store.sessions_saying(&words("lobster"), 10).unwrap()[0].0.id, old.id);
     }
 }

@@ -461,6 +461,11 @@ pub fn main() {
     if let Some(window) = wants_window(&cli) {
         if let Err(e) = open_window(window) {
             eprintln!("narsil: {e:#}");
+            // Started from an icon there is nobody to read that: it is said in a window.
+            #[cfg(feature = "desktop")]
+            if !std::io::stderr().is_terminal() && !std::io::stdin().is_terminal() {
+                crate::desktop::tell(&format!("{e:#}"));
+            }
             std::process::exit(1);
         }
         return;
@@ -505,7 +510,7 @@ fn wants_window(cli: &Cli) -> Option<Window> {
 
 /// A Mac application is run from inside its bundle, by the Finder or the Dock,
 /// and with no terminal. The same program run by name in a terminal is the
-/// TUI, though it is the one inside the bundle: Homebrew's `narsil` is a link to it.
+/// TUI, though it is the one inside the bundle.
 fn started_from_an_icon() -> bool {
     cfg!(all(feature = "desktop", target_os = "macos"))
         && !std::io::stdout().is_terminal()
@@ -538,7 +543,9 @@ fn open_window(window: Window) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let home = std::env::var("HOME").unwrap_or_default();
     // Beside this program as it is on the disk: Homebrew's `narsil` is a link into the folder that holds both.
-    let beside = std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok()).and_then(|exe| exe.parent().map(|dir| dir.join("narsil-desktop")));
+    // (Never this program itself, under that name: it would only start itself again.)
+    let this = std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok());
+    let beside = this.as_ref().and_then(|exe| exe.parent().map(|dir| dir.join("narsil-desktop"))).filter(|desktop| desktop.canonicalize().ok() != this);
     let places: [Option<std::path::PathBuf>; 5] = [
         beside,
         Some("/Applications/narsil.app/Contents/MacOS/narsil".into()),
