@@ -237,8 +237,16 @@ function patch(p) {
   const meta = [];
   if (running) meta.push(`<span class="state"><span class="dot"></span>working</span>`);
   $("meta").innerHTML = meta.join("");
-  for (const text of [p.context && `${p.context} context`, p.session?.model]) {
-    if (text) $("meta").appendChild(el("span", "", text));
+  if (p.context) $("meta").appendChild(el("span", "", `${p.context} context`));
+  if (p.session?.model) {
+    // The model is a click from the choosing of another.
+    const model = el("span", "model", p.session.model);
+    model.title = "Change the model";
+    model.setAttribute("role", "button");
+    model.tabIndex = 0;
+    model.onclick = () => run("/model");
+    model.onkeydown = (e) => e.key === "Enter" && run("/model");
+    $("meta").appendChild(model);
   }
   $("empty").hidden = rows.size > 0 || !!p.stream || !!current;
   asks(p.approvals || []);
@@ -1143,6 +1151,11 @@ function took(r, cmd, quiet) {
     if (!$("veil").hidden) trouble(`In the message: ${r.add.trim()}`, true);
   }
   if (r.voice !== undefined) document.body.classList.toggle("recording", r.voice);
+  // Where the next session will work, when there is none yet to have been moved.
+  if (r.cwd) {
+    cwd = r.cwd;
+    $("where").textContent = cwd;
+  }
   if (r.step) traceStep(r.step);
   if (r.sessions || r.talk) refresh();
   if (r.talk || quiet) readPanel();
@@ -2143,6 +2156,13 @@ $("input").addEventListener("keydown", (e) => {
 });
 
 $("new").onclick = fresh;
+
+// Where the session works is a click from the system's own window for choosing a
+// directory: in the bar over the conversation, and under the greeting before there is one.
+for (const where of [$("place"), $("where")]) {
+  where.onclick = () => run("/cd");
+  where.onkeydown = (e) => e.key === "Enter" && run("/cd");
+}
 
 // How large everything is drawn.
 function zoom(to) {

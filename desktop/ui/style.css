@@ -459,8 +459,9 @@ main > header {
   animation: super-in 0.1s cubic-bezier(0.16, 1, 0.3, 1);
   will-change: transform, opacity;
 }
-/* The light it comes up in, gone almost as soon as it is seen. It is drawn once and only
-   faded, so it costs the bar nothing. */
+/* The light it comes up in. It is drawn once and only
+   faded, so it costs the bar nothing. It is at its brightest as the bar lands and takes a
+   couple of seconds to die away. */
 #super::after {
   content: "";
   position: absolute;
@@ -473,7 +474,7 @@ main > header {
     0 0 26px 3px color-mix(in srgb, var(--accent) 60%, transparent),
     0 14px 70px 4px color-mix(in srgb, var(--accent) 42%, transparent);
   opacity: 0;
-  animation: super-glow 0.5s cubic-bezier(0.25, 0.6, 0.3, 1);
+  animation: super-glow 2.2s cubic-bezier(0.2, 0.55, 0.3, 1);
   will-change: opacity;
 }
 /* A line of the accent along its top, as if lit from the edge it slid out of. */
@@ -489,7 +490,7 @@ main > header {
   animation: super-line 0.24s cubic-bezier(0.16, 1, 0.3, 1);
 }
 @keyframes super-in { from { opacity: 0; transform: translateX(-50%) translateY(26px) scale(0.985); } }
-@keyframes super-glow { 0% { opacity: 0; } 14% { opacity: 1; } 100% { opacity: 0; } }
+@keyframes super-glow { 0% { opacity: 0; } 4% { opacity: 1; } 30% { opacity: 0.55; } 100% { opacity: 0; } }
 @keyframes super-line { from { transform: scaleX(0.15); opacity: 1; } }
 @keyframes nudge { 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
 
@@ -1058,3 +1059,10 @@ body:not(.noside) #side-toggle { color: var(--accent); }
 .mac.noside main > header { padding-left: 86px; }
 /* A session that is open in a tab, while the sidebar stands in for the tabs. */
 .session.open:not(.on) { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 70%, transparent); }
+
+/* ---- the bar over the conversation: its model and its directory are for clicking ---------- */
+
+#place, #meta .model, #where { border-radius: 5px; padding: 1px 6px; margin: -1px -6px; transition: background 0.1s, color 0.1s; outline: 0; }
+#place:hover, #place:focus-visible, #meta .model:hover, #meta .model:focus-visible, #where:hover, #where:focus-visible { background: var(--hover); color: var(--text); }
+#place:empty { display: none; }
+#where { display: inline-block; }
