@@ -21,6 +21,7 @@ use crate::types::StoredMessage;
 use crate::util::{first_line, fmt_tokens};
 use crate::view::{self, Item, Transcript};
 
+pub mod install;
 mod native;
 mod sheets;
 
@@ -88,7 +89,22 @@ impl Transcript for Talk {
 impl Talk {
     fn message(&mut self, m: &StoredMessage) {
         self.last_msg_id = self.last_msg_id.max(m.id);
+        let before = self.entries.len();
         view::fold_message(self, m);
+        // What is on the page and not yet of a message is of this one: the rows it made,
+        // and a tool call that was shown starting before the message that asked for it
+        // arrived. A `!` command run from here is left: it is claimed by the message that is it.
+        for (at, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.msg == 0) {
+            if at >= before || !matches!(e.item, Item::Shell { .. }) {
+                e.msg = m.id;
+            }
+        }
+    }
+
+    /// The row of the page that message `id` is at: the first made from it, or
+    /// failing that the first made after it.
+    fn row_of(&self, id: i64) -> Option<u64> {
+        self.entries.iter().find(|e| e.msg >= id).map(|e| e.key)
     }
 
     /// Take in something the daemon pushed. False if it was not for this conversation.
@@ -404,7 +420,8 @@ impl Desk {
     /// What the side panel shows: the goal this session works on, the work of its
     /// directory, and the subagents it has spawned.
     async fn panel(&self) -> Result<Value> {
-        let session = self.talk.lock().await.session.clone();
+        let talk = self.talk.lock().await;
+        let session = talk.session.clone();
         let cwd = session.as_ref().map(|s| s.cwd.clone()).unwrap_or_else(|| self.open.cwd.clone());
         let project = crate::context::project_dir(&cwd);
         let goal = match session.as_ref().and_then(|s| s.goal_id.clone()) {
@@ -416,6 +433,17 @@ impl Desk {
             Some(s) => self.store.subagents(&s.root_id).unwrap_or_default(),
             None => Vec::new(),
         };
+        // Where in this conversation each item was last touched, and for the ones it
+        // never touched, the session that did: a click goes to the one or opens the other.
+        let anchors = session.as_ref().and_then(|s| crate::work::anchors(&self.store, &s.id).ok()).unwrap_or_default();
+        let owners = crate::work::last_sessions(&self.store, &project).unwrap_or_default();
+        let here = session.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+        // The item of the plan a subagent took, which says what it is for in fewer words than
+        // its task: the item itself before the tree it is in, which the last to finish also closes.
+        let work_of = |agent: &str| {
+            let its = |i: &&crate::work::Item| i.claimed_by == agent || owners.get(&i.id).is_some_and(|owner| owner == agent);
+            work.iter().filter(|i| i.parent.is_some()).find(its).or_else(|| work.iter().find(its))
+        };
         Ok(json!({
             "goal": goal.map(|g| json!({
                 "id": g.id,
@@ -424,15 +452,27 @@ impl Desk {
                 "note": first_line(&g.note, 240),
                 "turns": g.iterations,
             })),
-            "work": work.iter().filter(|i| i.status != "removed").map(|i| json!({
-                "id": i.id,
-                "title": first_line(&i.title, 160),
-                "status": i.status,
-                "kind": i.kind,
-                "parent": i.parent,
-                "agent": i.claimed_agent,
-                "closed": i.closed(),
-            })).collect::<Vec<_>>(),
+            "work": work.iter().filter(|i| i.status != "removed").map(|i| {
+                let mut detail = Vec::new();
+                if !i.body.trim().is_empty() {
+                    detail.push(first_line(&i.body, 300));
+                }
+                if !i.result.trim().is_empty() {
+                    detail.push(format!("Result: {}", first_line(&i.result, 300)));
+                }
+                json!({
+                    "id": i.id,
+                    "title": first_line(&i.title, 160),
+                    "status": i.status,
+                    "kind": i.kind,
+                    "parent": i.parent,
+                    "agent": i.claimed_agent,
+                    "closed": i.closed(),
+                    "detail": detail.join("\n"),
+                    "at": anchors.get(&i.id).and_then(|msg| talk.row_of(*msg)),
+                    "owner": owners.get(&i.id).filter(|owner| owner.as_str() != here && !anchors.contains_key(&i.id)),
+                })
+            }).collect::<Vec<_>>(),
             "agents": agents.iter().map(|a| json!({
                 "id": a.id,
                 "name": a.name,
@@ -440,9 +480,48 @@ impl Desk {
                 "state": a.state,
                 "activity": first_line(&a.activity, 120),
                 "calls": a.calls,
+                "tokens": fmt_tokens(a.tokens),
+                "work": work_of(&a.id).map(|i| first_line(&i.title, 160)),
             })).collect::<Vec<_>>(),
             "parent": session.as_ref().and_then(|s| s.parent_id.clone()),
         }))
+    }
+
+    /// The notes of the Obsidian vault, for the pane under the sessions: whether
+    /// one is set and can be reached, and each note by its path in the vault.
+    async fn vault_notes(&self) -> Result<Value> {
+        let cfg = crate::config::Config::load(&self.paths)?;
+        let set = cfg.obsidian.vault.trim().to_string();
+        if set.is_empty() {
+            return Ok(json!({ "set": false }));
+        }
+        let root = crate::util::expand_tilde(&set);
+        let (folder, exclude) = (cfg.obsidian.folder.clone(), cfg.obsidian.exclude.clone());
+        let at = root.clone();
+        // A vault on a drive that does not answer is waited for off the thread that draws.
+        let notes = tauri::async_runtime::spawn_blocking(move || crate::obsidian::Vault::present(&at).then(|| crate::obsidian::Vault::at(at, &folder, &exclude).notes())).await?;
+        Ok(match notes {
+            None => json!({ "set": true, "there": false, "root": set }),
+            Some(notes) => json!({
+                "set": true,
+                "there": true,
+                "root": set,
+                "at": root,
+                "notes": notes.iter().map(|rel| crate::obsidian::rel_string(rel)).collect::<Vec<_>>(),
+            }),
+        })
+    }
+
+    /// The notes that have the words of `query` in them, best first, each with
+    /// the lines the words were found on.
+    async fn vault_find(&self, query: String) -> Result<Value> {
+        let cfg = crate::config::Config::load(&self.paths)?;
+        let found = tauri::async_runtime::spawn_blocking(move || {
+            let Some(vault) = crate::obsidian::Vault::open(&cfg) else { return Vec::new() };
+            vault.search(&query, 30).into_iter().map(|hit| json!({ "path": hit.path, "lines": hit.lines.iter().map(|(n, line)| json!({ "n": n, "text": crate::secrets::kept(line) })).collect::<Vec<_>>() })).collect()
+        })
+        .await?;
+        Ok(json!(found))
     }
 
     fn sessions(&self) -> Result<Vec<Value>> {
@@ -675,6 +754,16 @@ async fn panel(desk: State<'_, Desk>) -> Result<Value, String> {
     desk.panel().await.map_err(said)
 }
 
+#[tauri::command]
+async fn vault_notes(desk: State<'_, Desk>) -> Result<Value, String> {
+    desk.vault_notes().await.map_err(said)
+}
+
+#[tauri::command]
+async fn vault_find(desk: State<'_, Desk>, query: String) -> Result<Value, String> {
+    desk.vault_find(query).await.map_err(said)
+}
+
 /// An image pasted into the window: the bytes come as they are, and a file is made of them.
 #[tauri::command]
 async fn keep_image(desk: State<'_, Desk>, request: tauri::ipc::Request<'_>) -> Result<Value, String> {
@@ -730,10 +819,13 @@ pub fn run(open: Open) -> Result<()> {
     crate::tui::quick::add_packs(&packs);
     let (width, height) = native::size_kept(&desk.paths).unwrap_or((1180.0, 780.0));
     let kept_in = desk.paths.clone();
+    native::name_the_application();
+    native::path_of_the_shell();
+    install::keep_listed();
     tauri::Builder::default()
         .manage(desk)
         .invoke_handler(tauri::generate_handler![
-            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, keep_image, clipboard_image, adopt, thumb, open_link, zoom
+            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find
         ])
         .setup(move |app| {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -756,4 +848,33 @@ pub fn run(open: Open) -> Result<()> {
         })
         .run(tauri::generate_context!())
         .map_err(|e| anyhow!("the window could not be opened: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Block, MsgKind, Role};
+
+    fn said(id: i64, role: Role, text: &str) -> StoredMessage {
+        StoredMessage { id, role, kind: MsgKind::Message, blocks: vec![Block::Text { text: text.into() }], created_at: 0 }
+    }
+
+    #[test]
+    fn a_row_is_found_by_the_message_it_was_made_from() {
+        let mut talk = Talk::default();
+        talk.message(&said(10, Role::User, "add a health check"));
+        // A note comes between two messages, and a command run from the window is not yet the agent's.
+        talk.push(Item::Note { text: "the daemon was restarted".into() });
+        talk.push(Item::Shell { id: "s1".into(), command: "ls".into(), host: None, output: None, is_error: false, seen: false });
+        talk.message(&said(14, Role::Assistant, "done"));
+        let keys: Vec<(u64, i64)> = talk.entries.iter().map(|e| (e.key, e.msg)).collect();
+        assert_eq!(keys, [(1, 10), (2, 14), (3, 0), (4, 14)]);
+        assert_eq!(talk.row_of(10), Some(1));
+        // A message that made no row of its own is found at the first row after it.
+        assert_eq!(talk.row_of(12), Some(2));
+        assert_eq!(talk.row_of(14), Some(2));
+        assert_eq!(talk.row_of(15), None);
+        // The command is still to be claimed by the message that is it.
+        assert!(talk.claim_shell("ls", 16));
+    }
 }

@@ -12,6 +12,38 @@ It is the same program. The window is a client of the daemon, as the TUI is, so 
 same ones: start something in the terminal and open it in the window, or the other way round. Closing
 the window stops nothing; the daemon carries on.
 
+![The window: sessions and the vault's notes on the left, the conversation, and the plan with its subagents on the right](img/desktop.png)
+
+## Installing it
+
+```sh
+brew install AlexsJones/narsil/narsil
+```
+
+installs the application with the command, on macOS and on Linux.
+
+- **On a Mac** it is `narsil.app`, in Applications: open it from Spotlight, the Launchpad or the
+  Dock. `narsil ui` in a terminal opens the same application.
+- **On Linux** it is `narsil-desktop`, beside `narsil`, and `narsil ui` starts it. The first time
+  the window opens, narsil lists itself among your applications (an entry in
+  `~/.local/share/applications` and icons in `~/.local/share/icons`), so from then on it is also in
+  the launcher and has its icon in the dock. `narsil ui --install` does that without opening the
+  window, and `narsil ui --uninstall` takes it away. It needs WebKitGTK 4.1, which a GNOME desktop
+  has; elsewhere it is the package named `webkit2gtk4.1` or `libwebkit2gtk-4.1-0`.
+
+The `narsil` command itself has no window in it and links no desktop library: it is what runs the
+daemon, and it is the whole of narsil on a server. Asked for `narsil ui`, it starts the application.
+
+From a checkout, `make desktop` builds narsil with the window, installs it as `~/.cargo/bin/narsil`,
+restarts the daemon on it, and puts it among your applications (on a Mac, as `narsil.app` in
+`~/Applications`). See [Building it](#building-it) for what the build needs.
+
+Opened from its icon, the application works in your home directory and is given the desktop's short
+`PATH`. It asks your login shell for the `PATH` a terminal would have, so that a daemon it starts, and
+the commands the agent runs, find what you have installed.
+
+## What is in it
+
 It has the session list, the conversation with replies as they stream, tool calls with their
 output, sending and interrupting, and approvals; and around those:
 
@@ -26,7 +58,16 @@ output, sending and interrupting, and approvals; and around those:
 - **Themes.** The TUI's twelve and the system's own light and dark. A theme is tried on as the light
   moves over it and kept with Enter or a click; it is kept in `config.toml`, so the TUI wears it too.
 - **The side panel** (Ctrl+. or `/panel`): the goal this session works on, the work of its
-  directory, and its subagents, each a click from its own conversation.
+  directory, and its subagents, each a click from its own conversation. A click on an item of the
+  plan goes to where the conversation last touched it and lights that row; an item only another
+  session worked on opens that session in a tab. Hovering shows what the item says and what came
+  of it.
+- **The vault** (Ctrl+O, ⌘O), under the sessions when an [Obsidian vault](obsidian.md) is set: its
+  notes, found by a few letters of their names as you type and, a moment later, by the words in
+  them. A click or Enter opens a note in a sheet, drawn as it reads in Obsidian; its `[[links]]`
+  open the notes they name, the notes that link to it are listed beneath, and it can be named in
+  the message, or opened in Obsidian or your editor. Parts of the vault closed to narsil are not
+  shown.
 - **Pasting.** A paste from a terminal (it carried colour codes, or has prompts in it) or a long one
   becomes a chip over the message, with the colour codes and shared indent gone; a click unfolds it,
   and it is sent fenced as output. A copied image becomes a chip with the picture on it and goes to
@@ -50,6 +91,22 @@ output, sending and interrupting, and approvals; and around those:
   arrow in the sheet's corner (Alt+←) goes back to where it was opened from, at the place and
   filter it was left; the circle reads it again.
 
+- **The trace** (`/trace`): what the session did, a step to a row, with everything about the step
+  chosen beside it: what the model was sent and said, what the tool was called with, what came
+  back. Click a step or walk them with the arrows; the two sides scroll apart. Runs and subagents
+  fold at their arrows (or ← and →), "What failed" keeps only that, and Enter, a double click or
+  "Show in the conversation" goes to the step where it is in the conversation. While the session
+  works, the trace follows it.
+- **`/usage` and `/stats`** say the few figures that matter first, each with what it is made of;
+  then how a whole divides, as one bar shared out (what was sent between cache and new, what a
+  call carries, where the time went); then the tables, whose rows unfold: a tool to its slowest
+  calls, a request to how its input divides. A slow or failed step in `/stats` opens the trace at
+  that step.
+- **Long lines** in a file, a log or a pod's output are folded to the width of the sheet. "Wrap
+  lines" over the text lets them run on instead, to be scrolled along; the choice is kept.
+
+![The trace: the steps on the left, the step chosen on the right](img/desktop-trace.png)
+
 Every command of the TUI is answered in the window: a test holds each one to be, so a command added
 to the TUI is noticed here.
 
@@ -57,27 +114,35 @@ to the TUI is noticed here.
 message; the message box is ringed red while it records.
 
 Icons for every system are in `desktop/icons/` (`icon.icns`, `icon.ico`, and the PNG sizes Linux
-wants), and `desktop/narsil.desktop` is the entry a Linux desktop lists the application by.
+wants), `desktop/narsil.desktop` is the entry a Linux desktop lists the application by, and
+`desktop/Info.plist` is what a Mac reads about `narsil.app`. The Linux ones are built into the
+program, which is how it can list itself wherever it was installed from.
 
 ## Building it
 
-The window is in the `desktop` feature, which the released binaries do not have: they stay free of
-any desktop library, so they run on a server or over SSH.
+The window is in the `desktop` feature. A build without it is the `narsil` of a release: free of any
+desktop library, so it runs on a server or over SSH.
 
 ```sh
-cargo build --release --features desktop
+make desktop                                # build, install, restart the daemon, add the icon
+cargo build --release --features desktop    # or only build
 ```
 
-On Linux that needs the WebKitGTK development packages. On Fedora:
+On Linux that needs the WebKitGTK development packages:
 
 ```sh
-sudo dnf install webkit2gtk4.1-devel gtk3-devel libsoup3-devel librsvg2-devel openssl-devel
+sudo dnf install webkit2gtk4.1-devel gtk3-devel libsoup3-devel librsvg2-devel openssl-devel   # Fedora
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev   # Debian, Ubuntu
 ```
 
 On macOS it needs nothing beyond Xcode's command line tools.
 
-A build without the feature still knows `narsil ui`: it starts the desktop build in its place if one
-is installed (`narsil-desktop` beside it, or `narsil.app`), and says how to get one if not.
+The feature builds two programs that are one: `narsil`, with the window in it, and the same under
+the name `narsil-desktop`, which is how a release ships it beside a `narsil` without. Run with
+nothing after it, `narsil-desktop` opens the window. A `narsil` without the window still knows
+`narsil ui`: it starts the desktop build in its place if one is installed (`narsil-desktop` beside
+it, or `narsil.app`), and says how to get one if not. [How a release puts the two
+together](development.md#releasing).
 
 ## How it is put together
 
@@ -88,6 +153,8 @@ is installed (`narsil-desktop` beside it, or `narsil.app`), and says how to get 
   stays text.
 - `src/desktop/native.rs` is what the window has for being on a desktop: themes, images and files
   brought to it, links, notifications, its size.
+- `src/desktop/install.rs` puts narsil among the desktop's applications: the entry and icons on
+  Linux, `narsil.app` on a Mac.
 - `src/desktop/sheets.rs` answers the slash commands, and describes each sheet as blocks (figures,
   bars, tables, lists) from the same parts of narsil the TUI reads.
 - `desktop/ui/` is what the web view draws: plain HTML, CSS and JavaScript with no build step and no

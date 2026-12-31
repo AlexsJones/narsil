@@ -16,6 +16,13 @@ path = "src/lib.rs"
 name = "narsil"
 path = "src/main.rs"
 
+# The same program under the name a release ships the desktop build by, beside
+# a `narsil` that has no window in it. Run with nothing after it, it opens the window.
+[[bin]]
+name = "narsil-desktop"
+path = "src/desktop_main.rs"
+required-features = ["desktop"]
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

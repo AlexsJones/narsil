@@ -407,6 +407,125 @@ async function refresh() {
   if (list) sessions(list);
 }
 
+// ---- the vault ----------------------------------------------------------------
+//
+// The notes of the Obsidian vault, under the sessions: found by a few letters of
+// their names as they are typed, and by the words in them a moment after. A
+// click opens the note in a sheet, to be read.
+
+let vault = { at: "", notes: [], hits: [], pick: 0 };
+let vaultTimer;
+const VAULT_SHOWN = 200;
+
+function vaultOpen(open) {
+  kept.set("vault", open);
+  $("vault").classList.toggle("open", open);
+  $("vault-head").setAttribute("aria-expanded", open);
+}
+
+function noteRow(path, line) {
+  const row = el("button", "vnote");
+  row.type = "button";
+  const cut = path.lastIndexOf("/");
+  const name = el("div", "name");
+  name.appendChild(el("span", "", path.slice(cut + 1).replace(/\.md$/, "")));
+  row.appendChild(name);
+  const sub = line || (cut > 0 ? path.slice(0, cut) : "");
+  if (sub) row.appendChild(el("div", "sub", sub));
+  row.title = path;
+  row.dataset.path = path;
+  row.onclick = () => run(`//note ${vault.at}/${path}`);
+  return row;
+}
+
+function drawVault() {
+  const list = $("vault-list");
+  const words = $("vault-find").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const named = vault.notes.filter((path) => {
+    const has = path.toLowerCase();
+    return words.every((w) => has.includes(w));
+  });
+  const parts = named.slice(0, VAULT_SHOWN).map((path) => noteRow(path));
+  if (named.length > VAULT_SHOWN) parts.push(el("div", "none", `${named.length - VAULT_SHOWN} more: type a few letters of a name`));
+  const inText = vault.hits.filter((hit) => !named.includes(hit.path));
+  if (words.length && inText.length) {
+    parts.push(el("div", "group", "In the text"));
+    for (const hit of inText) parts.push(noteRow(hit.path, hit.lines.map((l) => l.text.trim()).join(" · ")));
+  }
+  if (!parts.length) parts.push(el("div", "none", words.length ? "No note has that." : "There are no notes in it yet."));
+  list.replaceChildren(...parts);
+  $("vault-count").textContent = words.length ? `${named.length} of ${vault.notes.length}` : String(vault.notes.length);
+  vault.pick = 0;
+  lightNote();
+}
+
+function lightNote() {
+  const rows = [...$("vault-list").querySelectorAll(".vnote")];
+  rows.forEach((row, i) => row.classList.toggle("on", i === vault.pick && document.activeElement === $("vault-find")));
+  rows[vault.pick]?.scrollIntoView({ block: "nearest" });
+}
+
+async function readVault() {
+  const found = await invoke("vault_notes").catch(() => null);
+  const pane = $("vault");
+  if (!found?.set) {
+    pane.hidden = true;
+    return;
+  }
+  pane.hidden = false;
+  pane.classList.toggle("away", !found.there);
+  $("vault-head").title = found.there ? found.root : `${found.root} is out of reach`;
+  vault.at = found.at || "";
+  vault.notes = found.notes || [];
+  if (!found.there) {
+    $("vault-count").textContent = "out of reach";
+    $("vault-list").replaceChildren(el("div", "none", "The vault cannot be reached just now."));
+    return;
+  }
+  drawVault();
+}
+
+$("vault-head").onclick = () => vaultOpen(!$("vault").classList.contains("open"));
+$("vault-find").addEventListener("input", () => {
+  vault.hits = [];
+  drawVault();
+  clearTimeout(vaultTimer);
+  const query = $("vault-find").value.trim();
+  if (query.length < 2) return;
+  vaultTimer = setTimeout(async () => {
+    const hits = await invoke("vault_find", { query }).catch(() => []);
+    if ($("vault-find").value.trim() !== query) return;
+    vault.hits = hits;
+    const pick = vault.pick;
+    drawVault();
+    vault.pick = pick;
+    lightNote();
+  }, 220);
+});
+$("vault-find").addEventListener("keydown", (e) => {
+  const rows = [...$("vault-list").querySelectorAll(".vnote")];
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    vault.pick = Math.max(0, Math.min(rows.length - 1, vault.pick + (e.key === "ArrowDown" ? 1 : -1)));
+    lightNote();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    rows[vault.pick]?.click();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    if ($("vault-find").value) {
+      $("vault-find").value = "";
+      $("vault-find").dispatchEvent(new Event("input"));
+    } else $("input").focus();
+  }
+});
+$("vault-find").addEventListener("focus", lightNote);
+$("vault-find").addEventListener("blur", lightNote);
+vaultOpen(kept.get("vault", true));
+// Notes come and go while the window is open: looked for again when it is come back to.
+window.addEventListener("focus", readVault);
+
 // ---- the side panel ------------------------------------------------------------
 
 // Shown when there is something in it, unless the user has said otherwise.
@@ -461,6 +580,18 @@ function drawPanel(p) {
       const words = el("span", "", i.title);
       if (i.agent && !i.closed) words.appendChild(el("span", "who", `  ${i.agent}`));
       row.append(el("span", "st", i.kind === "question" && !i.closed ? "?" : WORK_MARKS[i.status] || "○"), words);
+      // A click goes to where this conversation last touched it; touched only in
+      // another session, it opens that one beside this.
+      const where = i.at != null ? "Click to go to it in the conversation" : i.owner ? "Worked on in another session: click to open it in a tab" : "";
+      row.title = [i.detail, where].filter(Boolean).join("\n\n");
+      if (where) {
+        row.classList.add("can");
+        row.tabIndex = 0;
+        row.appendChild(el("span", "to", i.at != null ? "↩" : "↗"));
+        const go = () => (i.at != null ? goRow(i.at) : openInTab(i.owner));
+        row.onclick = go;
+        row.onkeydown = (e) => e.key === "Enter" && go();
+      }
       work.appendChild(row);
       if (depth < 6) under(i.id, depth + 1);
     }
@@ -476,14 +607,30 @@ function drawPanel(p) {
       agent.type = "button";
       const name = el("b");
       name.append(el("i"), document.createTextNode(`${a.name} · ${a.state}`));
-      agent.append(name, el("span", "", a.activity || a.task));
-      agent.title = "Open its conversation";
+      agent.append(name, el("span", "", a.activity || a.work || a.task));
+      agent.appendChild(el("small", "", `${a.calls} call${a.calls === 1 ? "" : "s"} · ${a.tokens} tokens`));
+      agent.title = `${a.task}\n\nClick to open its conversation`;
       agent.onclick = () => run(`//open ${a.id}`);
       section.appendChild(agent);
     }
     parts.push(section);
   }
   body.replaceChildren(...parts);
+}
+
+// Bring a row of the conversation into view and light it for a moment.
+function goRow(key) {
+  const node = rows.get(key);
+  if (!node) {
+    trouble("That part of the conversation is no longer on the page.");
+    return;
+  }
+  node.scrollIntoView({ block: "center", behavior: "smooth" });
+  node.classList.remove("found");
+  // Read, so that lighting it a second time starts the light again.
+  void node.offsetWidth;
+  node.classList.add("found");
+  setTimeout(() => node.classList.remove("found"), 2200);
 }
 
 // Read the panel again, once whatever is changing has settled.
@@ -740,6 +887,7 @@ function took(r, cmd) {
     if (!$("veil").hidden) trouble(`In the message: ${r.add.trim()}`, true);
   }
   if (r.voice !== undefined) document.body.classList.toggle("recording", r.voice);
+  if (r.step) traceStep(r.step);
   if (r.sessions || r.talk) refresh();
   if (r.talk) readPanel();
 }
@@ -813,8 +961,9 @@ function block(b) {
   if (b.type === "figures") {
     const grid = el("div", "figures");
     for (const f of b.items) {
-      const figure = el("div", "figure");
-      figure.append(el("b", "", f.value), el("span", "", f.label));
+      const figure = el("div", `figure ${f.tone || ""}`);
+      figure.append(el("span", "", f.label), el("b", "", f.value));
+      if (f.sub) figure.appendChild(el("small", "", f.sub));
       grid.appendChild(figure);
     }
     box.appendChild(grid);
@@ -836,19 +985,45 @@ function block(b) {
     for (const r of b.rows) {
       // A row is its cells, or its cells with how it stands and what it opens.
       const cells = Array.isArray(r) ? r : r.cells;
-      const tr = el("tr", `filtered${r.run ? " can" : ""}`);
+      const more = r.more?.length ? el("tr", "more") : null;
+      const tr = el("tr", `filtered${r.run || more ? " can" : ""}`);
       cells.forEach((cell, i) => {
         const td = el("td", "", cell);
         if (i === 0 && r.status) td.prepend(el("span", `stat ${r.status}`));
+        if (i === 0 && r.part != null) {
+          td.classList.add("shared");
+          td.style.setProperty("--part", `${Math.max(1, Math.round(r.part * 100))}%`);
+        }
         tr.appendChild(td);
       });
-      if (r.run) {
+      const unfold = () => {
+        more.hidden = !more.hidden;
+        tr.classList.toggle("open", !more.hidden);
+      };
+      if (more) {
+        // What a row unfolds to: a line each, beneath it.
+        const td = el("td");
+        td.colSpan = cells.length;
+        for (const line of r.more) td.appendChild(el("div", "", line));
+        if (r.run) {
+          const go = el("button", "plain", "Open it in the trace");
+          go.type = "button";
+          go.onclick = () => run(r.run);
+          td.appendChild(go);
+        }
+        more.appendChild(td);
+        more.hidden = true;
+        const twist = el("span", "twist", "›");
+        tr.firstChild.prepend(twist);
+      }
+      if (r.run || more) {
         tr.tabIndex = 0;
-        const go = () => !window.getSelection()?.toString() && run(r.run);
+        const go = () => !window.getSelection()?.toString() && (more ? unfold() : run(r.run));
         tr.onclick = go;
         tr.onkeydown = (e) => e.key === "Enter" && go();
       }
       table.appendChild(tr);
+      if (more) table.appendChild(more);
     }
     box.appendChild(table);
   } else if (b.type === "settings") {
@@ -926,11 +1101,269 @@ function block(b) {
     const img = el("img", "shown");
     img.src = b.url;
     box.appendChild(img);
+  } else if (b.type === "meter") {
+    // One bar shared out among its parts, and each part named under it.
+    const track = el("div", "meter-track");
+    const legend = el("div", "meter-legend");
+    b.parts.forEach((part, i) => {
+      const seg = el("i", `seg s${i % 6}`);
+      seg.style.width = `${part.part * 100}%`;
+      seg.title = `${part.label}: ${part.value}`;
+      track.appendChild(seg);
+      const key = el("div", "key");
+      key.append(el("i", `seg s${i % 6}`), el("span", "", part.label), el("b", "", part.value), el("small", "", `${Math.round(part.part * 100)}%`));
+      legend.appendChild(key);
+    });
+    box.append(track, legend);
+    if (b.caption) box.appendChild(el("p", "caption", b.caption));
+  } else if (b.type === "fold") {
+    const details = el("details");
+    details.open = !!b.open;
+    details.appendChild(el("summary", "", b.title));
+    box.replaceChildren(details);
+    details.append(...b.blocks.map(block));
+  } else if (b.type === "prose") {
+    const prose = el("div", "prose");
+    prose.innerHTML = b.html;
+    box.appendChild(prose);
+  } else if (b.type === "acts") {
+    const acts = el("div", "acts row-acts");
+    for (const a of b.items) {
+      const button = el("button", "", a.label);
+      button.type = "button";
+      button.onclick = () => (a.add !== undefined ? took({ add: a.add }) : run(a.run));
+      acts.appendChild(button);
+    }
+    box.appendChild(acts);
+  } else if (b.type === "trace") {
+    box.appendChild(traceBlock(b));
   } else {
-    if (b.mono && b.text) box.appendChild(copier("Copy", b.text, "copy"));
+    if (b.quiet) box.classList.add("quiet");
+    if (b.mono && b.text) {
+      // Long lines are folded to the width of the sheet, or left to run on and be scrolled along.
+      const tools = el("div", "text-tools");
+      const wrap = el("button", "toggle", "Wrap lines");
+      wrap.type = "button";
+      const paint = () => {
+        const on = kept.get("wrap", true);
+        box.classList.toggle("wrap", on);
+        wrap.setAttribute("aria-pressed", on);
+        wrap.title = on ? "Long lines are folded to fit: click to let them run on" : "Long lines run on: click to fold them to fit";
+      };
+      wrap.onclick = () => {
+        kept.set("wrap", !kept.get("wrap", true));
+        paint();
+      };
+      paint();
+      tools.append(wrap, copier("Copy", b.text));
+      box.appendChild(tools);
+    }
     box.appendChild(el("p", "", b.text));
   }
   return box;
+}
+
+// ---- the trace ------------------------------------------------------------------
+//
+// What the session did, a step a row, and beside them everything about the step
+// chosen. Rows are chosen with a click or the arrows, runs fold at their arrow,
+// and a step is shown where it is in the conversation with a double click or Enter.
+
+const TRACE_MARKS = { done: "✓", failed: "✗", running: "●" };
+// What is chosen, folded and filtered stays while the sheet is read again.
+let traceAt = { chosen: null, folded: new Set(), failed: false, timer: null };
+
+function traceBlock(b) {
+  const was = document.querySelector(".trace-list");
+  const top = was ? was.scrollTop : null;
+  if (b.chosen != null) {
+    traceAt.chosen = b.chosen;
+    traceAt.failed = false;
+    traceAt.folded.clear();
+  }
+  const byId = new Map(b.rows.map((r) => [r.id, r]));
+  if (!byId.has(traceAt.chosen)) traceAt.chosen = b.rows.length ? b.rows[b.rows.length - 1].id : null;
+
+  const root = el("div", "trace");
+  const tools = el("div", "trace-tools");
+  const all = el("button", "toggle", "Everything");
+  const failed = el("button", "toggle", `What failed · ${b.failed}`);
+  const foldAll = el("button", "plain", "Fold all");
+  const unfoldAll = el("button", "plain", "Unfold all");
+  for (const button of [all, failed, foldAll, unfoldAll]) button.type = "button";
+  failed.disabled = b.failed === 0;
+  const keys = el("span", "keys");
+  keys.append(el("kbd", "", "↑↓"), document.createTextNode(" move  "), el("kbd", "", "←→"), document.createTextNode(" fold  "), el("kbd", "", "Enter"), document.createTextNode(" show in the conversation"));
+  tools.append(all, failed, foldAll, unfoldAll, keys);
+
+  const panes = el("div", "trace-panes");
+  const list = el("div", "trace-list");
+  list.tabIndex = 0;
+  const detail = el("div", "trace-detail");
+  detail.id = "trace-detail";
+  panes.append(list, detail);
+  root.append(tools, panes);
+
+  // The rows in view: none under a folded run, and with `failed`, only what failed.
+  const shown = () => {
+    const out = [];
+    let under = null;
+    for (const r of b.rows) {
+      if (under != null && r.depth > under) continue;
+      under = null;
+      if (traceAt.failed && !r.failed) continue;
+      out.push(r);
+      if (r.foldable && traceAt.folded.has(r.id)) under = r.depth;
+    }
+    return out;
+  };
+
+  const ask = (id) => {
+    const cols = Math.max(40, Math.floor((detail.clientWidth - 30) / 7.25));
+    call("command", { text: `//tracestep ${JSON.stringify({ id, width: cols })}` }).then(took);
+  };
+
+  const choose = (id, quietly) => {
+    traceAt.chosen = id;
+    for (const node of list.children) node.classList.toggle("on", Number(node.dataset.id) === id);
+    const node = list.querySelector(".on");
+    if (node && !quietly) node.scrollIntoView({ block: "nearest" });
+    const r = byId.get(id);
+    detail.dataset.at = r?.at ?? "";
+    ask(id);
+  };
+
+  const paint = () => {
+    all.setAttribute("aria-pressed", !traceAt.failed);
+    failed.setAttribute("aria-pressed", traceAt.failed);
+    const rows = shown();
+    list.replaceChildren();
+    for (const r of rows) {
+      const row = el("div", `tr-row ${r.kind} ${r.state}`);
+      row.dataset.id = r.id;
+      row.style.paddingLeft = `${8 + r.depth * 16}px`;
+      const twist = el("span", `twist${r.foldable ? "" : " leaf"}${traceAt.folded.has(r.id) ? "" : " open"}`, r.foldable ? "›" : "");
+      twist.onclick = (e) => {
+        e.stopPropagation();
+        fold(r.id, !traceAt.folded.has(r.id));
+      };
+      const title = el("span", "title", r.title);
+      title.title = r.title;
+      const times = el("span", "times");
+      if (r.model) times.appendChild(el("span", "m", r.model));
+      if (r.tool) times.appendChild(el("span", "t", r.tool));
+      row.append(twist, el("span", "mark", TRACE_MARKS[r.state] || ""), el("span", "n", r.number ? String(r.number) : ""), title, times);
+      row.onclick = () => choose(r.id, true);
+      row.ondblclick = () => (r.at != null ? showStep(r.at) : r.foldable && fold(r.id, !traceAt.folded.has(r.id)));
+      list.appendChild(row);
+    }
+    if (!rows.length) list.appendChild(el("div", "none", traceAt.failed ? "Nothing failed." : "Nothing is recorded yet."));
+    if (rows.length && !rows.some((r) => r.id === traceAt.chosen)) traceAt.chosen = rows[rows.length - 1].id;
+    for (const node of list.children) node.classList.toggle("on", Number(node.dataset.id) === traceAt.chosen);
+  };
+
+  const fold = (id, to) => {
+    if (to) traceAt.folded.add(id);
+    else traceAt.folded.delete(id);
+    paint();
+    choose(traceAt.chosen, true);
+  };
+
+  all.onclick = () => {
+    traceAt.failed = false;
+    paint();
+    choose(traceAt.chosen);
+  };
+  failed.onclick = () => {
+    traceAt.failed = true;
+    paint();
+    choose(traceAt.chosen);
+  };
+  foldAll.onclick = () => {
+    for (const r of b.rows) if (r.foldable) traceAt.folded.add(r.id);
+    paint();
+    choose(traceAt.chosen);
+  };
+  unfoldAll.onclick = () => {
+    traceAt.folded.clear();
+    paint();
+    choose(traceAt.chosen);
+  };
+
+  list.onkeydown = (e) => {
+    const rows = shown();
+    const at = rows.findIndex((r) => r.id === traceAt.chosen);
+    const r = rows[at];
+    const page = Math.max(1, Math.floor(list.clientHeight / 26) - 1);
+    const to = { ArrowDown: at + 1, j: at + 1, ArrowUp: at - 1, k: at - 1, PageDown: at + page, PageUp: at - page, Home: 0, End: rows.length - 1 }[e.key];
+    if (to !== undefined) {
+      e.preventDefault();
+      const next = rows[Math.max(0, Math.min(rows.length - 1, to))];
+      if (next) choose(next.id);
+    } else if (e.key === "ArrowLeft" && r) {
+      e.preventDefault();
+      if (r.foldable && !traceAt.folded.has(r.id)) fold(r.id, true);
+      else {
+        // From inside a run, left goes to the run.
+        const up = rows.slice(0, at).reverse().find((x) => x.depth < r.depth);
+        if (up) choose(up.id);
+      }
+    } else if (e.key === "ArrowRight" && r?.foldable) {
+      e.preventDefault();
+      fold(r.id, false);
+    } else if (e.key === "Enter" && r) {
+      e.preventDefault();
+      if (r.at != null) showStep(r.at);
+      else if (r.foldable) fold(r.id, !traceAt.folded.has(r.id));
+    } else if (e.key === "f") {
+      e.preventDefault();
+      if (b.failed) (traceAt.failed ? all : failed).click();
+    }
+  };
+
+  paint();
+  // Once it is on the page: where it was scrolled to, or the step chosen in view.
+  requestAnimationFrame(() => {
+    if (top != null && b.chosen == null) list.scrollTop = top;
+    else list.querySelector(".on")?.scrollIntoView({ block: "center" });
+    if (traceAt.chosen != null) choose(traceAt.chosen, true);
+    if (document.activeElement === $("sheet-close")) list.focus();
+  });
+  // A session at work is read again as it goes.
+  clearTimeout(traceAt.timer);
+  if (b.running) {
+    traceAt.timer = setTimeout(() => {
+      // Asked of narsil directly: reading it again is not the user running a command.
+      if (sheetId === "trace" && !$("veil").hidden) call("command", { text: "/trace" }).then((r) => took(r, "/trace"));
+    }, 2500);
+  }
+  return root;
+}
+
+// What narsil said of a step: its lines, each in its tone.
+function traceStep(step) {
+  const detail = $("trace-detail");
+  if (!detail || step.id !== traceAt.chosen) return;
+  const top = Number(detail.dataset.shown) === step.id ? detail.scrollTop : 0;
+  detail.dataset.shown = step.id;
+  const head = el("div", "trace-acts");
+  const text = step.lines.map((l) => l[1]).join("\n");
+  if (detail.dataset.at) {
+    const show = el("button", "plain", "Show in the conversation");
+    show.type = "button";
+    show.onclick = () => showStep(Number(detail.dataset.at));
+    head.appendChild(show);
+  }
+  head.appendChild(copier("Copy", text));
+  const body = el("div", "trace-lines");
+  for (const [tone, line] of step.lines) body.appendChild(el("div", tone, line || " "));
+  detail.replaceChildren(head, body);
+  detail.scrollTop = top;
+}
+
+function showStep(key) {
+  shut();
+  goRow(key);
 }
 
 let sheetId = null;
@@ -953,6 +1386,8 @@ function show(sheet, cmd) {
   }
   if (cmd) sheetCmd = cmd;
   sheetAgain = sheet.again || null;
+  $("sheet").classList.toggle("wide", !!sheet.wide);
+  if (!same && sheet.id === "trace") traceAt = { chosen: null, folded: new Set(), failed: false, timer: traceAt.timer };
   $("sheet-back").hidden = trail.length === 0;
   $("sheet-again").hidden = !sheetAgain;
   const at = same ? body.scrollTop : back ? back.at : 0;
@@ -1469,6 +1904,10 @@ document.addEventListener("keydown", (e) => {
     if ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !typing)) {
       if (sheetBack()) e.preventDefault();
     }
+  } else if (mod && key === "o" && !$("vault").hidden) {
+    e.preventDefault();
+    vaultOpen(true);
+    $("vault-find").focus();
   } else if (mod && key === "t") {
     e.preventDefault();
     newTab();
@@ -1504,7 +1943,7 @@ document.addEventListener("keydown", (e) => {
   } else if (mod && e.key === "0") {
     e.preventDefault();
     zoom(1);
-  } else if (!mod && !e.altKey && e.key.length === 1 && document.activeElement !== $("input") && !window.getSelection()?.toString()) {
+  } else if (!mod && !e.altKey && e.key.length === 1 && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "") && !window.getSelection()?.toString()) {
     // Typing anywhere goes to the one place there is to type.
     $("input").focus();
   }
@@ -1516,7 +1955,10 @@ document.addEventListener("click", (e) => {
   if (!link) return;
   e.preventDefault();
   const url = link.getAttribute("href");
-  if (/^(https?:|mailto:)/i.test(url)) {
+  if (url.startsWith("narsil-note:")) {
+    // A note's link to another note: that note, in the sheet.
+    run(`//notelink ${url.slice("narsil-note:".length)}`);
+  } else if (/^(https?:|mailto:)/i.test(url)) {
     invoke("open_link", { url }).then(
       () => trouble(`Opened ${url}`, true),
       () => copyText(url).then(() => trouble(`Copied ${url}`, true)),
@@ -1567,6 +2009,7 @@ listen("narsil:lost", (event) => trouble(String(event.payload)));
   if (start.talk) patch(start.talk);
   else $("empty").hidden = false;
   readPanel();
+  readVault();
   grow();
   for (const typed of (start.demo || "").split(";;").map((t) => t.trim()).filter(Boolean)) await run(typed);
 })();

@@ -12,7 +12,40 @@ permissions:
   contents: write
 
 jobs:
+  # The desktop application for Linux. It links WebKitGTK, which zig cannot
+  # cross-compile against from a Mac, so it is built here, on the oldest Ubuntu
+  # there is a runner for (it then runs on anything as new), and handed to the
+  # job below.
+  linux-desktop:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, arch: amd64 }
+          - { runner: ubuntu-22.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Rust
+        run: rustup update stable && rustup default stable
+      - name: The libraries the window is built against
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Build narsil-desktop
+        # The version it reports is the tag, as for everything GoReleaser builds; a rehearsal says so.
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; else version="$(git describe --tags --abbrev=0 | sed 's/^v//')-rehearsal"; fi
+          NARSIL_VERSION="$version" cargo build --release --locked --features desktop --bin narsil-desktop
+          target/release/narsil-desktop --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: narsil-desktop-linux_${{ matrix.arch }}
+          path: target/release/narsil-desktop
+          retention-days: 7
+
   goreleaser:
+    needs: linux-desktop
     # A Mac, so that the macOS binaries are built natively. The Linux ones are
     # cross-compiled from here with zig.
     runs-on: macos-latest
@@ -21,6 +54,19 @@ jobs:
         with:
           # GoReleaser reads the history for the changelog and the tag for the version.
           fetch-depth: 0
+      - name: The Linux desktop builds, where GoReleaser looks for them
+        uses: actions/download-artifact@v8
+        with:
+          pattern: narsil-desktop-linux_*
+          path: prebuilt
+      - name: Name them by system and make them runnable
+        # Each arrives in a folder named for its artifact; an artifact does not keep the mode.
+        run: |
+          for arch in amd64 arm64; do
+            mv "prebuilt/narsil-desktop-linux_$arch" "prebuilt/linux_$arch"
+            chmod 755 "prebuilt/linux_$arch/narsil-desktop"
+          done
+          ls -l prebuilt/*
       - name: Rust
         run: rustup update stable && rustup default stable
       - name: zig and cargo-zigbuild

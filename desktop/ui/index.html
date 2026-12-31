@@ -15,6 +15,17 @@
     </button>
   </div>
   <nav id="sessions" aria-label="Sessions"></nav>
+  <section id="vault" aria-label="Vault" hidden>
+    <button id="vault-head" type="button" aria-expanded="true">
+      <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true"><path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>Vault</span>
+      <span id="vault-count"></span>
+    </button>
+    <div id="vault-body">
+      <input id="vault-find" type="search" placeholder="Search notes" spellcheck="false">
+      <div id="vault-list"></div>
+    </div>
+  </section>
   <footer id="about"></footer>
 </aside>
 <main>
