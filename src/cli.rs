@@ -65,6 +65,12 @@ enum Cmd {
         cont: bool,
         #[arg(short, long)]
         session: Option<String>,
+        /// Put narsil among the desktop's applications, to be opened from its icon, and open nothing
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Take narsil out of the desktop's applications again
+        #[arg(long)]
+        uninstall: bool,
     },
     /// Open the TUI (the default when no command is given)
     Chat {
@@ -444,8 +450,8 @@ enum ServiceCmd {
 pub fn main() {
     let cli = Cli::parse();
     // The window runs its own event loop, on this thread, in place of everything below.
-    if let Some((session, cont)) = wants_window(&cli) {
-        if let Err(e) = open_window(session, cont) {
+    if let Some(window) = wants_window(&cli) {
+        if let Err(e) = open_window(window) {
             eprintln!("narsil: {e:#}");
             std::process::exit(1);
         }
@@ -467,38 +473,64 @@ pub fn main() {
     }
 }
 
-/// Whether this run is to open the window, and with which session: `narsil ui`,
-/// `narsil --ui`, or the application started from its icon, which is given no
-/// arguments and has no terminal to draw a TUI in.
-fn wants_window(cli: &Cli) -> Option<(Option<String>, bool)> {
+/// What was asked of the window: which session to open in it, or, in place of
+/// opening it, to put narsil among the desktop's applications or take it out.
+struct Window {
+    session: Option<String>,
+    cont: bool,
+    install: bool,
+    uninstall: bool,
+}
+
+/// Whether this run is for the window: `narsil ui`, `narsil --ui`, or the
+/// application started from its icon, which is given no arguments and has no
+/// terminal to draw a TUI in.
+fn wants_window(cli: &Cli) -> Option<Window> {
     match &cli.cmd {
-        Some(Cmd::Ui { cont, session }) => Some((session.clone().or_else(|| cli.session.clone()), *cont || cli.cont)),
-        None if cli.ui || started_from_an_icon() => Some((cli.session.clone(), cli.cont)),
+        Some(Cmd::Ui { cont, session, install, uninstall }) => {
+            Some(Window { session: session.clone().or_else(|| cli.session.clone()), cont: *cont || cli.cont, install: *install, uninstall: *uninstall })
+        }
+        None if cli.ui || started_from_an_icon() || named_for_the_window() => Some(Window { session: cli.session.clone(), cont: cli.cont, install: false, uninstall: false }),
         _ => None,
     }
 }
 
-/// A Mac application is run from inside its bundle, by the Finder or the Dock.
+/// A Mac application is run from inside its bundle, by the Finder or the Dock,
+/// and with no terminal. The same program run by name in a terminal is the
+/// TUI, though it is the one inside the bundle: Homebrew's `narsil` is a link to it.
 fn started_from_an_icon() -> bool {
     cfg!(all(feature = "desktop", target_os = "macos"))
+        && !std::io::stdout().is_terminal()
+        && !std::io::stdin().is_terminal()
         && std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"))
 }
 
+/// `narsil-desktop` is the desktop build under its own name: asked for nothing
+/// else, it opens the window.
+fn named_for_the_window() -> bool {
+    cfg!(feature = "desktop") && std::env::args_os().next().is_some_and(|arg0| std::path::Path::new(&arg0).file_name().is_some_and(|name| name == "narsil-desktop"))
+}
+
 #[cfg(feature = "desktop")]
-fn open_window(session: Option<String>, cont: bool) -> Result<()> {
+fn open_window(window: Window) -> Result<()> {
+    if window.install || window.uninstall {
+        println!("{}", if window.install { crate::desktop::install::install()? } else { crate::desktop::install::uninstall()? });
+        return Ok(());
+    }
     require_configured(&Paths::resolve())?;
     // Started from an icon there is no directory to speak of: home is where it works.
     let here = cwd().ok().filter(|dir| dir != "/").or_else(|| std::env::var("HOME").ok()).unwrap_or_else(|| "/".into());
-    crate::desktop::run(crate::desktop::Open { cwd: here, session, cont })
+    crate::desktop::run(crate::desktop::Open { cwd: here, session: window.session, cont: window.cont })
 }
 
 /// This build has no window in it. The desktop build is the same program with
 /// one: if it is installed, it is started in this one's place.
 #[cfg(not(feature = "desktop"))]
-fn open_window(session: Option<String>, cont: bool) -> Result<()> {
+fn open_window(window: Window) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let home = std::env::var("HOME").unwrap_or_default();
-    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("narsil-desktop")));
+    // Beside this program as it is on the disk: Homebrew's `narsil` is a link into the folder that holds both.
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok()).and_then(|exe| exe.parent().map(|dir| dir.join("narsil-desktop")));
     let places: [Option<std::path::PathBuf>; 5] = [
         beside,
         Some("/Applications/narsil.app/Contents/MacOS/narsil".into()),
@@ -514,10 +546,16 @@ fn open_window(session: Option<String>, cont: bool) -> Result<()> {
     };
     let mut run = std::process::Command::new(desktop);
     run.arg("ui");
-    if let Some(id) = session {
+    if window.install {
+        run.arg("--install");
+    }
+    if window.uninstall {
+        run.arg("--uninstall");
+    }
+    if let Some(id) = window.session {
         run.args(["--session", &id]);
     }
-    if cont {
+    if window.cont {
         run.arg("--continue");
     }
     Err(anyhow!("could not start the desktop application: {}", run.exec()))

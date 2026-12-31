@@ -82,6 +82,12 @@ cargo build && docs/screenshots/make.sh        # needs tmux, git, python3 with P
 (`assets/demo.gif`): the terminal is read five times a second and each reading drawn as a frame. It
 needs ffmpeg as well.
 
+`docs/screenshots/desktop.py` makes the pictures of the desktop application (`desktop*.png`). It
+plays the same scripted session, then opens the window on it and drives the real page through
+WebKitGTK's WebDriver, taking each picture from what the web view drew. It needs a Linux desktop
+build (`cargo build --features desktop`), `WebKitWebDriver` (with WebKitGTK), and a display; under
+`xvfb-run` it needs none of yours.
+
 `docs/screenshots/vault.sh` films the `/vault` window for `docs/img/vault.gif`, with a vault whose
 drive goes away and comes back.
 
@@ -109,10 +115,26 @@ GitHub release, and commits the updated cask to the Homebrew tap,
 [AlexsJones/homebrew-narsil](https://github.com/AlexsJones/homebrew-narsil). `narsil --version` reports
 the tag, whatever `Cargo.toml` says.
 
+An archive holds two things. `narsil` is the daemon, the TUI and the command line, built without the
+`desktop` feature, so it links no desktop library and runs on a server. Beside it is the
+[desktop application](desktop.md), the same program built with the feature:
+
+- **On a Mac** it is `narsil.app`. GoReleaser builds `narsil-desktop` for each kind of Mac and
+  `desktop/macos-app.sh` makes the bundle round it (`desktop/Info.plist`, the icon, the program),
+  signed for whoever runs it and not with a developer certificate. The cask puts it in
+  `/Applications`, and `narsil ui` starts the program inside it.
+- **On Linux** it is `narsil-desktop`. It links WebKitGTK, which cannot be cross-compiled against
+  from a Mac, so the workflow's `linux-desktop` job builds it on Ubuntu for each architecture first
+  and hands it to GoReleaser in `prebuilt/linux_amd64` and `prebuilt/linux_arm64`. The cask links
+  it beside `narsil`, which starts it for `narsil ui`; it lists itself among the desktop's
+  applications when it is first opened.
+
 - **A rehearsal**: run the workflow by hand (`gh workflow run release.yml`). Everything is built and
   packaged and kept as an artifact of the run; nothing is published.
 - **Locally**: `goreleaser release --snapshot --clean`, with zig and cargo-zigbuild installed
-  (`brew install cargo-zigbuild`). The macOS builds need a Mac.
+  (`brew install cargo-zigbuild`). The macOS builds need a Mac, and the Linux archives need a
+  `narsil-desktop` in each of `prebuilt/linux_amd64` and `prebuilt/linux_arm64` (from a Linux
+  machine: `cargo build --release --features desktop --bin narsil-desktop`).
 - **The tap** is written with a deploy key that can push to that repository and nothing else. Its
   private half is the `HOMEBREW_TAP_DEPLOY_KEY` secret of this repository.
 - `.github/workflows/ci.yml` builds and tests every push and pull request on Linux, and on macOS

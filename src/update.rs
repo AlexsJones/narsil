@@ -166,6 +166,17 @@ async fn replace_from_release(version: &str, exe: &Path) -> Result<()> {
         let fresh = work.join("narsil");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+        // The desktop application, where it is kept beside the program, is brought up to
+        // date with it: the two are one release. An archive without one leaves it be.
+        let desktop = dir.join("narsil-desktop");
+        if desktop.is_file() && desktop != exe {
+            let theirs = Command::new("tar").arg("-xzf").arg(&packed).arg("-C").arg(&work).arg("narsil-desktop").stderr(std::process::Stdio::null()).status();
+            let newer = work.join("narsil-desktop");
+            if theirs.is_ok_and(|status| status.success()) && newer.is_file() {
+                std::fs::set_permissions(&newer, std::fs::Permissions::from_mode(0o755))?;
+                std::fs::rename(&newer, &desktop).with_context(|| format!("replacing {}", desktop.display()))?;
+            }
+        }
         // The running program keeps the file it was started from; the name now leads to the new one.
         std::fs::rename(&fresh, exe).with_context(|| format!("replacing {}", exe.display()))
     })();

@@ -17,7 +17,12 @@ Then:
 ```sh
 narsil setup                  # choose a backend, store the key, pick a model, set permissions and sudo
 narsil                        # open the TUI in the current directory
+narsil ui                     # or open the desktop application there
 ```
+
+The terminal and the window are two ways into the same thing: a daemon runs the sessions, and
+either shows them. Use whichever suits the moment, or both at once. Homebrew installs the
+[desktop application](desktop.md) with the command; from source it is `make desktop`.
 
 narsil talks to Anthropic directly, and to everything that speaks OpenAI-style chat completions:
 OpenAI, Gemini, OpenRouter, DeepSeek, Mistral, Groq, xAI, and local servers such as llama.cpp,

@@ -155,6 +155,66 @@ async fn providers(desk: &Desk, app: &AppHandle) -> Result<Value> {
     Ok(sheet("providers", "Providers", vec![list("", items), text("", "Providers are kept in config.toml; `narsil setup` adds one.", false)]))
 }
 
+/// A figure with a line under it saying what it is made of, and a colour when
+/// it is good news or bad.
+fn figure(label: &str, value: String, sub: String, tone: &str) -> Value {
+    json!({ "label": label, "value": value, "sub": sub, "tone": tone })
+}
+
+fn figures_of(items: Vec<Value>) -> Value {
+    json!({ "type": "figures", "items": items })
+}
+
+/// One bar shared out among its parts, each named beneath it with its figure:
+/// how a whole divides. Parts of nothing are left out.
+fn meter(title: &str, caption: impl Into<String>, parts: Vec<(String, String, i64)>) -> Value {
+    let whole: i64 = parts.iter().map(|(_, _, n)| (*n).max(0)).sum();
+    json!({
+        "type": "meter",
+        "title": title,
+        "caption": caption.into(),
+        "parts": parts.into_iter().filter(|(_, _, n)| *n > 0).map(|(label, value, n)| json!({ "label": label, "value": value, "part": part(n, whole) })).collect::<Vec<_>>(),
+    })
+}
+
+/// A row of a table with more to it: a bar behind its first cell for how it
+/// compares with the others, what a click runs, and lines that unfold beneath it.
+fn row_of(cells: Vec<String>, part: f64, more: Vec<String>, run: Option<String>) -> Value {
+    json!({ "cells": cells, "part": part.clamp(0.0, 1.0), "more": more, "run": run })
+}
+
+/// A part of a sheet that folds away under its heading.
+fn fold(title: &str, open: bool, blocks: Vec<Value>) -> Value {
+    json!({ "type": "fold", "title": title, "open": open, "blocks": blocks })
+}
+
+fn caption(body: impl Into<String>) -> Value {
+    json!({ "type": "text", "title": "", "text": body.into(), "mono": false, "quiet": true })
+}
+
+fn pct(of: i64, whole: i64) -> String {
+    if whole <= 0 { "0%".into() } else { format!("{}%", of * 100 / whole) }
+}
+
+/// What was sent on a set of calls, as a row: its share of `most` behind the
+/// name, and unfolding to how the input divides and how long the model took.
+fn token_line(name: String, t: &Tokens, most: i64) -> Value {
+    let mut more = vec![format!(
+        "Sent {}: {} read from cache, {} written to it, {} new",
+        fmt_tokens(t.input()),
+        fmt_tokens(t.cache_read),
+        fmt_tokens(t.cache_write),
+        fmt_tokens(t.fresh)
+    )];
+    if t.calls > 0 {
+        more.push(format!("{} waiting on the model, {} a call", fmt_ms(t.model_ms), fmt_ms(t.model_ms / t.calls)));
+    }
+    if t.estimated {
+        more.push("Partly narsil's own estimate: a backend reported no counts.".into());
+    }
+    row_of(token_row(name, t), part(t.input() + t.output, most), more, None)
+}
+
 /// What the session and its subagents have used.
 async fn usage(desk: &Desk) -> Result<Value> {
     let Some(session) = desk.talk.lock().await.session.clone() else { return Ok(flash("no session open yet")) };
@@ -162,37 +222,163 @@ async fn usage(desk: &Desk) -> Result<Value> {
     let root = desk.store.require_session(&session.root_id)?;
     let r = crate::usage::report(&desk.store, &cfg, &root)?;
     let t = &r.total;
-    let mut blocks = vec![figures(vec![
-        ("Sent", fmt_tokens(t.input())),
-        ("Read from cache", format!("{}%", t.cached_pct())),
-        ("Written", fmt_tokens(t.output)),
-        ("Calls", t.calls.to_string()),
-        ("Waiting on the model", fmt_ms(t.model_ms)),
+    if t.calls == 0 {
+        return Ok(sheet("usage", "Tokens this session has used", vec![text("", "Nothing has been sent to a model in this session yet.", false)]));
+    }
+    let mut blocks = vec![figures_of(vec![
+        figure("Sent", fmt_tokens(t.input()), format!("over {} call{}", t.calls, if t.calls == 1 { "" } else { "s" }), ""),
+        figure(
+            "Read from cache",
+            format!("{}%", t.cached_pct()),
+            format!("{} of what was sent", fmt_tokens(t.cache_read)),
+            if t.cached_pct() >= 50 { "good" } else { "" },
+        ),
+        figure("Written", fmt_tokens(t.output), "by the model".into(), ""),
+        figure("Waiting on the model", fmt_ms(t.model_ms), format!("{} a call", fmt_ms(t.model_ms / t.calls.max(1))), ""),
     ])];
-    let columns = ["", "Calls", "Sent", "Cached", "Written"];
-    if r.subagent_count > 0 {
-        let who = vec![token_row("This session".into(), &r.own), token_row(format!("{} subagents", r.subagent_count), &r.subagents)];
-        blocks.push(table("Who used it", &columns, who));
-    }
-    if !r.by_model.is_empty() {
-        blocks.push(table("By model", &columns, r.by_model.iter().map(|(m, t)| token_row(m.clone(), t)).collect()));
-    }
-    if !r.requests.is_empty() {
-        blocks.push(table("By request", &columns, r.requests.iter().rev().map(|q| token_row(first_line(&q.title, 70), &q.tokens)).collect()));
-    }
+    blocks.push(meter(
+        "What was sent",
+        "Input read from a cache is billed at a fraction of new input, so the more of the bar it takes the better.",
+        vec![
+            ("Read from cache".into(), fmt_tokens(t.cache_read), t.cache_read),
+            ("Written to cache".into(), fmt_tokens(t.cache_write), t.cache_write),
+            ("New".into(), fmt_tokens(t.fresh), t.fresh),
+        ],
+    ));
     if r.context > 0 {
-        let rows = r.parts.iter().map(|(name, n)| (name.to_string(), fmt_tokens(*n), part(*n, r.context))).collect();
-        blocks.push(bars(&format!("What a call carries now: {}", fmt_tokens(r.context)), rows));
+        blocks.push(meter(
+            &format!("What a call carries now: {}", fmt_tokens(r.context)),
+            "Every call sends all of this again. /compact shortens the conversation's part of it.",
+            r.parts.iter().map(|(name, n)| (name.to_string(), fmt_tokens(*n), *n)).collect(),
+        ));
     }
     if !r.tool_results.is_empty() {
         let top = r.tool_results.iter().map(|(_, n)| *n).max().unwrap_or(0);
         let rows = r.tool_results.iter().map(|(name, n)| (name.clone(), fmt_tokens(*n), part(*n, top))).collect();
-        blocks.push(bars("Tool results taking the most room", rows));
+        blocks.push(bars("Tool results taking the most room in it", rows));
+    }
+    let columns = ["", "Calls", "Sent", "Cached", "Written"];
+    let whole = t.input() + t.output;
+    if r.subagent_count > 0 {
+        let who = vec![token_line("This session".into(), &r.own, whole), token_line(format!("{} subagents", r.subagent_count), &r.subagents, whole)];
+        blocks.push(table("Who used it", &columns, vec![]).tap_rows(who));
+    }
+    if r.by_model.len() > 1 || r.subagent_count > 0 {
+        blocks.push(table("By model", &columns, vec![]).tap_rows(r.by_model.iter().map(|(m, t)| token_line(m.clone(), t, whole)).collect()));
+    } else if let Some((model, _)) = r.by_model.first() {
+        blocks.push(caption(format!("All of it on {model}.")));
+    }
+    if !r.requests.is_empty() {
+        let most = r.requests.iter().map(|q| q.tokens.input() + q.tokens.output).max().unwrap_or(0);
+        let rows: Vec<Value> = r.requests.iter().rev().map(|q| token_line(first_line(&q.title, 70), &q.tokens, most)).collect();
+        let count = rows.len();
+        let by_request = table("", &columns, vec![]).tap_rows(rows);
+        blocks.push(fold(&format!("By request · {count}"), count <= 8, vec![caption("Latest first. A row unfolds to how its input divides."), by_request]));
+    }
+    if r.unrecorded > 0 {
+        blocks.push(caption(format!("{} more were used before narsil kept a record of each call.", fmt_tokens(r.unrecorded))));
     }
     if t.estimated {
-        blocks.push(text("", "Some of this is narsil's own estimate: a backend reported no counts.", false));
+        blocks.push(caption("Some of this is narsil's own estimate: a backend reported no counts."));
     }
     Ok(sheet("usage", "Tokens this session has used", blocks))
+}
+
+/// Rows put in a table that was made without any: the rows that are more than cells.
+trait TapRows {
+    fn tap_rows(self, rows: Vec<Value>) -> Value;
+}
+
+impl TapRows for Value {
+    fn tap_rows(mut self, rows: Vec<Value>) -> Value {
+        self["rows"] = json!(rows);
+        self
+    }
+}
+
+fn span_took(s: &crate::store::SpanRow, now: i64) -> i64 {
+    s.dur_ms.unwrap_or_else(|| (now - s.start_ms).max(0))
+}
+
+fn typical(times: &mut [i64], at: f64) -> i64 {
+    times.sort_unstable();
+    if times.is_empty() { 0 } else { times[(((times.len() - 1) as f64) * at).round() as usize] }
+}
+
+/// The calls of one kind, gathered by what was called: a row each, the one
+/// that took the most time first, unfolding to its slowest calls. A click on
+/// a row opens the trace at the slowest of them.
+fn calls_by_name(spans: &[crate::store::SpanRow], kind: &str, now: i64) -> Vec<Value> {
+    let mut names: Vec<&str> = Vec::new();
+    for s in spans.iter().filter(|s| s.kind == kind) {
+        if !names.contains(&s.what.as_str()) {
+            names.push(&s.what);
+        }
+    }
+    let mut groups: Vec<(i64, Value)> = names
+        .into_iter()
+        .map(|name| {
+            let mut group: Vec<&crate::store::SpanRow> = spans.iter().filter(|s| s.kind == kind && s.what == name).collect();
+            let mut times: Vec<i64> = group.iter().map(|s| span_took(s, now)).collect();
+            let total: i64 = times.iter().sum();
+            let failed = group.iter().filter(|s| !s.ok && s.dur_ms.is_some()).count();
+            group.sort_by_key(|s| std::cmp::Reverse(span_took(s, now)));
+            let mut cells = vec![
+                if name.is_empty() { kind.replace('_', " ") } else { name.to_string() },
+                group.len().to_string(),
+                if failed > 0 { failed.to_string() } else { String::new() },
+                fmt_ms(typical(&mut times, 0.5)),
+                fmt_ms(typical(&mut times, 0.95)),
+                fmt_ms(total),
+            ];
+            let more: Vec<String> = if kind == "model_call" {
+                let sum = |key: &str| group.iter().map(|s| s.num(key)).sum::<i64>();
+                cells.push(format!("{} / {}", fmt_tokens(sum("input_tokens")), fmt_tokens(sum("output_tokens"))));
+                let mut first: Vec<i64> = group.iter().map(|s| s.num("ttft_ms")).filter(|t| *t > 0).collect();
+                let mut more = vec![format!("{} read from cache of {} sent", fmt_tokens(sum("cache_read")), fmt_tokens(sum("input_tokens")))];
+                if !first.is_empty() {
+                    let worst = first.iter().copied().max().unwrap_or(0);
+                    more.push(format!("First word after {} typically, {} at worst", fmt_ms(typical(&mut first, 0.5)), fmt_ms(worst)));
+                }
+                more
+            } else {
+                group.iter().take(3).map(|s| format!("{}  {}", fmt_ms(span_took(s, now)), first_line(&crate::secrets::kept(&s.text("summary")), 110))).collect()
+            };
+            (total, json!({ "cells": cells, "more": more, "run": group.first().map(|s| format!("//trace {}", s.id)), "status": if failed > 0 { "bad" } else { "" } }))
+        })
+        .collect();
+    groups.sort_by_key(|(total, _)| std::cmp::Reverse(*total));
+    let most = groups.first().map(|(total, _)| *total).unwrap_or(0);
+    groups
+        .into_iter()
+        .map(|(total, mut row)| {
+            row["part"] = json!(part(total, most));
+            row
+        })
+        .collect()
+}
+
+/// A step as a row of a list: what it was, how long it took, and the trace opened at it.
+fn step_item(s: &crate::store::SpanRow, now: i64) -> Value {
+    let model = s.kind == "model_call";
+    let what = match (model, s.what.is_empty()) {
+        (true, _) => format!("The model, {}", s.what),
+        (false, true) => s.kind.replace('_', " "),
+        (false, false) => s.what.clone(),
+    };
+    // A request to the model is told by what was sent and how soon it began to answer.
+    let mut asked = format!("{} in, {} out", fmt_tokens(s.num("input_tokens")), fmt_tokens(s.num("output_tokens")));
+    if s.num("ttft_ms") > 0 {
+        asked.push_str(&format!(", first word after {}", fmt_ms(s.num("ttft_ms"))));
+    }
+    let said = [s.text("error"), s.text("summary"), if model { asked } else { String::new() }].into_iter().find(|t| !t.trim().is_empty()).unwrap_or_default();
+    json!({
+        "title": what,
+        "badge": fmt_ms(span_took(s, now)),
+        "sub": first_line(&crate::secrets::kept(&said), 160),
+        "bad": !s.ok && s.dur_ms.is_some(),
+        "run": format!("//trace {}", s.id),
+    })
 }
 
 /// Where the time and the tokens of the session went.
@@ -206,36 +392,153 @@ async fn stats(desk: &Desk) -> Result<Value> {
     let now = crate::telemetry::now_ms();
     let of = |kind: &str| spans.iter().filter(|s| s.kind == kind).collect::<Vec<_>>();
     let (models, tools) = (of("model_call"), of("tool_call"));
-    let took = |these: &[&crate::store::SpanRow]| these.iter().map(|s| s.dur_ms.unwrap_or_else(|| (now - s.start_ms).max(0))).sum::<i64>();
     let sum = |key: &str| models.iter().map(|s| s.num(key)).sum::<i64>();
-    let mut blocks = vec![figures(vec![
-        ("Model calls", models.len().to_string()),
-        ("Tool calls", tools.len().to_string()),
-        ("Sent", fmt_tokens(sum("input_tokens"))),
-        ("Written", fmt_tokens(sum("output_tokens"))),
-        ("Failed", spans.iter().filter(|s| !s.ok && s.dur_ms.is_some()).count().to_string()),
+    let clock: i64 = spans.iter().filter(|s| s.kind == "session_run" && s.session == session.root_id).map(|s| span_took(s, now)).sum();
+    let spent = crate::tui::trace::spent(&spans, now);
+    let time_in = |name: &str| spent.iter().find(|(n, _)| *n == name).map(|(_, ms)| *ms).unwrap_or(0);
+    let work: i64 = spent.iter().map(|(_, ms)| *ms).sum();
+    let failed: Vec<&crate::store::SpanRow> = spans.iter().filter(|s| !s.ok && s.dur_ms.is_some()).collect();
+    let running: Vec<&crate::store::SpanRow> = spans.iter().filter(|s| s.dur_ms.is_none() && matches!(s.kind.as_str(), "model_call" | "tool_call" | "approval_wait" | "retry_wait")).collect();
+    let mut agents: Vec<&str> = spans.iter().filter(|s| s.session != session.root_id && !s.session.is_empty()).map(|s| s.session.as_str()).collect();
+    agents.sort_unstable();
+    agents.dedup();
+
+    let mut blocks = vec![figures_of(vec![
+        figure("On the clock", fmt_ms(clock), format!("{} step{}", models.len(), if models.len() == 1 { "" } else { "s" }), ""),
+        figure("The model", fmt_ms(time_in("the model")), format!("{} of the time, {} calls", pct(time_in("the model"), work), models.len()), ""),
+        figure("Tools", fmt_ms(time_in("tools")), format!("{} of the time, {} calls", pct(time_in("tools"), work), tools.len()), ""),
+        figure("Tokens", format!("{} in", fmt_tokens(sum("input_tokens"))), format!("{} out, {} read from cache", fmt_tokens(sum("output_tokens")), pct(sum("cache_read"), sum("input_tokens"))), ""),
+        figure(
+            "Failed",
+            failed.len().to_string(),
+            if failed.is_empty() { "nothing went wrong".into() } else { "listed below".into() },
+            if failed.is_empty() { "good" } else { "bad" },
+        ),
     ])];
-    // Tool calls that run subagents hold their subagents' model calls, so the two are
-    // shown against the larger and not added up.
-    let (model_ms, tool_ms) = (took(&models), took(&tools));
-    let most = model_ms.max(tool_ms);
-    blocks.push(bars("Time in calls", vec![("The model".into(), fmt_ms(model_ms), part(model_ms, most)), ("Tools".into(), fmt_ms(tool_ms), part(tool_ms, most))]));
-    blocks.push(text("", crate::telemetry::stats_window(&spans, now).join("\n"), true));
-    Ok(sheet("stats", title, blocks))
+    let mut shared = "The time of every call, added up.".to_string();
+    if work > clock + clock / 20 && !agents.is_empty() {
+        shared = format!("{} of work in {} on the clock: {} subagent{} worked at once.", fmt_ms(work), fmt_ms(clock), agents.len(), if agents.len() == 1 { "" } else { "s" });
+    }
+    blocks.push(meter("Where the time went", shared, spent.iter().map(|(name, ms)| (format!("{}{}", name[..1].to_uppercase(), &name[1..]), fmt_ms(*ms), *ms)).collect()));
+    if !running.is_empty() {
+        blocks.push(list("Going on now", running.iter().map(|s| step_item(s, now)).collect()));
+    }
+    if !failed.is_empty() {
+        blocks.push(list(&format!("What failed · {}", failed.len()), failed.iter().take(12).map(|s| step_item(s, now)).collect()));
+    }
+    let mut slow: Vec<&crate::store::SpanRow> = spans.iter().filter(|s| matches!(s.kind.as_str(), "model_call" | "tool_call") && s.what != "spawn_agents").collect();
+    slow.sort_by_key(|s| std::cmp::Reverse(span_took(s, now)));
+    if !slow.is_empty() {
+        blocks.push(list("The slowest steps", slow.iter().take(5).map(|s| step_item(s, now)).collect()));
+        blocks.push(caption("A click on a step opens the trace at it."));
+    }
+    let by_tool = calls_by_name(&spans, "tool_call", now);
+    if !by_tool.is_empty() {
+        blocks.push(table("By tool", &["", "Calls", "Failed", "Typical", "95 in 100", "In all"], vec![]).tap_rows(by_tool));
+    }
+    let by_model = calls_by_name(&spans, "model_call", now);
+    if !by_model.is_empty() {
+        blocks.push(table("By model", &["", "Calls", "Failed", "Typical", "95 in 100", "In all", "In / out"], vec![]).tap_rows(by_model));
+    }
+    if !agents.is_empty() {
+        let mut rows: Vec<(i64, Value)> = std::iter::once(session.root_id.as_str())
+            .chain(agents.iter().copied())
+            .map(|id| {
+                let mine: Vec<&crate::store::SpanRow> = spans.iter().filter(|s| s.session == id).collect();
+                let count = |kind: &str| mine.iter().filter(|s| s.kind == kind).count();
+                let tokens = |key: &str| mine.iter().filter(|s| s.kind == "model_call").map(|s| s.num(key)).sum::<i64>();
+                let time: i64 = mine.iter().filter(|s| s.kind == "session_run").map(|s| span_took(s, now)).sum();
+                let name = mine.iter().map(|s| s.agent.as_str()).find(|a| !a.is_empty()).map(|a| format!("subagent {a}")).unwrap_or_else(|| "This session".into());
+                let cells = vec![name, count("model_call").to_string(), count("tool_call").to_string(), fmt_ms(time), format!("{} / {}", fmt_tokens(tokens("input_tokens")), fmt_tokens(tokens("output_tokens")))];
+                (time, json!({ "cells": cells }))
+            })
+            .collect();
+        let most = rows.iter().map(|(time, _)| *time).max().unwrap_or(0);
+        for (time, row) in &mut rows {
+            row["part"] = json!(part(*time, most));
+        }
+        let count = rows.len();
+        let whose = table("", &["", "Model calls", "Tool calls", "Running", "In / out"], vec![]).tap_rows(rows.into_iter().map(|(_, row)| row).collect());
+        blocks.push(fold(&format!("By session · {count}"), count <= 6, vec![whose]));
+    }
+    let mut made = sheet("stats", title, blocks);
+    made["sheet"]["again"] = json!("/stats");
+    Ok(made)
 }
 
-async fn trace(desk: &Desk) -> Result<Value> {
-    let Some(session) = desk.talk.lock().await.session.clone() else { return Ok(flash("no session open yet")) };
+/// What the session did, a step a row, with the whole of the step chosen
+/// beside them: the TUI's /trace, to be walked with the pointer as well.
+/// `at` is a span to open it on.
+async fn trace(desk: &Desk, at: &str) -> Result<Value> {
+    use crate::tui::trace::{Kind, State};
+    let talk = desk.talk.lock().await;
+    let Some(session) = talk.session.clone() else { return Ok(flash("no session open yet")) };
     let spans = desk.store.spans_for_root(&session.root_id)?;
     if spans.is_empty() {
         return Ok(sheet("trace", "What this session did", vec![text("", "Nothing is recorded for this session yet.", false)]));
     }
     let now = crate::telemetry::now_ms();
     let notes = crate::telemetry::Notes::load(&desk.store, &spans);
-    let mut lines = crate::telemetry::tree(&spans, &notes, now, 110);
-    lines.push(String::new());
-    lines.extend(crate::telemetry::summary(&spans, now));
-    Ok(sheet("trace", "What this session did", vec![text("", lines.join("\n"), true)]))
+    let none = std::collections::HashSet::new();
+    let rows = crate::tui::trace::rows(&spans, &notes, &none, false, now);
+    let failed: std::collections::HashSet<i64> = crate::tui::trace::rows(&spans, &notes, &none, true, now).iter().map(|r| r.id).collect();
+    let wanted = at.trim().parse::<i64>().ok();
+    // A tool call is a row of its own only when it is not the first of its step.
+    let chosen = wanted.and_then(|id| rows.iter().find(|r| r.id == id || r.tool == Some(id))).map(|r| r.id);
+    let shown: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "depth": r.depth,
+                "kind": match r.kind { Kind::Run => "run", Kind::Agent => "agent", Kind::Step => "step", Kind::Tool => "tool", Kind::Wait => "wait", Kind::Other => "other" },
+                "state": match r.state { State::Done => "done", State::Failed => "failed", State::Running => "running" },
+                "number": r.number,
+                "title": crate::secrets::kept(&r.title),
+                "model": r.model_ms.map(fmt_ms),
+                "tool": r.tool_ms.map(fmt_ms),
+                "foldable": r.foldable,
+                "failed": failed.contains(&r.id),
+                // Where in the conversation the model's reply for this step is, when it is on the page.
+                "at": if r.message > 0 && r.session == session.id { talk.row_of(r.message) } else { None },
+            })
+        })
+        .collect();
+    let spent = crate::tui::trace::spent(&spans, now);
+    let block = json!({
+        "type": "trace",
+        "rows": shown,
+        "chosen": chosen,
+        "failed": failed.len(),
+        "running": rows.iter().any(|r| r.state == State::Running),
+    });
+    let mut made = sheet(
+        "trace",
+        "What this session did",
+        vec![meter("", "", spent.iter().map(|(name, ms)| (format!("{}{}", name[..1].to_uppercase(), &name[1..]), fmt_ms(*ms), *ms)).collect()), block],
+    );
+    made["sheet"]["hint"] = json!(crate::tui::trace::headline(&spans, now));
+    made["sheet"]["again"] = json!("/trace");
+    made["sheet"]["wide"] = json!(true);
+    Ok(made)
+}
+
+/// Everything about one step of the trace, for the pane beside the steps.
+async fn trace_step(desk: &Desk, arg: &str) -> Result<Value> {
+    use crate::tui::trace::Tone;
+    let asked: Value = serde_json::from_str(arg)?;
+    let (id, width) = (asked["id"].as_i64().unwrap_or(0), asked["width"].as_u64().unwrap_or(90).clamp(40, 200) as usize);
+    let Some(session) = desk.talk.lock().await.session.clone() else { return Ok(flash("no session open yet")) };
+    let spans = desk.store.spans_for_root(&session.root_id)?;
+    let now = crate::telemetry::now_ms();
+    let notes = crate::telemetry::Notes::load(&desk.store, &spans);
+    let rows = crate::tui::trace::rows(&spans, &notes, &std::collections::HashSet::new(), false, now);
+    let Some(row) = rows.iter().find(|r| r.id == id) else { return Ok(json!({ "step": { "id": id, "lines": [["dim", "It is no longer in the record: read the trace again."]] } })) };
+    let lines: Vec<Value> = crate::tui::trace::detail(row, &spans, &desk.store, now, width)
+        .into_iter()
+        .map(|(tone, line)| json!([match tone { Tone::Head => "head", Tone::Label => "label", Tone::Text => "text", Tone::Dim => "dim", Tone::Bad => "bad" }, line]))
+        .collect();
+    Ok(json!({ "step": { "id": id, "lines": lines } }))
 }
 
 fn packs(desk: &Desk, said: Option<String>) -> Value {
@@ -618,6 +921,8 @@ fn keys() -> Value {
         key(format!("Ctrl+Tab  {cmd}1…9"), "From tab to tab; Ctrl+click a session to open it in a tab of its own"),
         key("Alt+←".into(), "In a sheet opened from another: back to that one"),
         key(format!("{cmd}."), "Show or hide the side panel: goal, work and subagents"),
+        key(format!("{cmd}O"), "The vault's notes, under the sessions: type to find one, Enter opens it"),
+        key("↑ ↓  ← →  Enter".into(), "In /trace: from step to step, fold and unfold a run, and show the step in the conversation"),
         key("!".into(), "At the start of a message: run it as a shell command, where the session is"),
         key(format!("{cmd}V"), "Paste: a long paste or terminal output becomes a chip, an image too"),
         key(format!("{cmd}Shift+C"), "Copy the last reply as it was written"),
@@ -775,6 +1080,109 @@ fn file(arg: &str) -> Result<Value> {
     Ok(made)
 }
 
+/// A note's links to other notes, made into links the window can follow:
+/// `[[House/Budget|the budget]]` reads "the budget" and opens House/Budget.
+/// Code is left as it was written.
+fn with_note_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced || line.starts_with("    ") {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some((before, after)) = rest.split_once("[[") {
+            let Some((inside, tail)) = after.split_once("]]").filter(|(inside, _)| !inside.is_empty() && !inside.contains(['[', '\n'])) else {
+                out.push_str(before);
+                out.push_str("[[");
+                rest = after;
+                continue;
+            };
+            out.push_str(before);
+            let (target, words) = inside.split_once('|').unwrap_or((inside, inside));
+            let named: String = target.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/') { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            out.push_str(&format!("[{}](narsil-note:{named})", words.replace(['[', ']'], "")));
+            rest = tail;
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// A note of the vault, read as it is written: its markdown drawn, its links
+/// to other notes followed with a click, and the notes that link to it listed.
+/// `arg` is where it is on disk, or the name another note links to it by.
+fn note(desk: &Desk, arg: &str, by_name: bool) -> Result<Value> {
+    let cfg = Config::load(&desk.paths)?;
+    let Some(vault) = crate::obsidian::Vault::open(&cfg) else { return Ok(flash("the vault is out of reach")) };
+    let path = if by_name {
+        let name = percent_decoded(arg);
+        match vault.resolve(&name) {
+            // It is named by its place in the vault.
+            Ok(rel) => vault.root.join(rel),
+            Err(_) => return Ok(flash(format!("there is no note called {name} in the vault yet"))),
+        }
+    } else {
+        std::path::PathBuf::from(arg)
+    };
+    if !vault.holds(&path) || vault.closes(&path) {
+        return Ok(flash("that is not a note narsil reads"));
+    }
+    let Some(said) = crate::obsidian::read_note(&path) else { return Ok(flash(format!("{} could not be read", crate::attach::show(&path)))) };
+    let rel = path.strip_prefix(&vault.root).map(|rel| rel.to_path_buf()).unwrap_or_else(|_| path.clone());
+    let shown = crate::obsidian::rel_string(&rel);
+    // What stands between the rules at the head of a note is about the note, not of it.
+    let (about, body) = match said.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---")) {
+        Some((about, body)) => (about.trim().to_string(), body.trim_start_matches('\n')),
+        None => (String::new(), said.as_str()),
+    };
+    let mut blocks = vec![json!({
+        "type": "acts",
+        "items": [
+            { "label": "Name it in the message", "add": format!("{} ", crate::attach::show(&path)) },
+            { "label": "Open in Obsidian", "run": format!("//obsidian {}", path.display()) },
+            { "label": "Open in your editor", "run": format!("//open-file {}", path.display()) },
+        ],
+    })];
+    if !about.is_empty() {
+        blocks.push(fold("About this note", false, vec![text("", crate::secrets::kept(&about), true)]));
+    }
+    blocks.push(json!({ "type": "prose", "html": super::markdown(&with_note_links(&crate::secrets::kept(body))) }));
+    let linked: Vec<Value> = vault.backlinks(&rel).into_iter().map(|from| json!({ "title": from, "run": format!("//notelink {from}") })).collect();
+    if !linked.is_empty() {
+        blocks.push(list(&format!("Linked from · {}", linked.len()), linked));
+    }
+    let title = rel.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or(shown.clone());
+    let mut made = sheet(&format!("note {shown}"), &title, blocks);
+    made["sheet"]["hint"] = json!(shown);
+    made["sheet"]["deeper"] = json!(true);
+    Ok(made)
+}
+
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The machines a session can work on, and the way back to this one.
 async fn ssh_hosts(desk: &Desk, app: &AppHandle) -> Result<Value> {
     let found = desk.conn(app).await?.call(Command::SshHosts).await?;
@@ -861,7 +1269,7 @@ async fn vault(desk: &Desk, filter: &str) -> Result<Value> {
     let Some(notes) = notes else { return Ok(flash(format!("the vault at {set} is out of reach"))) };
     let items = notes
         .iter()
-        .map(|rel| json!({ "title": rel.display().to_string(), "run": format!("//file {}", root.join(rel).display()) }))
+        .map(|rel| json!({ "title": rel.display().to_string(), "run": format!("//note {}", root.join(rel).display()) }))
         .collect::<Vec<_>>();
     let count = items.len();
     let mut made = sheet("vault", "The vault", vec![if items.is_empty() { text("", "There are no notes in it yet.", false) } else { list("", items) }]);
@@ -1251,7 +1659,8 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
         }
         "/usage" => usage(desk).await,
         "/stats" => stats(desk).await,
-        "/trace" => trace(desk).await,
+        "/trace" | "//trace" => trace(desk, arg).await,
+        "//tracestep" => trace_step(desk, arg).await,
         "/packs" => Ok(packs(desk, None)),
         "//pack" => match arg.split_once(' ') {
             Some((switch @ ("on" | "off"), name)) => pack_switch(desk, app, name, switch == "on").await,
@@ -1427,6 +1836,12 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
             native::open_file(std::path::Path::new(arg))?;
             Ok(flash("opened in your editor"))
         }
+        "//note" => note(desk, arg, false),
+        "//notelink" => note(desk, arg, true),
+        "//obsidian" => {
+            native::open_in_obsidian(std::path::Path::new(arg))?;
+            Ok(flash("handed to Obsidian"))
+        }
         "//packcall" => pack_deeper(desk, app, arg).await,
         "/ssh" => ssh(desk, app, arg).await,
         "/vault" => vault(desk, arg).await,
@@ -1486,6 +1901,68 @@ pub(super) fn offered() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn span(id: i64, kind: &str, what: &str, dur: i64, data: Value) -> crate::store::SpanRow {
+        crate::store::SpanRow {
+            id,
+            parent: None,
+            root: "root".into(),
+            session: "root".into(),
+            agent: String::new(),
+            goal: String::new(),
+            kind: kind.into(),
+            what: what.into(),
+            start_ms: id * 1000,
+            dur_ms: Some(dur),
+            ok: data.get("failed").is_none(),
+            data,
+        }
+    }
+
+    #[test]
+    fn a_notes_links_open_the_notes_they_name_and_code_is_left_as_written() {
+        let made = with_note_links("See [[Retry design]] and [[People/Harbour board|the board]].\n```\nlet a = [[1]];\n```\n    [[indented code]]\nAn open [[ is left.\n");
+        assert!(made.contains("[Retry design](narsil-note:Retry%20design)"), "{made}");
+        assert!(made.contains("[the board](narsil-note:People/Harbour%20board)"), "{made}");
+        assert!(made.contains("let a = [[1]];") && made.contains("    [[indented code]]") && made.contains("An open [[ is left."), "{made}");
+        // What the link carries is the name again, whatever letters it has.
+        assert_eq!(percent_decoded("People/Harbour%20board"), "People/Harbour board");
+        assert_eq!(percent_decoded("Caf%C3%A9 100%"), "Café 100%");
+    }
+
+    #[test]
+    fn a_meter_shares_a_whole_among_the_parts_that_have_any() {
+        let made = meter("What was sent", "", vec![("cache".into(), "3k".into(), 3000), ("written".into(), "0".into(), 0), ("new".into(), "1k".into(), 1000)]);
+        let parts = made["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!((parts[0]["label"].as_str(), parts[0]["part"].as_f64()), (Some("cache"), Some(0.75)));
+        assert_eq!(parts[1]["part"].as_f64(), Some(0.25));
+    }
+
+    #[test]
+    fn calls_are_gathered_by_name_with_the_one_that_took_longest_first() {
+        let spans = vec![
+            span(1, "tool_call", "bash", 200, json!({ "summary": "cargo test" })),
+            span(2, "tool_call", "read_file", 10, json!({ "summary": "src/main.rs" })),
+            span(3, "tool_call", "bash", 900, json!({ "summary": "cargo build", "failed": true })),
+            span(4, "model_call", "scripted", 400, json!({ "input_tokens": 2000, "output_tokens": 50, "cache_read": 500, "ttft_ms": 120 })),
+        ];
+        let tools = calls_by_name(&spans, "tool_call", 0);
+        assert_eq!(tools.len(), 2);
+        let cells = |row: &Value| row["cells"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // bash: two calls, one of them failed, 1.1s in all; it is the measure the others are drawn against.
+        assert_eq!(cells(&tools[0])[..3], ["bash", "2", "1"]);
+        assert_eq!((tools[0]["part"].as_f64(), tools[0]["status"].as_str()), (Some(1.0), Some("bad")));
+        // It unfolds to its calls, slowest first, and opens the trace at the slowest.
+        assert!(tools[0]["more"][0].as_str().unwrap().ends_with("cargo build"), "{}", tools[0]["more"]);
+        assert_eq!(tools[0]["run"].as_str(), Some("//trace 3"));
+        assert_eq!((cells(&tools[1])[..3].to_vec(), tools[1]["status"].as_str()), (vec!["read_file".to_string(), "1".into(), String::new()], Some("")));
+        assert!(tools[1]["part"].as_f64().unwrap() < 0.05);
+        // A model's row carries its tokens, and unfolds to how much was read from cache.
+        let models = calls_by_name(&spans, "model_call", 0);
+        assert_eq!(cells(&models[0]).last().map(String::as_str), Some("2.0k / 50"));
+        assert!(models[0]["more"][0].as_str().unwrap().starts_with("500 read from cache"), "{}", models[0]["more"]);
+    }
 
     #[cfg(feature = "k8s")]
     #[test]

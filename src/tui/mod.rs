@@ -19,7 +19,7 @@ mod render;
 mod select;
 pub(crate) mod settings;
 pub(crate) mod theme;
-mod trace;
+pub(crate) mod trace;
 mod vault;
 mod viz;
 

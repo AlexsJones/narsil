@@ -8,6 +8,34 @@
 brew install AlexsJones/narsil/narsil && narsil setup
 ```
 
+<table>
+  <tr>
+    <td width="50%"><img src="docs/img/overview.png" alt="narsil in a terminal: the files it is touching on the left, the conversation with each tool call in the middle, and on the right the objective, its plan with two subagents at work, and a meter of what narsil is doing"></td>
+    <td width="50%"><img src="docs/img/desktop.png" alt="the same session in narsil's desktop window: sessions and the notes of an Obsidian vault on the left, the conversation in the middle, and the plan and its subagents on the right"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>In the terminal</b><br><code>narsil</code></td>
+    <td align="center"><b>In a window</b><br><code>narsil ui</code>, or the narsil application</td>
+  </tr>
+</table>
+
+## Use it however you want
+
+narsil is one daemon and several ways in. The daemon does the work; what you look at it through is
+up to you, and can change from one minute to the next, because every way in shows the same sessions.
+
+- **In the terminal.** `narsil` opens the [TUI](docs/tui.md): the whole of narsil from the
+  keyboard, over SSH as well as on your own machine.
+- **In a window.** `narsil ui` opens the [desktop application](docs/desktop.md), which Homebrew
+  installs beside the command: the same commands and the same sessions, with a pointer, tabs, a
+  trace you can click through, your vault's notes beside the conversation, and images pasted or
+  dropped in.
+- **From a script.** `narsil run "…"` sends one prompt and prints the answer, and `narsil goal add`
+  leaves work to be done unattended.
+
+Start something in the terminal and open it in the window, close the window and carry on over SSH
+from somewhere else: nothing stops when what you were looking through closes.
+
 <p align="center">
   <img src="assets/demo.gif" alt="narsil working on a request: the plan with two subagents at work and the activity meter pulsing; the super bar sliding out over the input, walked by section to the files it made and changed and by letter to the MCP servers it has connected to; then the trace of every step, the tokens it used, and the themes tried on from the super bar" width="920">
 </p>
@@ -103,9 +131,16 @@ You can see what it did, what it is doing, and whose work each line is.
 brew install AlexsJones/narsil/narsil     # macOS and Linux
 narsil setup                              # choose a backend, store the key, pick a model
 narsil                                    # open the TUI in the current directory
+narsil ui                                 # or open the same thing in a window
 ```
 
-Or from source: `cargo install --path .`. Later, `narsil update` brings it up to date and restarts the daemon.
+Homebrew installs both: the `narsil` command, and the desktop application (`narsil.app` on a Mac;
+on Linux, narsil lists itself among your applications the first time `narsil ui` opens it). The
+command links no desktop library, so the same install is at home on a server.
+
+Or from source: `cargo install --path .` for the command alone, `make desktop` for the command and
+the application ([what that needs](docs/desktop.md#building-it)). Later, `narsil update` brings it
+up to date and restarts the daemon.
 
 ```sh
 narsil resume [id]                             # reopen an earlier session, with its history
@@ -130,10 +165,11 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
 | [Observability](docs/observability.md) | Traces, logs, status and totals |
 | [The terminal UI](docs/tui.md) | Tabs, keys, commands, the side panel |
+| [The desktop application](docs/desktop.md) | The same sessions in a window: the super bar, sheets, tabs, the trace, your vault |
 | [Benchmark](docs/benchmark.md) | narsil against Claude Code on one task: score, time, tokens |
 | [Development](docs/development.md) | Tests, and how a release is made |
 
-Early software, built and tested on Linux. macOS builds are released but have had little use.
+Early software, built and tested on Linux. macOS builds are released but have had little use, and the desktop application is new on both.
 
 [MIT](LICENSE) licensed.
 

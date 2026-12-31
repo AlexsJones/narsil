@@ -169,6 +169,19 @@ pub(super) fn open_file(path: &Path) -> Result<()> {
     hand_to(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, &[&path.to_string_lossy()])
 }
 
+/// Open a note in Obsidian itself, which answers to links of its own kind.
+pub(super) fn open_in_obsidian(path: &Path) -> Result<()> {
+    let mut link = String::from("obsidian://open?path=");
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            link.push(byte as char);
+        } else {
+            link.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    hand_to(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, &[&link])
+}
+
 /// What was written, as it reads with its marks taken off: a notification shows letters, not markdown.
 pub(super) fn plain(text: &str) -> String {
     let mut out = String::new();
@@ -221,6 +234,69 @@ pub(super) fn keep_size(paths: &Paths, width: f64, height: f64) {
     let _ = std::fs::write(size_file(paths), json!({ "width": width, "height": height }).to_string());
 }
 
+/// A Linux desktop finds a window's icon and its place in the dock by the name
+/// the program gives itself, which is otherwise the name of the file it was run
+/// from: `narsil-desktop` would not be found under `narsil.desktop`. Whatever
+/// the file is called, the application is narsil.
+#[cfg(target_os = "linux")]
+pub fn name_the_application() {
+    unsafe extern "C" {
+        fn g_set_prgname(name: *const std::ffi::c_char);
+    }
+    // GLib copies the name, and is linked wherever the window is.
+    unsafe { g_set_prgname(c"narsil".as_ptr()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn name_the_application() {}
+
+/// Started from an icon, a program is given the desktop's PATH, which is a
+/// short one: nothing a shell profile adds is on it (Homebrew, ~/.cargo/bin).
+/// The daemon the window may start, and the commands the window itself runs,
+/// are to find what a terminal would. So, with no terminal, the login shell is
+/// asked for its PATH, and given two seconds to say.
+pub fn path_of_the_shell() {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
+        return;
+    }
+    let Some(shell) = std::env::var_os("SHELL").filter(|shell| Path::new(shell).is_absolute()) else { return };
+    let Ok(mut asked) = std::process::Command::new(shell)
+        .args(["-l", "-i", "-c", "printf '\\n<narsil-path>%s</narsil-path>\\n' \"$PATH\""])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while matches!(asked.try_wait(), Ok(None)) {
+        if std::time::Instant::now() > until {
+            let _ = asked.kill();
+            let _ = asked.wait();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut said = String::new();
+    if let Some(mut out) = asked.stdout.take() {
+        let _ = out.read_to_string(&mut said);
+    }
+    if let Some(path) = path_said(&said) {
+        // Nothing else is running yet: this is before the window and its threads.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
+/// The PATH in what a shell printed, between the marks it was asked to put
+/// round it: a profile may print things of its own before and after.
+fn path_said(said: &str) -> Option<&str> {
+    let (_, rest) = said.rsplit_once("<narsil-path>")?;
+    let (path, _) = rest.split_once("</narsil-path>")?;
+    (!path.trim().is_empty()).then_some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +346,12 @@ mod tests {
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "/bin/sh", "https://x\n--help", ""] {
             assert!(open_link(bad).is_err(), "{bad:?} was let through");
         }
+    }
+
+    #[test]
+    fn the_shells_path_is_read_from_among_whatever_else_it_printed() {
+        assert_eq!(path_said("welcome back\n\n<narsil-path>/opt/bin:/usr/bin</narsil-path>\nbye\n"), Some("/opt/bin:/usr/bin"));
+        assert_eq!(path_said("<narsil-path></narsil-path>"), None);
+        assert_eq!(path_said("no marks here"), None);
     }
 }
