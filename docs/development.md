@@ -110,11 +110,16 @@ way, with a stand-in, so those tests need no host either; `[ssh] program` is how
 
 ## Releasing
 
-The git tag is the version. Pushing one releases it:
+The git tag is the version. Put the version in `Cargo.toml` and `Cargo.lock` on `main`, then either:
 
-```sh
-git tag v0.2.0 && git push origin v0.2.0
-```
+- **From GitHub**: Actions, *release*, *Run workflow*, on `main` with *publish* ticked. It tags the
+  commit with the version in `Cargo.toml` once the Linux builds are done, and releases it. It refuses, before
+  building anything, on another branch or when that version is already tagged on another commit.
+- **From a checkout**: push the tag.
+
+  ```sh
+  git tag v0.2.0 && git push origin v0.2.0
+  ```
 
 `.github/workflows/release.yml` then runs [GoReleaser](https://goreleaser.com) (`.goreleaser.yaml`) on
 a Mac runner. It builds the macOS binaries natively and cross-compiles the Linux ones with zig, names
@@ -137,7 +142,7 @@ An archive holds two things. `narsil` is the daemon, the TUI and the command lin
   it beside `narsil`, which starts it for `narsil ui`; it lists itself among the desktop's
   applications when it is first opened.
 
-- **A rehearsal**: run the workflow by hand (`gh workflow run release.yml`). Everything is built and
+- **A rehearsal**: run the workflow by hand with *publish* unticked (`gh workflow run release.yml`). Everything is built and
   packaged and kept as an artifact of the run; nothing is published.
 - **Locally**: `goreleaser release --snapshot --clean`, with zig and cargo-zigbuild installed
   (`brew install cargo-zigbuild`). The macOS builds need a Mac, and the Linux archives need a

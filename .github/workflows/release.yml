@@ -2,22 +2,47 @@ name: release
 
 # A tag is a release: `git tag v0.2.0 && git push origin v0.2.0`.
 # Run by hand from the Actions tab (or `gh workflow run release.yml`) it is a
-# rehearsal: everything is built and packaged, nothing is published.
+# rehearsal: everything is built and packaged, nothing is published. Run by hand
+# on main with `publish` ticked it is a release of the version in Cargo.toml: the
+# tag is made here, once the Linux builds are done and before anything is published.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Release the version in Cargo.toml (from main only). Unticked, a rehearsal.
+        type: boolean
+        default: false
 
 # Each job asks for what it needs: only the one that publishes may write.
 permissions:
   contents: read
 
 jobs:
+  # What this run is, said once for the jobs below, and a release that cannot be
+  # made refused before anything is built.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: .github/release-plan.sh >> "$GITHUB_OUTPUT"
+
   # The desktop application for Linux. It links WebKitGTK, which zig cannot
   # cross-compile against from a Mac, so it is built here, on the oldest Ubuntu
   # there is a runner for (it then runs on anything as new), and handed to the
   # job below.
   linux-desktop:
+    needs: plan
     strategy:
       matrix:
         include:
@@ -37,9 +62,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build narsil-desktop
         # The version it reports is the tag, as for everything GoReleaser builds; a rehearsal says so.
+        env:
+          NARSIL_VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; else version="$(git describe --tags --abbrev=0 | sed 's/^v//')-rehearsal"; fi
-          NARSIL_VERSION="$version" cargo build --release --locked --features desktop --bin narsil-desktop
+          cargo build --release --locked --features desktop --bin narsil-desktop
           target/release/narsil-desktop --version
       - uses: actions/upload-artifact@v7
         with:
@@ -48,7 +74,7 @@ jobs:
           retention-days: 7
 
   goreleaser:
-    needs: linux-desktop
+    needs: [plan, linux-desktop]
     permissions:
       contents: write
     # A Mac, so that the macOS binaries are built natively. The Linux ones are
@@ -77,15 +103,23 @@ jobs:
       - name: zig and cargo-zigbuild
         run: brew install cargo-zigbuild
       - uses: Swatinem/rust-cache@v2
+      # A release asked for by hand has no tag yet. One this makes starts no run of its own.
+      - name: Tag it
+        if: needs.plan.outputs.publish == 'true' && github.ref_type != 'tag'
+        env:
+          TAG: v${{ needs.plan.outputs.version }}
+        run: |
+          git rev-parse -q --verify "refs/tags/$TAG" || git tag "$TAG"
+          git push origin "refs/tags/$TAG"
       - uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2"
-          args: ${{ github.ref_type == 'tag' && 'release --clean' || 'release --snapshot --clean' }}
+          args: ${{ needs.plan.outputs.publish == 'true' && 'release --clean' || 'release --snapshot --clean' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
       - name: Keep what a rehearsal built
-        if: github.ref_type != 'tag'
+        if: needs.plan.outputs.publish != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: rehearsal
