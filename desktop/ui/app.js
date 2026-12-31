@@ -46,9 +46,16 @@ let themes = [];
 // The theme that is kept, as against one only being tried on.
 let themeKept = "system";
 
+// The theme that is on: putting the same one on again would have the whole page
+// restyled for nothing, and the super bar asks at every move of its light.
+let worn = null;
+
 // Put a theme on. The system's own sets nothing, and the stylesheet's light and dark show.
 function wear(theme) {
   const root = document.documentElement;
+  const wanted = theme && theme.colors && theme.colors.bg ? JSON.stringify([theme.name, theme.colors]) : "";
+  if (wanted === worn) return;
+  worn = wanted;
   for (const p of PAINTS) root.style.removeProperty(`--${p}`);
   if (!theme || !theme.colors || !theme.colors.bg) {
     delete root.dataset.theme;
@@ -312,9 +319,10 @@ function sessionItem(s, said) {
   };
   item.oncontextmenu = (e) => {
     e.preventDefault();
+    const tab = tabs.length > 1 ? tabs.indexOf(s.id) : -1;
     menu(e, [
       { label: "Open", run: go },
-      { label: "Open in a new tab", run: () => openInTab(s.id) },
+      tab >= 0 ? { label: "Close its tab", run: () => closeTab(tab) } : { label: "Open in a new tab", run: () => openInTab(s.id) },
       { label: "Copy its id", run: () => copyText(s.id).then((done) => trouble(done ? `Copied ${s.id}` : "Could not copy", done)) },
       null,
       { label: "Delete…", danger: true, run: () => run(`//delete ${s.id}`) },
@@ -399,6 +407,8 @@ function mark() {
   const looking = document.activeElement === $("session-find");
   [...document.querySelectorAll(".session")].forEach((item, i) => {
     item.classList.toggle("on", item.dataset.id === current);
+    // Open in a tab: said here while the sidebar stands in for the tabs.
+    item.classList.toggle("open", tabs.length > 1 && tabs.includes(item.dataset.id));
     item.classList.toggle("picked", looking && i === finding.pick);
     if (looking && i === finding.pick) item.scrollIntoView({ block: "nearest" });
   });
@@ -509,10 +519,30 @@ let tabAt = 0;
 // news of the one it is leaving is not news of the tab in front.
 let switching = false;
 
+// Whether the sessions are down the side: neither slid away nor left out of a narrow window.
+function sideIs() {
+  return !document.body.classList.contains("noside") && getComputedStyle($("side")).display !== "none";
+}
+
+// Slide the sessions away, or back.
+function setSide(shown) {
+  kept.set("side", shown);
+  document.body.classList.toggle("noside", !shown);
+  $("side-toggle").title = `${shown ? "Hide" : "Show"} the sessions (${mac ? "⌘" : "Ctrl+"}B)`;
+  $("side-toggle").setAttribute("aria-pressed", String(shown));
+  drawTabs();
+}
+
+$("side-toggle").onclick = () => setSide(document.body.classList.contains("noside"));
+window.matchMedia("(max-width: 720px)").addEventListener("change", () => drawTabs());
+
 function drawTabs() {
   const strip = $("tabs");
-  strip.hidden = tabs.length < 2;
+  // The sidebar lists every session, the open ones marked: the tabs would say it
+  // twice. They are for when it is slid away.
+  strip.hidden = tabs.length < 2 || sideIs();
   strip.replaceChildren();
+  mark();
   if (strip.hidden) return;
   tabs.forEach((id, i) => {
     const s = listed.find((s) => s.id === id);
@@ -1826,7 +1856,6 @@ function pickRow(p, i) {
   if (p.kind === "nothing") return el("div", "pick nothing", p.name);
   const row = el("div", `pick ${p.kind}${p.off ? " off" : ""}`);
   row.dataset.name = p.name;
-  row.style.setProperty("--i", Math.min(i, 12));
   const theme = p.theme && themeNamed(p.theme);
   if (theme && theme.colors.bg) {
     const glyph = el("span", "glyph dots");
@@ -1855,12 +1884,14 @@ function pickRow(p, i) {
   return row;
 }
 
-// Put the light on pick `i`.
+// Put the light on pick `i`: off the row it was on and onto this one, and nothing else touched.
 function light(i) {
   bar.pick = i;
   const list = $("super-list");
-  [...list.children].forEach((row, at) => row.classList.toggle("on", at === i));
-  list.children[i]?.scrollIntoView({ block: "nearest" });
+  const row = list.children[i];
+  for (const was of list.querySelectorAll(".pick.on")) if (was !== row) was.classList.remove("on");
+  row?.classList.add("on");
+  row?.scrollIntoView({ block: "nearest" });
   const p = bar.picks[i];
   // A theme with the light on it is tried on.
   tryOn(p?.theme || themeKept);
@@ -1903,10 +1934,12 @@ function superBar() {
     bar.open = true;
     bar.section = 0;
     bar.choices = {};
-    // How things stand is asked each time the bar comes up, and drawn when it is known.
+    // How things stand is asked each time the bar comes up. It is drawn at once with what
+    // was last known, and again only if that has changed, so nothing is waited for.
     invoke("bar", {}).then((info) => {
+      const same = JSON.stringify(info) === JSON.stringify(bar.info);
       bar.info = info;
-      if (bar.open) superBar();
+      if (bar.open && !same) superBar();
     }, () => {});
   }
   if (want.level === "choices" && !(want.cmd in bar.choices)) {
@@ -1953,7 +1986,6 @@ function superBar() {
   const shape = `${want.level}:${want.cmd || ""}:${want.query ? "search" : bar.section}:${bar.choices[want.cmd] ? "known" : ""}`;
   const list = $("super-list");
   const changed = shape !== bar.shape;
-  list.classList.toggle("fresh", changed);
   list.replaceChildren(...bar.picks.map(pickRow));
   foot(want);
   box.hidden = false;
@@ -2132,12 +2164,17 @@ document.addEventListener("keydown", (e) => {
     if ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !typing)) {
       if (sheetBack()) e.preventDefault();
     }
+  } else if (mod && key === "b") {
+    e.preventDefault();
+    setSide(document.body.classList.contains("noside"));
   } else if (mod && key === "f") {
     e.preventDefault();
+    if (!sideIs()) setSide(true);
     $("session-find").focus();
     $("session-find").select();
   } else if (mod && key === "o" && !$("vault").hidden) {
     e.preventDefault();
+    if (!sideIs()) setSide(true);
     vaultOpen(true);
     $("vault-find").focus();
   } else if (mod && key === "t") {
@@ -2222,12 +2259,15 @@ listen("narsil:lost", (event) => trouble(String(event.payload)));
   cwd = start.cwd;
   mac = start.mac;
   document.body.classList.toggle("mac", mac);
+  setSide(kept.get("side", true));
   $("about").textContent = `narsil ${start.version}`;
   $("where").textContent = cwd;
   const hint = $("hint");
   hint.append(el("kbd", "", "/"), document.createTextNode(" or "), el("kbd", "", mac ? "⌘K" : "Ctrl+K"), document.createTextNode(" for everything narsil can do"));
   commands = start.commands;
   sections = start.sections;
+  // How things stand, known before the bar is first called up.
+  invoke("bar", {}).then((info) => (bar.info = info), () => {});
   themes = start.themes;
   keepTheme(start.theme);
   const level = kept.get("zoom", 1);

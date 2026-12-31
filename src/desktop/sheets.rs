@@ -993,6 +993,7 @@ fn keys() -> Value {
         key(format!("Ctrl+Tab  {cmd}1…9"), "From tab to tab; Ctrl+click a session to open it in a tab of its own"),
         key("Alt+←".into(), "In a sheet opened from another: back to that one"),
         key(format!("{cmd}."), "Show or hide the side panel: goal, work and subagents"),
+        key(format!("{cmd}B"), "Slide the sessions away, or back; while they are away the open ones are tabs"),
         key(format!("{cmd}F"), "Search the sessions: by name as you type, then by what was said in them"),
         key("Delete".into(), "On a session in the sidebar: delete it, once you have said you mean it (or right-click it)"),
         key(format!("{cmd}O"), "The vault's notes, under the sessions: type to find one, Enter opens it"),

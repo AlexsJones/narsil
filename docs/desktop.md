@@ -57,7 +57,8 @@ output, sending and interrupting, and approvals; and around those:
   `/config`, `/keys`, `/help`, `/theme`, `/files`, `/ssh`, `/vault`, `/kubeconfig`, `/kubenodes`.
 - **Themes.** The TUI's twelve and the system's own light and dark. A theme is tried on as the light
   moves over it and kept with Enter or a click; it is kept in `config.toml`, so the TUI wears it too.
-- **The sessions**, down the left, with a search over them (Ctrl+F, ⌘F): a few letters keep the
+- **The sessions**, down the left, and slid away with Ctrl+B (⌘B) or the button at the head of
+  the conversation when the room is wanted for it. They have a search over them (Ctrl+F, ⌘F): a few letters keep the
   sessions named by them, and a moment later the ones whose conversations say the words are
   listed too, each with where; Enter or a click opens it at that place (`narsil sessions find
   <words>` looks the same way from a terminal). A right-click on a
@@ -93,7 +94,9 @@ output, sending and interrupting, and approvals; and around those:
 
 - **Tabs.** Ctrl+T (⌘T) opens another, Ctrl+W closes the one in front (its session goes on), and
   Ctrl+Tab or Ctrl+1…9 go between them; Ctrl+click or middle-click a session to open it in a tab of
-  its own. A tab shows when its session is working. They are kept for the next opening.
+  its own. A tab shows when its session is working. They are kept for the next opening. While the
+  sessions are down the side the open ones are marked there and no strip of tabs says it twice;
+  slide the sessions away and the strip is how to go between them.
 - **Settings.** `/config` lists every setting of config.toml with its help. A switch is clicked, the
   rest are typed; each is kept in the file as it is changed and read by the daemon at once, what
   narsil will not have is said and put back, and Default returns one to how narsil comes.
