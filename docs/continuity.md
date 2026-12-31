@@ -43,6 +43,9 @@ needs transactions: a model turn and the tool calls it asks for are recorded tog
 
 ## Goals
 
+This is how goals are built. For using them (when one is needed, what crosses a session boundary,
+pausing and clearing), see [Goals and work, in practice](goals.md).
+
 A goal keeps running: when the model ends a turn, the supervisor starts the next one, until the agent
 calls `goal_complete` or `goal_blocked`, a turn or time budget is reached, or it stalls (several turns
 in a row without using a tool). A goal's work hangs under one root item: `goal_complete` is refused

@@ -90,7 +90,7 @@ Work survives whatever interrupts it.
   evidence, so a new session picks up where the last one stopped, without the old conversation.
 - A question for you holds up only what depends on it. Answer it in its note and the goal carries on.
 
-[Continuity](docs/continuity.md) · [Work and subagents](docs/work.md)
+[Goals and work, in practice](docs/goals.md) · [Continuity](docs/continuity.md) · [Work and subagents](docs/work.md)
 
 ## Context cohesion
 
@@ -171,24 +171,47 @@ narsil goal add "get the test suite passing"   # unattended work
 
 ## Documentation
 
+Arranged the [Diátaxis](https://diataxis.fr) way: by what you came for.
+
+**Tutorials**: start here.
+
 | | |
 | --- | --- |
 | [Getting started](docs/getting-started.md) | Install, set up, the commands |
-| [Configuration](docs/configuration.md) | The files you edit, models, permissions |
+| [Goals and work, in practice](docs/goals.md#a-goal-from-start-to-finish) | A goal from start to finish: where it ends, its waypoints, jumping to one |
+
+**How-to guides**: getting a particular thing done.
+
+| | |
+| --- | --- |
+| [Goals and work: recipes](docs/goals.md#recipes) | See what is in flight, pause or cancel a goal, clear or change a plan, pick up in another session |
+| [MCP servers](docs/mcp.md) | Notion, Gmail and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
+| [Another machine over SSH](docs/ssh.md) | Work on a host with nothing installed on it: `/ssh`, `narsil --ssh`, hosts, signing in |
+| [Packs](docs/packs.md) | Your organisation's own tools, slash commands and context, from a private git repository |
+| [Obsidian](docs/obsidian.md) | Your vault as the first place to look; closing parts of it |
+| [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
+| [Development](docs/development.md) | Tests, and how a release is made |
+
+**Explanation**: how it works, and why.
+
+| | |
+| --- | --- |
+| [Goals and work: how to think about it](docs/goals.md#how-to-think-about-it) | When a goal is needed, what a plan is without one, and what crosses from one session to the next |
 | [Continuity](docs/continuity.md) | Stop and resume, crashes, goals, sessions |
 | [Work and subagents](docs/work.md) | The work graph, and handing parts of it out |
 | [Memory](docs/memory.md) | What is remembered, when it is written, when it comes back |
 | [Context cohesion](docs/context.md) | What is in front of the agent at each step, and what is kept out |
-| [Obsidian](docs/obsidian.md) | Your vault as the first place to look; closing parts of it |
-| [MCP servers](docs/mcp.md) | Notion, Gmail and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
-| [Another machine over SSH](docs/ssh.md) | Work on a host with nothing installed on it: `/ssh`, `narsil --ssh`, hosts, signing in |
-| [Packs](docs/packs.md) | Your organisation's own tools, slash commands and context, from a private git repository |
-| [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |
-| [Observability](docs/observability.md) | Traces, logs, status and totals |
+| [Benchmark](docs/benchmark.md) | narsil against Claude Code on one task: score, time, tokens |
+
+**Reference**: looking something up.
+
+| | |
+| --- | --- |
+| [Configuration](docs/configuration.md) | The files you edit, models, permissions |
 | [The terminal UI](docs/tui.md) | Tabs, keys, commands, the side panel |
 | [The desktop application](docs/desktop.md) | The same sessions in a window: the super bar, sheets, tabs, the trace, your vault |
-| [Benchmark](docs/benchmark.md) | narsil against Claude Code on one task: score, time, tokens |
-| [Development](docs/development.md) | Tests, and how a release is made |
+| [Observability](docs/observability.md) | Traces, logs, status and totals |
+| [Goals and work: the commands](docs/goals.md#reference) | `narsil goal`, `narsil work`, and the slash commands beside them |
 
 Early software, built and tested on Linux. macOS builds are released and built in CI but have had little use, and the desktop application is new on both: on a Mac it is not yet signed with a developer certificate.
 
