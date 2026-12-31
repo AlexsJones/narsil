@@ -171,8 +171,6 @@ narsil goal add "get the test suite passing"   # unattended work
 
 ## Documentation
 
-Arranged the [Diátaxis](https://diataxis.fr) way: by what you came for.
-
 **Tutorials**: start here.
 
 | | |
