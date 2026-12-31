@@ -8,6 +8,13 @@
 brew install AlexsJones/narsil/narsil && narsil setup
 ```
 
+<p align="center">One line, on macOS and Linux. It installs the terminal program and the desktop application together.</p>
+
+| | macOS | Linux |
+| --- | --- | --- |
+| **In the terminal** (the TUI) | `narsil` | `narsil` |
+| **In a window** (the app) | `narsil ui`, or open **narsil** from Spotlight or the Launchpad (`open -a narsil`) | `narsil ui`, or open **narsil** from your applications |
+
 <table>
   <tr>
     <td width="50%"><img src="docs/img/overview.png" alt="narsil in a terminal: the files it is touching on the left, the conversation with each tool call in the middle, and on the right the objective, its plan with two subagents at work, and a meter of what narsil is doing"></td>
@@ -127,23 +134,37 @@ You can see what it did, what it is doing, and whose work each line is.
 
 ## Install
 
+One line installs narsil and sets it up, on macOS and on Linux:
+
 ```sh
-brew install AlexsJones/narsil/narsil     # macOS and Linux
-narsil setup                              # choose a backend, store the key, pick a model
-narsil                                    # open the TUI in the current directory
-narsil ui                                 # or open the same thing in a window
+brew install AlexsJones/narsil/narsil && narsil setup
 ```
 
-Homebrew installs both: the `narsil` command, and the desktop application (`narsil.app` on a Mac;
-on Linux, narsil lists itself among your applications the first time `narsil ui` opens it). The
-command links no desktop library, so the same install is at home on a server.
+`narsil setup` chooses a backend, stores the key and picks a model. Then open it whichever way
+you like; both show the same sessions:
+
+| | macOS | Linux |
+| --- | --- | --- |
+| **The TUI** | `narsil` | `narsil` |
+| **The app** | `narsil ui`, or **narsil** in Spotlight, the Launchpad or the Dock (`open -a narsil`) | `narsil ui`, or **narsil** among your applications |
+
+Homebrew installs both: the `narsil` command, and the desktop application (`narsil.app` in
+Applications on a Mac; on Linux `narsil-desktop` beside the command, which lists itself among your
+applications the first time `narsil ui` opens it). The command links no desktop library, so the
+same install is at home on a server. On Linux the application needs WebKitGTK 4.1, which a GNOME
+desktop has ([elsewhere](docs/desktop.md#installing-it)).
 
 Or from source: `cargo install --path .` for the command alone, `make desktop` for the command and
-the application ([what that needs](docs/desktop.md#building-it)). Later, `narsil update` brings it
-up to date and restarts the daemon.
+the application ([what that needs](docs/desktop.md#building-it)).
+
+Later, `narsil update` brings narsil up to date the way it was installed, the application with it,
+and restarts the daemon; in the window, an arrow beside the daemon's light does the same when
+there is a newer release.
 
 ```sh
+narsil -c                                      # carry on the latest session here (narsil ui -c in the window)
 narsil resume [id]                             # reopen an earlier session, with its history
+narsil sessions find <words>                   # the sessions in which something was said
 narsil run "how many files are here?"          # one prompt, no TUI
 narsil goal add "get the test suite passing"   # unattended work
 ```
@@ -169,7 +190,7 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Benchmark](docs/benchmark.md) | narsil against Claude Code on one task: score, time, tokens |
 | [Development](docs/development.md) | Tests, and how a release is made |
 
-Early software, built and tested on Linux. macOS builds are released but have had little use, and the desktop application is new on both.
+Early software, built and tested on Linux. macOS builds are released and built in CI but have had little use, and the desktop application is new on both: on a Mac it is not yet signed with a developer certificate.
 
 [MIT](LICENSE) licensed.
 

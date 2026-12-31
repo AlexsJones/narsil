@@ -107,6 +107,11 @@ button { font: inherit; color: inherit; cursor: default; }
   background: none;
   color: var(--soft);
 }
+/* Deleting every session: said in words, at the head of the list, so that it is found
+   with the pointer; quiet until the pointer is on it. */
+#clear { display: inline-flex; align-items: center; gap: 5px; margin-right: auto; padding: 3px 8px 3px 6px; border: 0; border-radius: 6px; background: none; color: var(--faint); font-size: 11px; -webkit-app-region: no-drag; }
+#clear:hover, #clear:focus-visible { background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); outline: 0; }
+#clear[hidden] { display: none; }
 #new:hover { background: var(--hover); color: var(--text); }
 #new:active { background: var(--chosen); }
 

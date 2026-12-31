@@ -400,6 +400,8 @@ function sessionItem(s, said) {
 
 function drawSessions() {
   const nav = $("sessions");
+  // Deleting them all is offered over the list, while there are any to delete.
+  $("clear").hidden = listed.length === 0;
   const words = $("session-find").value.toLowerCase().split(/\s+/).filter(Boolean);
   const named = listed.filter((s) => {
     const has = `${s.title} ${s.place} ${s.model} ${s.id}`.toLowerCase();
@@ -2273,6 +2275,19 @@ $("input").addEventListener("keydown", (e) => {
 });
 
 $("new").onclick = fresh;
+// Every session at once: asked about before it is done, and saying how many go.
+$("clear").onclick = () => run("//deleteall");
+// A right-click where the list has no session offers the same.
+$("sessions").oncontextmenu = (e) => {
+  if (e.target.closest(".session") || !listed.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  menu(e, [
+    { label: "New session", run: fresh },
+    null,
+    { label: "Delete all sessions…", danger: true, run: () => run("//deleteall") },
+  ]);
+};
 
 // Where the session works is a click from the system's own window for choosing a
 // directory: in the bar over the conversation, and under the greeting before there is one.
