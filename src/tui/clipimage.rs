@@ -218,7 +218,9 @@ struct Ran {
 
 async fn run(program: &str, args: &[&str]) -> Result<Ran, Fail> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    // What the tool says is what is wanted: left unpiped, it would go to the terminal narsil is
+    // drawn on and none of it would be read here.
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let child = match cmd.spawn() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(Fail::Missing),
         Err(e) => return Err(Fail::Said(format!("cannot run {program}: {e}"))),
@@ -352,6 +354,14 @@ mod tests {
         assert!(OSASCRIPT.contains("«class PNGf»"));
         assert!(OSASCRIPT.contains("no-image"));
         assert!(OSASCRIPT.contains("item 1 of argv"), "the path is an argument, not spliced in");
+    }
+
+    #[tokio::test]
+    async fn what_a_tool_says_is_read_and_not_left_on_the_terminal() {
+        let ran = run("sh", &["-c", "printf 'image/png\\n'; printf 'a word' >&2"]).await.unwrap();
+        assert!(ran.status.success());
+        assert_eq!(pick_type(&String::from_utf8_lossy(&ran.stdout)), Some("image/png"));
+        assert_eq!(ran.stderr, b"a word");
     }
 
     #[tokio::test]
