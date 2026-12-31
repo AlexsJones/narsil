@@ -269,6 +269,30 @@ fn markdown(text: &str) -> String {
 }
 
 /// A session as the sidebar lists it.
+/// The items that are `own`, with the ones they are under and the ones under them: a
+/// session's work is shown in the trees it belongs to.
+fn related(work: &[crate::work::Item], own: &dyn Fn(&crate::work::Item) -> bool) -> std::collections::HashSet<String> {
+    let parent_of: std::collections::HashMap<&str, &str> = work.iter().filter_map(|i| Some((i.id.as_str(), i.parent.as_deref()?))).collect();
+    let owned: std::collections::HashSet<&str> = work.iter().filter(|i| own(i)).map(|i| i.id.as_str()).collect();
+    let mut shown = std::collections::HashSet::new();
+    for item in work {
+        // From the item up to its root: the way up from one that is own, or the way down to one.
+        let mut line = vec![item.id.as_str()];
+        while let Some(parent) = parent_of.get(line[line.len() - 1]).filter(|p| !line.contains(p)) {
+            line.push(parent);
+        }
+        if let Some(at) = line.iter().position(|id| owned.contains(id)) {
+            // Under something own (or own itself): it, and everything between.
+            shown.extend(line[..=at].iter().map(|id| id.to_string()));
+            // And what an own item is under, for where it stands.
+            if at == 0 {
+                shown.extend(line.iter().map(|id| id.to_string()));
+            }
+        }
+    }
+    shown
+}
+
 fn session_row(s: &Session) -> Value {
     let home = std::env::var("HOME").unwrap_or_default();
     let place = match s.cwd.strip_prefix(&home).filter(|_| !home.is_empty()) {
@@ -419,7 +443,10 @@ impl Desk {
 
     /// What the side panel shows: the goal this session works on, the work of its
     /// directory, and the subagents it has spawned.
-    async fn panel(&self) -> Result<Value> {
+    /// What the side panel shows. The work is this session's own, with its subagents':
+    /// what they planned or did something to, in the trees it belongs to. `all` is the
+    /// whole of the directory's instead, other sessions' with it.
+    async fn panel(&self, all: bool) -> Result<Value> {
         let talk = self.talk.lock().await;
         let session = talk.session.clone();
         let cwd = session.as_ref().map(|s| s.cwd.clone()).unwrap_or_else(|| self.open.cwd.clone());
@@ -438,6 +465,14 @@ impl Desk {
         let anchors = session.as_ref().and_then(|s| crate::work::anchors(&self.store, &s.id).ok()).unwrap_or_default();
         let owners = crate::work::last_sessions(&self.store, &project).unwrap_or_default();
         let here = session.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+        let family: Vec<String> = match &session {
+            Some(s) => [s.id.clone(), s.root_id.clone()].into_iter().chain(agents.iter().map(|a| a.id.clone())).collect(),
+            None => Vec::new(),
+        };
+        let touched = crate::work::touched_by(&self.store, &family).unwrap_or_default();
+        let of_this_session = related(&work, &|i: &crate::work::Item| touched.contains(&i.id) || family.contains(&i.claimed_by));
+        let listed = |i: &&crate::work::Item| i.status != "removed" && (all || of_this_session.contains(&i.id));
+        let elsewhere = work.iter().filter(|i| i.status != "removed" && !of_this_session.contains(&i.id)).count();
         // The item of the plan a subagent took, which says what it is for in fewer words than
         // its task: the item itself before the tree it is in, which the last to finish also closes.
         let work_of = |agent: &str| {
@@ -452,7 +487,9 @@ impl Desk {
                 "note": first_line(&g.note, 240),
                 "turns": g.iterations,
             })),
-            "work": work.iter().filter(|i| i.status != "removed").map(|i| {
+            "scope": if all { "here" } else { "session" },
+            "elsewhere": elsewhere,
+            "work": work.iter().filter(listed).map(|i| {
                 let mut detail = Vec::new();
                 if !i.body.trim().is_empty() {
                     detail.push(first_line(&i.body, 300));
@@ -777,8 +814,8 @@ async fn resync(desk: State<'_, Desk>) -> Result<Value, String> {
 
 /// What the side panel shows just now.
 #[tauri::command]
-async fn panel(desk: State<'_, Desk>) -> Result<Value, String> {
-    desk.panel().await.map_err(said)
+async fn panel(desk: State<'_, Desk>, all: Option<bool>) -> Result<Value, String> {
+    desk.panel(all.unwrap_or(false)).await.map_err(said)
 }
 
 #[tauri::command]
@@ -884,6 +921,24 @@ mod tests {
 
     fn said(id: i64, role: Role, text: &str) -> StoredMessage {
         StoredMessage { id, role, kind: MsgKind::Message, blocks: vec![Block::Text { text: text.into() }], created_at: 0 }
+    }
+
+    #[test]
+    fn a_sessions_work_is_shown_in_the_trees_it_belongs_to() {
+        let item = |id: &str, parent: Option<&str>| crate::work::Item { id: id.into(), parent: parent.map(String::from), ..Default::default() };
+        // Two trees: this session did one task of the first, and nothing of the second.
+        let work = vec![item("plan", None), item("a", Some("plan")), item("b", Some("plan")), item("b1", Some("b")), item("other", None), item("o1", Some("other"))];
+        let shown = |own: &[&str]| {
+            let mut ids: Vec<String> = related(&work, &|i| own.contains(&i.id.as_str())).into_iter().collect();
+            ids.sort();
+            ids
+        };
+        // What it did, what that is under, and what is under that; not the task beside it.
+        assert_eq!(shown(&["b"]), ["b", "b1", "plan"]);
+        // The plan itself: the whole of its tree.
+        assert_eq!(shown(&["plan"]), ["a", "b", "b1", "plan"]);
+        assert_eq!(shown(&["b1"]), ["b", "b1", "plan"]);
+        assert!(shown(&[]).is_empty());
     }
 
     #[test]

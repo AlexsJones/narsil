@@ -334,6 +334,7 @@ function sessionItem(s, said) {
       { label: "Copy its id", run: () => copyText(s.id).then((done) => trouble(done ? `Copied ${s.id}` : "Could not copy", done)) },
       null,
       { label: "Delete…", danger: true, run: () => run(`//delete ${s.id}`) },
+      { label: "Delete all sessions…", danger: true, run: () => run("//deleteall") },
     ]);
   };
   return item;
@@ -810,6 +811,22 @@ function drawPanel(p) {
   const head = el("h3", "", "Work");
   if (p.work.length) head.appendChild(el("span", "", `${p.work.filter((i) => i.closed).length} of ${p.work.length} done`));
   work.appendChild(head);
+  // The work is this session's; the rest of the directory's is a click away, and said to be there.
+  if (p.elsewhere > 0 || p.scope === "here") {
+    const scope = el("div", "scope");
+    for (const [all, label] of [[false, "This session"], [true, p.scope === "session" ? `This directory · ${p.elsewhere} more` : "This directory"]]) {
+      const pill = el("button", (p.scope === "here") === all ? "on" : "", label);
+      pill.type = "button";
+      pill.title = all ? "Everything planned in this directory, by any session" : "What this session and its subagents planned or worked on";
+      pill.onclick = () => {
+        workAll = all;
+        kept.set("workAll", all);
+        readPanel();
+      };
+      scope.appendChild(pill);
+    }
+    work.appendChild(scope);
+  }
   const ids = new Set(p.work.map((i) => i.id));
   const under = (parent, depth) => {
     for (const i of p.work.filter((w) => (parent ? w.parent === parent : !w.parent || !ids.has(w.parent)))) {
@@ -836,7 +853,7 @@ function drawPanel(p) {
     }
   };
   under(null, 0);
-  if (!p.work.length) work.appendChild(el("div", "none", "Nothing planned in this directory yet."));
+  if (!p.work.length) work.appendChild(el("div", "none", p.scope === "session" ? "Nothing planned in this session yet." : "Nothing planned in this directory yet."));
   parts.push(work);
   if (p.agents.length) {
     const section = el("section");
@@ -873,9 +890,12 @@ function goRow(key) {
 }
 
 // Read the panel again, once whatever is changing has settled.
+// Whose work the panel lists: this session's own, or all of its directory's.
+let workAll = kept.get("workAll", false);
+
 function readPanel() {
   clearTimeout(panelTimer);
-  panelTimer = setTimeout(() => invoke("panel").then(drawPanel, () => {}), 120);
+  panelTimer = setTimeout(() => invoke("panel", { all: workAll }).then(drawPanel, () => {}), 120);
 }
 
 function togglePanel() {
@@ -1106,18 +1126,27 @@ listen("tauri://drag-drop", async (event) => {
 let commands = [];
 let sections = [];
 
-// A session that was deleted is in no tab any more. The tab in front, if it was
-// that one's, gives way to the one beside it; `true` says the window has gone there.
-function gone(id) {
-  const at = tabs.indexOf(id);
-  if (at < 0 || tabs.length < 2) return false;
-  const front = at === tabAt;
-  tabs.splice(at, 1);
-  if (at < tabAt) tabAt -= 1;
-  else if (front) tabAt = Math.min(tabAt, tabs.length - 1);
+// Sessions that were deleted are in no tab any more. The tab in front, if it was one
+// of theirs, gives way to the one beside it; `true` says the window has gone there.
+function gone(ids) {
+  const lost = new Set([].concat(ids));
+  if (!tabs.some((id) => lost.has(id))) return false;
+  const front = tabs[tabAt];
+  const left = tabs.filter((id) => !lost.has(id));
+  if (!lost.has(front)) {
+    tabs = left;
+    tabAt = left.indexOf(front);
+  } else if (left.length) {
+    tabAt = Math.min(tabAt, left.length - 1);
+    tabs = left;
+  } else {
+    // The only tab there is: it is left for the new session the window turns to.
+    tabs = [front];
+    tabAt = 0;
+  }
   kept.set("tabs", tabs);
   drawTabs();
-  if (!front) return false;
+  if (!lost.has(front) || tabs[tabAt] === front) return false;
   if (tabs[tabAt]) open(tabs[tabAt]);
   else fresh();
   return true;
@@ -1400,7 +1429,7 @@ function block(b) {
   } else if (b.type === "acts") {
     const acts = el("div", "acts row-acts");
     for (const a of b.items) {
-      const button = el("button", "", a.label);
+      const button = el("button", a.danger ? "danger" : "", a.label);
       button.type = "button";
       button.onclick = () => (a.add !== undefined ? took({ add: a.add }) : run(a.run));
       acts.appendChild(button);

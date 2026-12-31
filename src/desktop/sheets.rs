@@ -620,7 +620,7 @@ async fn pack_switch(desk: &Desk, app: &AppHandle, name: &str, on: bool) -> Resu
 }
 
 fn sessions(desk: &Desk) -> Result<Value> {
-    let items = desk
+    let items: Vec<Value> = desk
         .store
         .list_sessions(false, 200)?
         .iter()
@@ -635,7 +635,12 @@ fn sessions(desk: &Desk) -> Result<Value> {
             })
         })
         .collect();
-    Ok(sheet("sessions", "Sessions", vec![list("", items)]))
+    if items.is_empty() {
+        return Ok(sheet("sessions", "Sessions", vec![caption("There are no sessions yet.")]));
+    }
+    // Clearing them all out is one button, asked about before it is done.
+    let all = json!({ "type": "acts", "title": "", "items": [{ "label": "Delete all…", "run": "//deleteall", "danger": true }] });
+    Ok(sheet("sessions", "Sessions", vec![all, list("", items)]))
 }
 
 /// What a command was asked to do, and whether it was said to be meant: the
@@ -645,6 +650,87 @@ fn agreed(arg: &str) -> (&str, bool) {
         Some((rest, "yes")) => (rest.trim(), true),
         _ => (arg.trim(), false),
     }
+}
+
+/// A session with its subagents, and theirs: what goes when it is deleted.
+fn family_of(desk: &Desk, id: &str) -> Result<Vec<String>> {
+    let mut family = vec![id.to_string()];
+    let mut at = 0;
+    while at < family.len() {
+        family.extend(desk.store.children(&family[at])?.into_iter().map(|c| c.id));
+        at += 1;
+    }
+    Ok(family)
+}
+
+/// Delete every session that is not at work. Asked for, it is asked about, saying how
+/// many go and what is left; said to be meant (`yes`), it is done.
+async fn delete_all(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
+    let sure = arg.trim() == "yes";
+    let sessions = desk.store.list_sessions(false, 100_000)?;
+    if sessions.is_empty() {
+        return Ok(flash("there are no sessions to delete"));
+    }
+    let conn = desk.conn(app).await?;
+    let status = conn.call(Command::Status).await?;
+    let at_work = |id: &String| status["running"].as_array().is_some_and(|running| running.iter().any(|r| r.as_str() == Some(id.as_str())));
+    let (mut going, mut left) = (Vec::new(), 0);
+    for session in sessions {
+        let family = family_of(desk, &session.id)?;
+        if session.run_state == "running" || family.iter().any(at_work) {
+            left += 1;
+        } else {
+            going.push((session, family));
+        }
+    }
+    if going.is_empty() {
+        bail!("every session is at work: stop them first, then delete them");
+    }
+    // The goals still to be worked on would only begin again in new sessions.
+    let mut goals = Vec::new();
+    for (session, _) in &going {
+        let goal = session.goal_id.as_ref().and_then(|goal| desk.store.goal_get(goal).ok().flatten());
+        goals.extend(goal.filter(|goal| !matches!(goal.status.as_str(), "completed" | "cancelled")).map(|goal| goal.id));
+    }
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    if !sure {
+        let mut text = "Every conversation, with its subagents and the trace of what was done, is deleted for good. The files they changed stay as they are, and so does what narsil remembers.".to_string();
+        if left > 0 {
+            text.push_str(&format!("\n\n{} at work {} left: stop {} to delete {} too.", plural(left, "session", "sessions"), if left == 1 { "is" } else { "are" }, if left == 1 { "it" } else { "them" }, if left == 1 { "it" } else { "them" }));
+        }
+        if !goals.is_empty() {
+            text.push_str(&format!("\n\n{} still being worked on {} cancelled.", plural(goals.len(), "goal", "goals"), if goals.len() == 1 { "is" } else { "are" }));
+        }
+        let all = if left == 0 { "all " } else { "" };
+        return Ok(json!({ "ask": {
+            "title": format!("Delete {all}{}?", plural(going.len(), "session", "sessions")),
+            "text": text,
+            "yes": format!("Delete {}", going.len()),
+            "no": "Keep them",
+            "danger": true,
+            "run": "//deleteall yes",
+        } }));
+    }
+    for goal in goals {
+        conn.call(Command::GoalAction { id: goal, action: "cancel".into() }).await?;
+    }
+    let mut gone = Vec::new();
+    for (session, family) in &going {
+        desk.store.delete_session(&session.id)?;
+        gone.extend(family.iter().cloned());
+    }
+    let mut said = format!("deleted {}", plural(going.len(), "session", "sessions"));
+    if left > 0 {
+        said.push_str(&format!("; {} at work {} left", plural(left, "session", "sessions"), if left == 1 { "was" } else { "were" }));
+    }
+    let mut done = json!({ "flash": said, "sessions": true, "gone": gone });
+    let mut talk = desk.talk.lock().await;
+    if talk.session.as_ref().is_some_and(|shown| done["gone"].as_array().is_some_and(|gone| gone.iter().any(|id| id.as_str() == Some(shown.id.as_str())))) {
+        *talk = Talk::default();
+        super::retitle(app, None);
+        done["talk"] = talk.patch(true);
+    }
+    Ok(done)
 }
 
 /// Delete a session, with its subagents and all that is theirs. Asked for, it is
@@ -657,13 +743,7 @@ async fn delete(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
     let id = desk.store.resolve_session(id)?;
     let session = desk.store.get_session(&id)?.ok_or_else(|| anyhow!("that session is no longer there"))?;
     let title = if session.title.trim().is_empty() { "New session".to_string() } else { first_line(&session.title, 60) };
-    // Its subagents, and theirs, go with it.
-    let mut family = vec![id.clone()];
-    let mut at = 0;
-    while at < family.len() {
-        family.extend(desk.store.children(&family[at])?.into_iter().map(|c| c.id));
-        at += 1;
-    }
+    let family = family_of(desk, &id)?;
     let conn = desk.conn(app).await?;
     let status = conn.call(Command::Status).await?;
     let at_work = |id: &String| status["running"].as_array().is_some_and(|running| running.iter().any(|r| r.as_str() == Some(id.as_str())));
@@ -1776,6 +1856,7 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
             Ok(shown)
         }
         "//delete" => delete(app, desk, arg).await,
+        "//deleteall" => delete_all(app, desk, arg).await,
         "/memory" | "/mem" => memory(desk, arg).await,
         "/remember" => {
             if arg.is_empty() {
