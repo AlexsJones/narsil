@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=narsil
+GenericName=Agent harness
+Comment=A persistent agent harness, in a window of its own
+Exec=narsil ui
+Icon=narsil
+Terminal=false
+Categories=Development;Utility;
+Keywords=agent;ai;terminal;
+StartupWMClass=narsil

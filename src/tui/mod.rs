@@ -2,8 +2,8 @@
 //! reopening it shows the session exactly as the daemon has it.
 
 mod clipboard;
-mod clipimage;
-mod complete;
+pub(crate) mod clipimage;
+pub(crate) mod complete;
 mod files;
 mod help;
 mod input;
@@ -14,11 +14,11 @@ mod ssh;
 mod models;
 mod packs;
 mod packview;
-mod quick;
+pub(crate) mod quick;
 mod render;
 mod select;
-mod settings;
-mod theme;
+pub(crate) mod settings;
+pub(crate) mod theme;
 mod trace;
 mod vault;
 mod viz;
@@ -1315,6 +1315,33 @@ fn image_chip_path(mark: &str) -> &str {
     mark.strip_prefix("[image: ").and_then(|s| s.strip_suffix(']')).unwrap_or(mark)
 }
 
+/// The conversation on screen is where the shared folding (`crate::view`) puts its items.
+impl crate::view::Transcript for App {
+    fn push(&mut self, item: Item) {
+        App::push(self, item);
+    }
+
+    fn with_tool(&mut self, id: &str, change: &mut dyn FnMut(&mut Item)) -> bool {
+        let Some(e) = self.tool_entry(id) else { return false };
+        change(&mut e.item);
+        e.touch();
+        true
+    }
+
+    fn claim_shell(&mut self, command: &str, msg: i64) -> bool {
+        let mine = self.entries.iter_mut().rev().find(|e| e.msg_id == 0 && matches!(&e.item, Item::Shell { command: c, .. } if c == command));
+        mine.map(|e| e.msg_id = msg).is_some()
+    }
+
+    fn milestone(&mut self, text: String, msg: i64, call: &str) {
+        self.milestones.push((text, msg, call.to_string()));
+    }
+
+    fn unmilestone(&mut self, call: &str) {
+        self.milestones.retain(|(_, _, c)| c != call);
+    }
+}
+
 impl App {
     fn new(paths: Paths, cfg: Config, store: Store, cwd: String, conn: Conn, bg_tx: mpsc::UnboundedSender<Bg>, keys: Arc<KeyMap>) -> App {
         let history = store.history_recent(500).unwrap_or_default();
@@ -2103,83 +2130,7 @@ impl App {
     }
 
     fn push_message_items(&mut self, m: &StoredMessage) {
-        match (m.role, m.kind) {
-            (Role::User, MsgKind::Compaction) => self.push(Item::Divider { text: "context compacted".into() }),
-            (Role::User, MsgKind::Note) => {
-                let text = crate::types::blocks_text(&m.blocks);
-                // A command the user ran themselves is shown as one, not as a line about it.
-                if let Some((at, command, output)) = crate::tools::shell::read_user_note(&text) {
-                    let msg = m.id;
-                    // The one just run is already on screen, put there when it was started.
-                    let mine = self.entries.iter_mut().rev().find(|e| e.msg_id == 0 && matches!(&e.item, Item::Shell { command: c, .. } if *c == command));
-                    match mine {
-                        Some(e) => e.msg_id = msg,
-                        None => {
-                            let host = at.strip_prefix("on the host ").and_then(|rest| rest.split_once(", in ")).map(|(host, _)| host.to_string());
-                            let is_error = output.lines().last().is_some_and(|l| l.starts_with('[') && l.ends_with(']'));
-                            self.push(Item::Shell { id: String::new(), command, host, output: Some(output), is_error, seen: true });
-                        }
-                    }
-                    return;
-                }
-                self.note(first_line(text.trim_start_matches("[narsil] "), 160));
-            }
-            (Role::User, MsgKind::Message) => {
-                for b in &m.blocks {
-                    match b {
-                        Block::Text { text } => self.push(Item::User { text: text.clone() }),
-                        Block::ToolResult { tool_use_id, content, is_error } => {
-                            if *is_error {
-                                // The call was refused (a goal declared complete with work still open, say).
-                                self.milestones.retain(|(_, _, call)| call != tool_use_id);
-                            }
-                            if let Some(e) = self.tool_entry(tool_use_id) {
-                                if let Item::Tool { output, is_error: err, running, .. } = &mut e.item {
-                                    if output.is_none() {
-                                        *output = Some(content.clone());
-                                        *err = *is_error;
-                                    }
-                                    *running = false;
-                                }
-                                e.touch();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            (Role::Assistant, _) => {
-                for b in &m.blocks {
-                    match b {
-                        Block::Thinking { text, .. } if !text.trim().is_empty() => {
-                            self.push(Item::Thinking { text: text.clone() })
-                        }
-                        Block::Text { text } if !text.trim().is_empty() => self.push(Item::Assistant { text: text.clone() }),
-                        Block::ToolUse { id, name, input, .. } => {
-                            let field = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
-                            match name.as_str() {
-                                "goal_update" => self.milestones.push((field("note"), m.id, id.clone())),
-                                "goal_complete" => self.milestones.push((format!("completed: {}", field("summary")), m.id, id.clone())),
-                                "goal_blocked" => self.milestones.push((format!("blocked: {}", field("reason")), m.id, id.clone())),
-                                _ => {}
-                            }
-                            if self.tool_entry(id).is_none() {
-                                self.push(Item::Tool {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    input: input.clone(),
-                                    output: None,
-                                    is_error: false,
-                                    running: false,
-                                    agents: Vec::new(),
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        crate::view::fold_message(self, m);
         self.dirty = true;
     }
 
@@ -2407,25 +2358,9 @@ impl App {
                     self.push_message(&msg);
                 }
             }
-            Event::ToolStart { id, name, input } => {
-                if let Some(e) = self.tool_entry(&id) {
-                    if let Item::Tool { running, .. } = &mut e.item {
-                        *running = true;
-                    }
-                    e.touch();
-                } else {
-                    self.push(Item::Tool { id, name, input, output: None, is_error: false, running: true, agents: Vec::new() });
-                }
-            }
+            Event::ToolStart { id, name, input } => crate::view::fold_tool_start(self, &id, &name, &input),
             Event::ToolEnd { id, is_error, output } => {
-                if let Some(e) = self.tool_entry(&id) {
-                    if let Item::Tool { output: o, is_error: err, running, .. } = &mut e.item {
-                        *o = Some(output);
-                        *err = is_error;
-                        *running = false;
-                    }
-                    e.touch();
-                }
+                crate::view::fold_tool_end(self, &id, is_error, output);
                 self.files_read = None;
             }
             Event::RunState { state } => {

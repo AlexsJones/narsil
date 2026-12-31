@@ -1,42 +1,13 @@
 //! narsil: a persistent, provider-agnostic agent harness.
 
-mod activity;
-mod attach;
-mod client;
-mod config;
-mod context;
-mod daemon;
-mod doctor;
-mod engine;
-mod goals;
-mod k8s;
-mod mcp;
-mod memory;
-mod obsidian;
-mod pack;
-mod secrets;
-mod proto;
-mod provider;
-mod remote;
-mod runview;
-mod service;
-mod setup;
-mod store;
-mod telemetry;
-mod tools;
-mod tui;
-mod types;
-mod update;
-mod usage;
-mod util;
-mod voice;
-mod work;
 
 use std::io::{IsTerminal, Read, Write};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 
+use crate::VERSION;
+use crate::{attach, client, config, context, daemon, doctor, mcp, memory, pack, proto, remote, runview, secrets, service, setup, store, telemetry, tools, tui, types, update, usage, util, work};
 use crate::client::Conn;
 use crate::config::{Config, Paths};
 use crate::proto::{Command, Event};
@@ -44,13 +15,6 @@ use crate::store::{Session, Store};
 use crate::types::{Block, MsgKind, Role};
 use crate::util::{first_line, fmt_age, fmt_tokens};
 
-/// The version this binary reports. A release is built by GoReleaser from a
-/// git tag, and the tag is the version; a plain `cargo build` falls back to
-/// the one in Cargo.toml.
-pub const VERSION: &str = match option_env!("NARSIL_VERSION") {
-    Some(tagged) => tagged,
-    None => env!("CARGO_PKG_VERSION"),
-};
 
 #[derive(Parser)]
 #[command(name = "narsil", version = VERSION, about = "A persistent agent harness: TUI, daemon, unified memory, autonomous goals")]
@@ -66,6 +30,9 @@ struct Cli {
     /// Work on another machine over SSH: a host of `narsil ssh list`, with `:/directory` after it to start somewhere other than its home
     #[arg(long, value_name = "HOST[:DIR]")]
     ssh: Option<String>,
+    /// Open narsil in a window of its own instead of in the terminal
+    #[arg(long)]
+    ui: bool,
 }
 
 #[derive(Subcommand)]
@@ -92,6 +59,13 @@ enum Cmd {
     /// Run the daemon in the foreground (used by `start` and the service)
     #[command(hide = true)]
     Daemon,
+    /// Open narsil in a window of its own (the desktop application)
+    Ui {
+        #[arg(short = 'c', long = "continue")]
+        cont: bool,
+        #[arg(short, long)]
+        session: Option<String>,
+    },
     /// Open the TUI (the default when no command is given)
     Chat {
         #[arg(short = 'c', long = "continue")]
@@ -466,8 +440,17 @@ enum ServiceCmd {
     Uninstall,
 }
 
-fn main() {
+/// The `narsil` command: what `main` runs.
+pub fn main() {
     let cli = Cli::parse();
+    // The window runs its own event loop, on this thread, in place of everything below.
+    if let Some((session, cont)) = wants_window(&cli) {
+        if let Err(e) = open_window(session, cont) {
+            eprintln!("narsil: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -482,6 +465,62 @@ fn main() {
         eprintln!("narsil: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// Whether this run is to open the window, and with which session: `narsil ui`,
+/// `narsil --ui`, or the application started from its icon, which is given no
+/// arguments and has no terminal to draw a TUI in.
+fn wants_window(cli: &Cli) -> Option<(Option<String>, bool)> {
+    match &cli.cmd {
+        Some(Cmd::Ui { cont, session }) => Some((session.clone().or_else(|| cli.session.clone()), *cont || cli.cont)),
+        None if cli.ui || started_from_an_icon() => Some((cli.session.clone(), cli.cont)),
+        _ => None,
+    }
+}
+
+/// A Mac application is run from inside its bundle, by the Finder or the Dock.
+fn started_from_an_icon() -> bool {
+    cfg!(all(feature = "desktop", target_os = "macos"))
+        && std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"))
+}
+
+#[cfg(feature = "desktop")]
+fn open_window(session: Option<String>, cont: bool) -> Result<()> {
+    require_configured(&Paths::resolve())?;
+    // Started from an icon there is no directory to speak of: home is where it works.
+    let here = cwd().ok().filter(|dir| dir != "/").or_else(|| std::env::var("HOME").ok()).unwrap_or_else(|| "/".into());
+    crate::desktop::run(crate::desktop::Open { cwd: here, session, cont })
+}
+
+/// This build has no window in it. The desktop build is the same program with
+/// one: if it is installed, it is started in this one's place.
+#[cfg(not(feature = "desktop"))]
+fn open_window(session: Option<String>, cont: bool) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("narsil-desktop")));
+    let places: [Option<std::path::PathBuf>; 5] = [
+        beside,
+        Some("/Applications/narsil.app/Contents/MacOS/narsil".into()),
+        Some(format!("{home}/Applications/narsil.app/Contents/MacOS/narsil").into()),
+        Some("/usr/bin/narsil-desktop".into()),
+        Some(format!("{home}/.local/bin/narsil-desktop").into()),
+    ];
+    let Some(desktop) = places.into_iter().flatten().find(|p| p.is_file()) else {
+        bail!(
+            "this build of narsil has no window in it. Install the desktop application, or build it from the source: \
+             cargo install --path . --features desktop"
+        );
+    };
+    let mut run = std::process::Command::new(desktop);
+    run.arg("ui");
+    if let Some(id) = session {
+        run.args(["--session", &id]);
+    }
+    if cont {
+        run.arg("--continue");
+    }
+    Err(anyhow!("could not start the desktop application: {}", run.exec()))
 }
 
 fn cwd() -> Result<String> {
@@ -510,6 +549,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
     });
     match cli.cmd {
         None => open_tui(&paths, cli.session, cli.cont, false, cli.ssh).await,
+        // Taken in `main`, before there is a runtime to be in.
+        Some(Cmd::Ui { .. }) => Ok(()),
         Some(Cmd::Chat { cont, session }) => open_tui(&paths, session.or(cli.session), cont || cli.cont, false, cli.ssh).await,
         Some(Cmd::Resume { id }) => {
             let pick = id.is_none();

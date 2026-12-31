@@ -8,6 +8,10 @@ repository = "https://github.com/AlexsJones/narsil"
 homepage = "https://github.com/AlexsJones/narsil"
 readme = "README.md"
 
+[lib]
+name = "narsil"
+path = "src/lib.rs"
+
 [[bin]]
 name = "narsil"
 path = "src/main.rs"
@@ -44,7 +48,14 @@ http = { version = "1", optional = true, default-features = false }
 k8s-openapi = { version = "0.29", optional = true, features = ["latest"] }
 # Only to name the crypto provider rustls should use process-wide; it is
 # already in the tree through kube and reqwest.
+# The desktop window (`narsil ui`), in the `desktop` feature only: the terminal
+# build links none of it, and so needs no web view on the machine.
+tauri = { version = "2", optional = true }
+pulldown-cmark = { version = "0.13", optional = true, default-features = false, features = ["html"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
 
 [profile.release]
 opt-level = 3
@@ -67,4 +78,8 @@ default = ["k8s"]
 # kubeconfig the way kubectl reads it (kube-rs), with no kubectl needed.
 # Build `--no-default-features` to leave it out.
 k8s = ["dep:kube", "dep:k8s-openapi", "dep:rustls", "dep:http"]
+# The desktop window: `narsil ui` (or `--ui`) opens narsil as an application
+# of its own, drawn by the system web view (WebKit on macOS, WebKitGTK on Linux).
+# The same program otherwise: the TUI, the CLI and the daemon are all in it.
+desktop = ["dep:tauri", "dep:tauri-build", "dep:pulldown-cmark"]
 # The tests under tests/ drive the built binary and read what it left behind.

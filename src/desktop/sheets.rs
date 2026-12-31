@@ -1,0 +1,1565 @@
+//! Slash commands in the window, and the sheets they open. A command is typed
+//! where a message is, as in the TUI, and means the same thing here: this is
+//! where the window answers each one from the same parts of narsil the TUI
+//! answers it from.
+//!
+//! A sheet is what the TUI calls a window over the conversation: the models to
+//! choose from, what a session used, the packs. It is described here as blocks
+//! (figures, bars, tables, lists) and drawn by the web view, which decides
+//! nothing: what a click on a row does is itself a command, sent back here.
+//! Commands the user never types begin `//`.
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+use tauri::AppHandle;
+
+use super::{Desk, Talk, native, session_row};
+use crate::config::Config;
+use crate::proto::{Command, ProviderModels};
+use crate::telemetry::fmt_ms;
+use crate::tui::{complete, quick};
+use crate::usage::Tokens;
+use crate::util::{first_line, fmt_age, fmt_tokens};
+
+/// The commands the window answers itself, by every name they go by.
+#[cfg(test)]
+pub(super) const ANSWERED: &[&str] = &[
+    "/help", "/?", "/model", "/models", "/provider", "/providers", "/usage", "/stats", "/trace", "/packs", "/sessions", "/resume", "/goals",
+    "/goal", "/memory", "/mem", "/remember", "/forget", "/mcp", "/agents", "/doctor", "/continue", "/c", "/compact", "/pause", "/auto", "/ask",
+    "/title", "/reload", "/new", "/clearsession", "/clear", "/cd", "/quit", "/exit", "/q", "/theme", "/logs", "/config", "/keys", "/budget",
+    "/cleargoal", "/back", "/daemonrestart", "/panel", "/files", "/ssh", "/vault", "/kubeconfig", "/kubenodes", "/k8snodes", "/voice",
+];
+
+/// The commands of the TUI that the window does not have yet. The list is here
+/// to be emptied: a test holds every command to be in this one or the one above.
+pub(super) const NOT_YET: &[&str] = &[];
+
+// ---- what a sheet is made of ---------------------------------------------------
+
+fn sheet(id: &str, title: &str, blocks: Vec<Value>) -> Value {
+    json!({ "sheet": { "id": id, "title": title, "blocks": blocks } })
+}
+
+fn flash(text: impl Into<String>) -> Value {
+    json!({ "flash": text.into() })
+}
+
+/// A few numbers that matter most, side by side.
+fn figures(items: Vec<(&str, String)>) -> Value {
+    json!({ "type": "figures", "items": items.into_iter().map(|(label, value)| json!({ "label": label, "value": value })).collect::<Vec<_>>() })
+}
+
+/// Rows of a label, a bar `part` of the way across (0 to 1), and what it stands for.
+fn bars(title: &str, rows: Vec<(String, String, f64)>) -> Value {
+    json!({
+        "type": "bars",
+        "title": title,
+        "rows": rows.into_iter().map(|(label, value, part)| json!({ "label": label, "value": value, "part": part.clamp(0.0, 1.0) })).collect::<Vec<_>>(),
+    })
+}
+
+/// A table. The first column is text; the others are figures, set to the right.
+fn table(title: &str, columns: &[&str], rows: Vec<Vec<String>>) -> Value {
+    json!({ "type": "table", "title": title, "columns": columns, "rows": rows })
+}
+
+fn text(title: &str, body: impl Into<String>, mono: bool) -> Value {
+    json!({ "type": "text", "title": title, "text": body.into(), "mono": mono })
+}
+
+fn list(title: &str, items: Vec<Value>) -> Value {
+    json!({ "type": "list", "title": title, "items": items })
+}
+
+/// Themes to choose among, each shown in its own colours.
+fn swatches(title: &str, items: Vec<Value>) -> Value {
+    json!({ "type": "swatches", "title": title, "items": items })
+}
+
+fn part(of: i64, whole: i64) -> f64 {
+    if whole <= 0 { 0.0 } else { of as f64 / whole as f64 }
+}
+
+fn token_row(name: String, t: &Tokens) -> Vec<String> {
+    vec![name, t.calls.to_string(), fmt_tokens(t.input()), format!("{}%", t.cached_pct()), fmt_tokens(t.output)]
+}
+
+// ---- the sheets ------------------------------------------------------------------
+
+/// The models to choose from: every provider's, or one's. A click uses the model
+/// in the session; the buttons beside it keep it for new sessions or for subagents.
+async fn models(desk: &Desk, app: &AppHandle, only: Option<&str>, filter: &str) -> Result<Value> {
+    let found = desk.conn(app).await?.call(Command::Models).await?;
+    let providers: Vec<ProviderModels> = serde_json::from_value(found["providers"].clone())?;
+    let (default, subagent) = (found["default"].as_str().unwrap_or(""), found["subagent"].as_str().unwrap_or(""));
+    let in_use = match &desk.talk.lock().await.session {
+        Some(s) => s.model.clone(),
+        None => desk.pending_model.lock().await.clone().unwrap_or_else(|| default.to_string()),
+    };
+    let mut blocks = Vec::new();
+    for p in providers.iter().filter(|p| only.is_none_or(|o| o == p.name)) {
+        if !p.error.is_empty() {
+            blocks.push(text(&p.name, format!("Its models could not be listed: {}", p.error), false));
+            continue;
+        }
+        let items = p
+            .models
+            .iter()
+            .map(|m| {
+                let id = format!("{}/{m}", p.name);
+                let mut badges = Vec::new();
+                if id == default {
+                    badges.push("new sessions");
+                }
+                if id == subagent {
+                    badges.push("subagents");
+                }
+                json!({
+                    "title": m,
+                    "badge": badges.join(" · "),
+                    "on": id == in_use,
+                    "run": format!("/model {id}"),
+                    "actions": [
+                        { "label": "For new sessions", "run": format!("//default-model {id}") },
+                        { "label": "For subagents", "run": format!("//subagent-model {id}") },
+                    ],
+                })
+            })
+            .collect();
+        blocks.push(list(&p.name, items));
+    }
+    if blocks.is_empty() {
+        blocks.push(text("", "No provider is set up. `narsil setup` adds one.", false));
+    }
+    let mut made = sheet("models", "Models", blocks);
+    made["sheet"]["filter"] = json!(filter);
+    made["sheet"]["hint"] = json!("Click a model to use it in this session.");
+    Ok(made)
+}
+
+async fn providers(desk: &Desk, app: &AppHandle) -> Result<Value> {
+    let found = desk.conn(app).await?.call(Command::Models).await?;
+    let providers: Vec<ProviderModels> = serde_json::from_value(found["providers"].clone())?;
+    let items = providers
+        .iter()
+        .map(|p| {
+            json!({
+                "title": p.name,
+                "sub": if p.error.is_empty() { p.base_url.clone() } else { format!("{}\n{}", p.base_url, p.error) },
+                "badge": if p.error.is_empty() { format!("{} models", p.models.len()) } else { "unreachable".to_string() },
+                "bad": !p.error.is_empty(),
+                "run": format!("/provider {}", p.name),
+            })
+        })
+        .collect();
+    Ok(sheet("providers", "Providers", vec![list("", items), text("", "Providers are kept in config.toml; `narsil setup` adds one.", false)]))
+}
+
+/// What the session and its subagents have used.
+async fn usage(desk: &Desk) -> Result<Value> {
+    let Some(session) = desk.talk.lock().await.session.clone() else { return Ok(flash("no session open yet")) };
+    let cfg = Config::load(&desk.paths)?;
+    let root = desk.store.require_session(&session.root_id)?;
+    let r = crate::usage::report(&desk.store, &cfg, &root)?;
+    let t = &r.total;
+    let mut blocks = vec![figures(vec![
+        ("Sent", fmt_tokens(t.input())),
+        ("Read from cache", format!("{}%", t.cached_pct())),
+        ("Written", fmt_tokens(t.output)),
+        ("Calls", t.calls.to_string()),
+        ("Waiting on the model", fmt_ms(t.model_ms)),
+    ])];
+    let columns = ["", "Calls", "Sent", "Cached", "Written"];
+    if r.subagent_count > 0 {
+        let who = vec![token_row("This session".into(), &r.own), token_row(format!("{} subagents", r.subagent_count), &r.subagents)];
+        blocks.push(table("Who used it", &columns, who));
+    }
+    if !r.by_model.is_empty() {
+        blocks.push(table("By model", &columns, r.by_model.iter().map(|(m, t)| token_row(m.clone(), t)).collect()));
+    }
+    if !r.requests.is_empty() {
+        blocks.push(table("By request", &columns, r.requests.iter().rev().map(|q| token_row(first_line(&q.title, 70), &q.tokens)).collect()));
+    }
+    if r.context > 0 {
+        let rows = r.parts.iter().map(|(name, n)| (name.to_string(), fmt_tokens(*n), part(*n, r.context))).collect();
+        blocks.push(bars(&format!("What a call carries now: {}", fmt_tokens(r.context)), rows));
+    }
+    if !r.tool_results.is_empty() {
+        let top = r.tool_results.iter().map(|(_, n)| *n).max().unwrap_or(0);
+        let rows = r.tool_results.iter().map(|(name, n)| (name.clone(), fmt_tokens(*n), part(*n, top))).collect();
+        blocks.push(bars("Tool results taking the most room", rows));
+    }
+    if t.estimated {
+        blocks.push(text("", "Some of this is narsil's own estimate: a backend reported no counts.", false));
+    }
+    Ok(sheet("usage", "Tokens this session has used", blocks))
+}
+
+/// Where the time and the tokens of the session went.
+async fn stats(desk: &Desk) -> Result<Value> {
+    let Some(session) = desk.talk.lock().await.session.clone() else { return Ok(flash("no session open yet")) };
+    let spans = desk.store.spans_for_root(&session.root_id)?;
+    let title = "Time and tokens in this session";
+    if spans.is_empty() {
+        return Ok(sheet("stats", title, vec![text("", "Nothing is recorded for this session yet. Steps are recorded from the first message on.", false)]));
+    }
+    let now = crate::telemetry::now_ms();
+    let of = |kind: &str| spans.iter().filter(|s| s.kind == kind).collect::<Vec<_>>();
+    let (models, tools) = (of("model_call"), of("tool_call"));
+    let took = |these: &[&crate::store::SpanRow]| these.iter().map(|s| s.dur_ms.unwrap_or_else(|| (now - s.start_ms).max(0))).sum::<i64>();
+    let sum = |key: &str| models.iter().map(|s| s.num(key)).sum::<i64>();
+    let mut blocks = vec![figures(vec![
+        ("Model calls", models.len().to_string()),
+        ("Tool calls", tools.len().to_string()),
+        ("Sent", fmt_tokens(sum("input_tokens"))),
+        ("Written", fmt_tokens(sum("output_tokens"))),
+        ("Failed", spans.iter().filter(|s| !s.ok && s.dur_ms.is_some()).count().to_string()),
+    ])];
+    // Tool calls that run subagents hold their subagents' model calls, so the two are
+    // shown against the larger and not added up.
+    let (model_ms, tool_ms) = (took(&models), took(&tools));
+    let most = model_ms.max(tool_ms);
+    blocks.push(bars("Time in calls", vec![("The model".into(), fmt_ms(model_ms), part(model_ms, most)), ("Tools".into(), fmt_ms(tool_ms), part(tool_ms, most))]));
+    blocks.push(text("", crate::telemetry::stats_window(&spans, now).join("\n"), true));
+    Ok(sheet("stats", title, blocks))
+}
+
+async fn trace(desk: &Desk) -> Result<Value> {
+    let Some(session) = desk.talk.lock().await.session.clone() else { return Ok(flash("no session open yet")) };
+    let spans = desk.store.spans_for_root(&session.root_id)?;
+    if spans.is_empty() {
+        return Ok(sheet("trace", "What this session did", vec![text("", "Nothing is recorded for this session yet.", false)]));
+    }
+    let now = crate::telemetry::now_ms();
+    let notes = crate::telemetry::Notes::load(&desk.store, &spans);
+    let mut lines = crate::telemetry::tree(&spans, &notes, now, 110);
+    lines.push(String::new());
+    lines.extend(crate::telemetry::summary(&spans, now));
+    Ok(sheet("trace", "What this session did", vec![text("", lines.join("\n"), true)]))
+}
+
+fn packs(desk: &Desk, said: Option<String>) -> Value {
+    let items: Vec<Value> = crate::pack::scan(&desk.paths)
+        .into_iter()
+        .map(|l| {
+            let mut about = Vec::new();
+            match &l.pack {
+                Ok(p) => {
+                    if !p.description.is_empty() {
+                        about.push(p.description.clone());
+                    }
+                    about.extend(p.commands.iter().map(|c| format!("{} {}", c.name, c.args).trim_end().to_string()));
+                }
+                Err(e) => about.push(format!("It could not be read: {e}")),
+            }
+            about.push(l.entry.source.clone());
+            let switch = if l.entry.enabled { ("Switch off", "off") } else { ("Switch on", "on") };
+            json!({
+                "title": l.name,
+                "sub": about.join("\n"),
+                "badge": if l.entry.enabled { "on" } else { "off" },
+                "on": l.entry.enabled,
+                "bad": l.pack.is_err(),
+                "actions": [{ "label": switch.0, "run": format!("//pack {} {}", switch.1, l.name) }],
+            })
+        })
+        .collect();
+    let mut blocks = Vec::new();
+    if let Some(said) = said.filter(|s| !s.trim().is_empty()) {
+        blocks.push(text("", said, false));
+    }
+    if items.is_empty() {
+        blocks.push(text("", "No packs yet. `narsil pack add <git url or directory>` adds one.", false));
+    } else {
+        blocks.push(list("", items));
+        blocks.push(text("", "Adding, updating and removing a pack is `narsil pack` in a terminal for now.", false));
+    }
+    sheet("packs", "Packs", blocks)
+}
+
+/// What a pack command has to say, kept to be shown when it is done.
+#[derive(Default)]
+struct Said(std::sync::Mutex<Vec<String>>);
+
+impl crate::pack::Ui for Said {
+    fn say(&self, text: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string());
+    }
+    fn alert(&self, text: &str) {
+        self.say(text);
+    }
+    fn confirm(&self, _question: &str) -> Result<bool> {
+        // Switching a pack on or off asks nothing. What would ask (adding one, with a
+        // build to run) is not done from here.
+        Ok(false)
+    }
+    fn terminal(&self) -> bool {
+        false
+    }
+}
+
+async fn pack_switch(desk: &Desk, app: &AppHandle, name: &str, on: bool) -> Result<Value> {
+    let (paths, name) = (desk.paths.clone(), name.to_string());
+    // The pack code is not written to be moved between threads: it gets one of its own.
+    let said = tokio::task::spawn_blocking(move || {
+        let said = Said::default();
+        let done = tokio::runtime::Handle::current().block_on(crate::pack::enable(&paths, &name, on, &said));
+        let mut lines = said.0.into_inner().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = done {
+            lines.push(format!("{e:#}"));
+        }
+        lines.join("\n")
+    })
+    .await?;
+    // The daemon reads the packs when it reads its configuration.
+    let _ = desk.conn(app).await?.call(Command::Reload).await;
+    Ok(packs(desk, Some(said)))
+}
+
+fn sessions(desk: &Desk) -> Result<Value> {
+    let items = desk
+        .store
+        .list_sessions(false, 200)?
+        .iter()
+        .map(|s| {
+            let row = session_row(s);
+            json!({ "title": row["title"], "sub": row["place"], "badge": row["age"], "run": format!("//open {}", s.id) })
+        })
+        .collect();
+    Ok(sheet("sessions", "Sessions", vec![list("", items)]))
+}
+
+fn goals(desk: &Desk) -> Result<Value> {
+    let found = desk.store.goal_list(true)?;
+    if found.is_empty() {
+        return Ok(json!({ "flash": "no goals yet: say what to achieve", "insert": "/goal " }));
+    }
+    let items = found
+        .iter()
+        .map(|g| {
+            let mut actions = Vec::new();
+            match g.status.as_str() {
+                "active" => actions.push(json!({ "label": "Pause", "run": format!("//goal pause {}", g.id) })),
+                "paused" | "blocked" | "limited" => actions.push(json!({ "label": "Resume", "run": format!("//goal resume {}", g.id) })),
+                _ => {}
+            }
+            if !matches!(g.status.as_str(), "completed" | "cancelled") {
+                actions.push(json!({ "label": "Cancel", "run": format!("//goal cancel {}", g.id), "danger": true }));
+            }
+            let mut sub = format!("{} turns · {}", g.iterations, fmt_age(g.updated_at));
+            if !g.note.trim().is_empty() {
+                sub.push_str(&format!("\n{}", first_line(&g.note, 200)));
+            }
+            json!({
+                "title": first_line(&g.objective, 120),
+                "sub": sub,
+                "badge": g.status,
+                "on": g.status == "active",
+                "run": g.session_id.as_ref().map(|id| format!("//open {id}")),
+                "actions": actions,
+            })
+        })
+        .collect();
+    Ok(sheet("goals", "Goals", vec![list("", items)]))
+}
+
+async fn memory(desk: &Desk, query: &str) -> Result<Value> {
+    let cfg = Config::load(&desk.paths)?;
+    let scopes = match &desk.talk.lock().await.session {
+        Some(s) => crate::context::scopes_for(s),
+        None => vec!["global".to_string(), crate::context::project_scope(&desk.open.cwd)],
+    };
+    let state = crate::memory::refresh(&desk.store, &cfg, &desk.paths);
+    let found = if query.is_empty() { desk.store.memory_list(&scopes, 200) } else { desk.store.memory_search(query, &scopes, 30) }?;
+    let root = crate::memory::root(&cfg, &desk.paths);
+    let mut about = vec![format!("Notes in {} (edit them with any editor).", root.dir.display())];
+    if !state.available {
+        about.push(format!("Not reachable right now: showing the index's copy. {}", state.why));
+    }
+    about.extend(state.problems.iter().map(|p| format!("! {p}")));
+    let mut blocks = vec![text("", about.join("\n"), false)];
+    if found.is_empty() {
+        blocks.push(text("", "Nothing here yet. /remember <text> saves a global memory; the agent saves its own as it learns.", false));
+    } else {
+        let items = found
+            .iter()
+            .map(|m| {
+                json!({
+                    "title": m.title,
+                    "sub": m.body.trim(),
+                    "badge": format!("{} · {}", m.scope.split(':').next().unwrap_or(""), m.kind),
+                    "actions": [{ "label": "Forget", "run": format!("/forget {}", m.id), "danger": true }],
+                })
+            })
+            .collect();
+        blocks.push(list("", items));
+    }
+    let mut made = sheet("memory", "Memory", blocks);
+    made["sheet"]["filter"] = json!("");
+    Ok(made)
+}
+
+async fn mcp(desk: &Desk, app: &AppHandle, did: Option<(&str, &str)>) -> Result<Value> {
+    let conn = desk.conn(app).await?;
+    let servers = match did {
+        Some((action, name)) => conn.call(Command::McpAction { name: name.to_string(), action: action.to_string() }).await?,
+        None => conn.call(Command::McpServers).await?,
+    };
+    let servers = servers.as_array().cloned().unwrap_or_default();
+    if servers.is_empty() {
+        return Ok(sheet("mcp", "MCP servers", vec![text("", "No MCP servers yet. `narsil mcp add` adds one, and so does a pack.", false)]));
+    }
+    let items = servers
+        .iter()
+        .map(|s| {
+            let name = s["name"].as_str().unwrap_or("");
+            let enabled = s["enabled"] == true;
+            // The state is said as the daemon says it: a word, or a word with its reason.
+            let state = match &s["state"] {
+                Value::String(word) => word.clone(),
+                Value::Object(o) => o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect::<Vec<_>>().join(", "),
+                other => other.to_string(),
+            };
+            let mut actions = vec![
+                json!({ "label": if enabled { "Disable" } else { "Enable" }, "run": format!("//mcp {} {name}", if enabled { "disable" } else { "enable" }) }),
+                json!({ "label": "Refresh", "run": format!("//mcp refresh {name}") }),
+            ];
+            if s["oauth"] == true {
+                let signed_in = s["signed_in"].is_string();
+                actions.push(json!({ "label": if signed_in { "Sign out" } else { "Sign in" }, "run": format!("//mcp {} {name}", if signed_in { "logout" } else { "login" }) }));
+            }
+            json!({
+                "title": name,
+                "sub": format!("{}\n{state}", s["target"].as_str().unwrap_or("")),
+                "badge": format!("{} tools", s["tools"].as_u64().unwrap_or(0)),
+                "on": enabled,
+                "actions": actions,
+            })
+        })
+        .collect();
+    Ok(sheet("mcp", "MCP servers", vec![list("", items)]))
+}
+
+async fn agents(desk: &Desk, app: &AppHandle) -> Result<Value> {
+    let Some(session) = desk.talk.lock().await.session.clone() else { return Ok(flash("no session open yet")) };
+    let got = desk.conn(app).await?.call(Command::SessionGet { id: session.id.clone() }).await?;
+    let agents: Vec<crate::store::AgentInfo> = serde_json::from_value(got["agents"].clone()).unwrap_or_default();
+    if agents.is_empty() {
+        return Ok(flash("no subagents in this session; the agent spawns them for independent pieces of work"));
+    }
+    let items = agents
+        .iter()
+        .map(|a| {
+            json!({
+                "title": a.name,
+                "sub": if a.activity.is_empty() { first_line(&a.task, 200) } else { format!("{}\n{}", first_line(&a.task, 200), a.activity) },
+                "badge": a.state,
+                "on": a.state == "running",
+                "bad": a.state == "failed",
+                "run": format!("//open {}", a.id),
+            })
+        })
+        .collect();
+    Ok(sheet("agents", "Subagents", vec![list("", items)]))
+}
+
+async fn doctor(desk: &Desk) -> Result<Value> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let looking = tokio::spawn(crate::doctor::run(desk.paths.clone(), tx));
+    let mut checks = Vec::new();
+    while let Some(check) = rx.recv().await {
+        checks.push(check);
+    }
+    let _ = looking.await;
+    let items = checks
+        .iter()
+        .map(|c| {
+            let level = format!("{:?}", c.level).to_lowercase();
+            let mut sub = c.text.clone();
+            for more in &c.more {
+                sub.push('\n');
+                sub.push_str(more);
+            }
+            json!({ "title": c.name, "sub": sub, "badge": level, "on": level == "good", "bad": !matches!(level.as_str(), "good" | "note") })
+        })
+        .collect();
+    Ok(sheet("doctor", "How narsil is set up", vec![text("", crate::doctor::verdict(&checks), false), list("", items)]))
+}
+
+fn help() -> Value {
+    let items = complete::commands()
+        .iter()
+        .map(|c| {
+            let here = !NOT_YET.contains(&c.name);
+            json!({
+                "title": format!("{} {}", c.name, c.args).trim_end(),
+                "sub": c.does,
+                "badge": if here { "" } else { "TUI only, for now" },
+                "insert": if here { Some(format!("{} ", c.name)) } else { None },
+            })
+        })
+        .collect();
+    let mut made = sheet("help", "Commands", vec![list("", items)]);
+    made["sheet"]["filter"] = json!("");
+    made["sheet"]["hint"] = json!("Type a command where you type a message. Enter sends; shift+Enter starts a new line; Esc stops the agent.");
+    made
+}
+
+// ---- the commands ------------------------------------------------------------------
+
+/// The session in the window as it now stands in the database, sent to the window
+/// with whatever else changed.
+async fn refreshed(desk: &Desk, talk: &mut Talk) -> Value {
+    let id = talk.session.as_ref().map(|s| s.id.clone());
+    if let Some(now) = id.and_then(|id| desk.store.get_session(&id).ok().flatten()) {
+        talk.session = Some(now);
+    }
+    talk.patch(false)
+}
+
+/// The themes, the one in force marked. Pointing at one shows it; a click keeps it.
+fn themes(desk: &Desk) -> Value {
+    let kept = native::theme_kept(&desk.paths);
+    let items = native::themes()
+        .into_iter()
+        .map(|t| {
+            let name = t["name"].as_str().unwrap_or("").to_string();
+            json!({ "title": name, "sub": t["about"], "colors": t["colors"], "on": name == kept, "theme": name, "run": format!("/theme {name}") })
+        })
+        .collect();
+    let mut made = sheet("themes", "Themes", vec![swatches("", items)]);
+    made["sheet"]["hint"] = json!("Point at a theme to try it on; click to keep it. The TUI wears the same one.");
+    made
+}
+
+/// The daemon's log: this session's lines if one is open, and only the warnings or the errors if asked.
+async fn logs(desk: &Desk, arg: &str) -> Result<Value> {
+    let (levels, what): (&[&str], &str) = match arg.trim() {
+        "errors" | "error" | "e" => (&["ERROR"], "errors"),
+        "warnings" | "warn" | "w" => (&["ERROR", " WARN"], "warnings and errors"),
+        _ => (&[], "everything"),
+    };
+    let session = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone());
+    let whole = std::fs::read_to_string(desk.paths.log_file()).unwrap_or_default();
+    let mark = session.as_ref().map(|id| format!("[{id}"));
+    let lines: Vec<&str> = whole
+        .lines()
+        .filter(|l| mark.as_ref().is_none_or(|m| l.contains(m.as_str())))
+        .filter(|l| levels.is_empty() || levels.iter().any(|lv| l.contains(lv)))
+        .collect();
+    let shown = lines[lines.len().saturating_sub(400)..].join("\n");
+    let title = match &session {
+        Some(id) => format!("Log of session {id}: {what}"),
+        None => format!("The daemon's log: {what}"),
+    };
+    let body = if shown.is_empty() { "Nothing has been logged.".to_string() } else { shown };
+    let mut made = sheet("logs", &title, vec![text("", body, true)]);
+    made["sheet"]["end"] = json!(true);
+    made["sheet"]["hint"] = json!(format!("{} · /logs errors and /logs warnings narrow it", desk.paths.log_file().display()));
+    Ok(made)
+}
+
+/// The configuration as it is on disk, and a way to the file.
+/// Every setting of config.toml, each changed where it stands.
+fn config(desk: &Desk) -> Result<Value> {
+    let cfg = Config::load(&desk.paths)?;
+    let file = desk.paths.config_file();
+    let items = crate::tui::settings::listing(&cfg)
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name, "path": s.path, "help": s.help.join(" "), "kind": s.kind, "value": s.value,
+                "default": s.default, "changed": s.default.as_ref().is_some_and(|d| *d != s.value), "at_start": s.at_start,
+            })
+        })
+        .collect::<Vec<_>>();
+    let ways = list("", vec![json!({ "title": "Open config.toml in your editor", "sub": file.display().to_string(), "run": "//open-config" })]);
+    let mut made = sheet("config", "Settings", vec![json!({ "type": "settings", "items": items }), ways]);
+    made["sheet"]["filter"] = json!("");
+    made["sheet"]["hint"] = json!("A change is kept in config.toml as it is made, and the daemon reads it at once. A dot marks what is not as narsil comes.");
+    Ok(made)
+}
+
+/// Keep one setting: `{path, text}` makes it what was typed, `{path}` alone puts it back
+/// to its default. The file is changed as it stands now, so what was changed elsewhere stays.
+async fn config_keep(desk: &Desk, app: &AppHandle, arg: &str) -> Result<Value> {
+    let asked: Value = serde_json::from_str(arg)?;
+    let path: Vec<String> = serde_json::from_value(asked["path"].clone())?;
+    let cfg = Config::load(&desk.paths)?;
+    let cfg = crate::tui::settings::changed(&cfg, &path, asked["text"].as_str()).map_err(|why| anyhow!("not kept: {why}"))?;
+    cfg.save(&desk.paths)?;
+    crate::obsidian::set_wait(cfg.obsidian.timeout_secs);
+    let kept = crate::tui::settings::listing(&cfg).into_iter().find(|s| s.path == path);
+    let name = kept.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+    let mut out = json!({
+        "setting": kept.map(|s| json!({ "value": s.value, "changed": s.default.as_ref().is_some_and(|d| *d != s.value) })),
+        "flash": format!("{name} kept"),
+    });
+    if path == ["tui", "theme"] {
+        out["theme"] = json!(native::theme_kept(&desk.paths));
+    }
+    if let Err(e) = desk.conn(app).await?.call(Command::Reload).await {
+        out["flash"] = json!(format!("{name} is kept in config.toml, but the daemon has not read it (/reload asks again): {e:#}"));
+    }
+    Ok(out)
+}
+
+/// The keys the window answers to.
+fn keys() -> Value {
+    let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+    let key = |keys: String, does: &str| json!({ "title": does, "badge": keys });
+    let items = vec![
+        key("Enter".into(), "Send what is typed"),
+        key("Shift+Enter".into(), "A new line in the message"),
+        key("Esc".into(), "Stop the run, or close what is open"),
+        key(format!("{cmd}K  or  /"), "The super bar: every command, session and theme"),
+        key(format!("{cmd}N"), "A new session"),
+        key(format!("{cmd}T  {cmd}W"), "A new tab, and close the tab in front (its session stays)"),
+        key(format!("Ctrl+Tab  {cmd}1…9"), "From tab to tab; Ctrl+click a session to open it in a tab of its own"),
+        key("Alt+←".into(), "In a sheet opened from another: back to that one"),
+        key(format!("{cmd}."), "Show or hide the side panel: goal, work and subagents"),
+        key("!".into(), "At the start of a message: run it as a shell command, where the session is"),
+        key(format!("{cmd}V"), "Paste: a long paste or terminal output becomes a chip, an image too"),
+        key(format!("{cmd}Shift+C"), "Copy the last reply as it was written"),
+        key(format!("{cmd}+  {cmd}-  {cmd}0"), "Larger, smaller, as designed"),
+        key("↑ ↓  ← →".into(), "In the super bar: through the commands, and from section to section"),
+        key("Tab".into(), "In the super bar: take the command and go on typing"),
+    ];
+    sheet("keys", "Keys", vec![list("", items)])
+}
+
+/// How long a goal may go on, as the TUI offers it.
+const BUDGETS: [(&str, &str); 7] = [
+    ("30 minutes", "limit 30m"),
+    ("1 hour", "limit 1h"),
+    ("3 hours", "limit 3h"),
+    ("3 more turns", "limit 3t"),
+    ("10 more turns", "limit 10t"),
+    ("until I stop it", "limit none"),
+    ("pause it now", "pause"),
+];
+
+/// The goal this session is working on, while it is one that can still be worked on.
+async fn goal_here(desk: &Desk) -> Result<Option<crate::store::Goal>> {
+    let Some(id) = desk.talk.lock().await.session.as_ref().and_then(|s| s.goal_id.clone()) else { return Ok(None) };
+    Ok(desk.store.goal_get(&id)?.filter(|g| !matches!(g.status.as_str(), "completed" | "cancelled")))
+}
+
+/// The sections of the super bar, as the TUI's has them: what each holds, by name.
+pub(super) fn sections() -> Vec<Value> {
+    quick::sections().iter().map(|s| json!({ "name": s.name, "commands": s.commands })).collect()
+}
+
+/// What the super bar says beside its commands just now (`state`), which of them do
+/// not apply and why (`off`); or, asked for a command's `choices`, what it can be given.
+pub(super) async fn bar(desk: &Desk, app: &AppHandle, choices: Option<&str>) -> Result<Value> {
+    let session = desk.talk.lock().await.session.clone();
+    let running = desk.talk.lock().await.run_state == "running";
+    if let Some(cmd) = choices {
+        let in_use = match &session {
+            Some(s) => s.model.clone(),
+            None => desk.pending_model.lock().await.clone().unwrap_or_else(|| Config::load(&desk.paths).map(|c| c.model.default).unwrap_or_default()),
+        };
+        return Ok(match cmd {
+            "/theme" => json!({ "items": native::themes().iter().map(|t| json!({ "name": t["name"], "about": t["about"] })).collect::<Vec<_>>(), "current": native::theme_kept(&desk.paths) }),
+            "/logs" => json!({ "items": [{ "name": "errors", "about": "only what went wrong" }, { "name": "warnings", "about": "warnings and errors" }], "current": null }),
+            "/provider" => {
+                let cfg = Config::load(&desk.paths)?;
+                json!({ "items": cfg.providers.keys().map(|p| json!({ "name": p, "about": "" })).collect::<Vec<_>>(), "current": in_use.split('/').next() })
+            }
+            "/model" => {
+                let found = desk.conn(app).await?.call(Command::Models).await?;
+                let providers: Vec<ProviderModels> = serde_json::from_value(found["providers"].clone())?;
+                let items: Vec<Value> = providers.iter().flat_map(|p| p.models.iter().map(move |m| json!({ "name": format!("{}/{m}", p.name), "about": "" }))).collect();
+                json!({ "items": items, "current": in_use })
+            }
+            _ => json!({ "items": [], "current": null }),
+        });
+    }
+    let mut off: Vec<(&str, &str)> = Vec::new();
+    let mut state: Vec<(&str, String)> = vec![("/theme", format!("now {}", native::theme_kept(&desk.paths)))];
+    match &session {
+        None => off.extend(["/continue", "/compact", "/title", "/pause", "/trace", "/usage", "/stats", "/agents", "/budget", "/back"].map(|name| (name, "no session yet"))),
+        Some(s) => {
+            if running {
+                off.push(("/continue", "already working"));
+                off.push(("/compact", "it is working"));
+                off.push(("/cleargoal", "it is working"));
+            } else {
+                off.push(("/pause", "nothing is running"));
+            }
+            if s.parent_id.is_none() {
+                off.push(("/back", "not a subagent's session"));
+            }
+            if s.goal_id.is_none() {
+                off.push(("/budget", "no goal at work here"));
+            }
+            state.push(("/model", format!("now {}", s.model)));
+            state.push((if s.perm_mode == "auto" { "/auto" } else { "/ask" }, "on now".to_string()));
+            state.push(("/cd", format!("now in {}", session_row(s)["place"].as_str().unwrap_or(""))));
+            if !s.title.trim().is_empty() {
+                state.push(("/title", format!("now {}", first_line(&s.title, 40))));
+            }
+        }
+    }
+    let pairs = |v: Vec<(&str, String)>| v.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>();
+    Ok(json!({ "off": pairs(off.into_iter().map(|(k, v)| (k, v.to_string())).collect()), "state": pairs(state) }))
+}
+
+/// A directory of this machine: its folders, then its files. A folder opens; a file is shown.
+async fn files(desk: &Desk, arg: &str) -> Result<Value> {
+    let here = desk.here().await;
+    if crate::remote::is_remote(&here) && arg.is_empty() {
+        return Ok(flash("this session works on another machine: ask the agent to read its files, or ! ls"));
+    }
+    let dir = if arg.is_empty() { std::path::PathBuf::from(&here) } else { crate::util::expand_tilde(arg) };
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let mut found: Vec<(bool, String)> = std::fs::read_dir(&dir)
+        .map_err(|e| anyhow!("{} could not be read: {e}", dir.display()))?
+        .flatten()
+        .map(|e| (e.path().is_dir(), e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let more = found.len().saturating_sub(800);
+    let mut items = Vec::new();
+    if let Some(up) = dir.parent() {
+        items.push(json!({ "title": "..", "badge": "up", "run": format!("//files {}", up.display()) }));
+    }
+    for (is_dir, name) in found.into_iter().take(800) {
+        let path = dir.join(&name);
+        let shown = crate::attach::show(&path);
+        items.push(if is_dir {
+            json!({ "title": format!("{name}/"), "run": format!("//files {}", path.display()), "actions": [{ "label": "Name it in the message", "add": format!("{shown}/ ") }] })
+        } else {
+            json!({ "title": name, "run": format!("//file {}", path.display()), "actions": [{ "label": "Name it in the message", "add": format!("{shown} ") }] })
+        });
+    }
+    if more > 0 {
+        items.push(json!({ "title": format!("… and {more} more"), "sub": "narrow it with ! ls or ask the agent" }));
+    }
+    let mut made = sheet("files", &crate::attach::show(&dir), vec![list("", items)]);
+    made["sheet"]["filter"] = json!("");
+    made["sheet"]["hint"] = json!("A folder opens, a file is shown. The buttons put a path in the message for the agent.");
+    Ok(made)
+}
+
+/// The most of a file the window shows.
+const FILE_SHOWN: u64 = 400 * 1024;
+
+/// A file, as text or as the picture it is.
+fn file(arg: &str) -> Result<Value> {
+    let path = std::path::PathBuf::from(arg);
+    let shown = crate::attach::show(&path);
+    let size = std::fs::metadata(&path).map_err(|e| anyhow!("{shown} could not be read: {e}"))?.len();
+    let ways = list(
+        "",
+        vec![
+            json!({ "title": "Name it in the message", "sub": shown, "add": format!("{shown} ") }),
+            json!({ "title": "Open it in your editor", "run": format!("//open-file {}", path.display()) }),
+            json!({ "title": "Back to its folder", "run": format!("//files {}", path.parent().map(|p| p.display().to_string()).unwrap_or_default()) }),
+        ],
+    );
+    let body = if crate::attach::is_image(&path) && size <= crate::attach::MAX_IMAGE_BYTES {
+        json!({ "type": "image", "url": native::thumb(arg)?["url"] })
+    } else if size > FILE_SHOWN {
+        text("", format!("{} is too large to show here ({} KB). Open it in your editor, or ask the agent about it.", shown, size / 1024), false)
+    } else {
+        let bytes = std::fs::read(&path).map_err(|e| anyhow!("{shown} could not be read: {e}"))?;
+        match String::from_utf8(bytes) {
+            Ok(said) if !said.contains('\0') => text("", crate::secrets::kept(&said), true),
+            _ => text("", "This is not a file of text.", false),
+        }
+    };
+    let mut made = sheet("file", &shown, vec![ways, body]);
+    made["sheet"]["hint"] = json!(format!("{} bytes", size));
+    Ok(made)
+}
+
+/// The machines a session can work on, and the way back to this one.
+async fn ssh_hosts(desk: &Desk, app: &AppHandle) -> Result<Value> {
+    let found = desk.conn(app).await?.call(Command::SshHosts).await?;
+    let hosts: Vec<Value> = serde_json::from_value(found).unwrap_or_default();
+    let here = desk.here().await;
+    let on = crate::remote::split(&here).map(|(host, _)| host.to_string());
+    let mut items = Vec::new();
+    if on.is_some() {
+        items.push(json!({ "title": "This machine", "sub": "bring the session back here", "run": "/ssh off" }));
+    }
+    for h in &hosts {
+        let name = h["name"].as_str().unwrap_or("");
+        let dir = h["dir"].as_str().unwrap_or("");
+        items.push(json!({
+            "title": name,
+            "sub": if dir.is_empty() { h["target"].as_str().unwrap_or("").to_string() } else { format!("{} · starts in {dir}", h["target"].as_str().unwrap_or("")) },
+            "badge": if h["configured"] == true { "config.toml" } else { "~/.ssh/config" },
+            "on": on.as_deref() == Some(name),
+            "run": format!("/ssh {name}"),
+        }));
+    }
+    if hosts.is_empty() {
+        items.push(json!({ "title": "No hosts yet", "sub": "narsil ssh add <name> <user@host>, or a Host in ~/.ssh/config" }));
+    }
+    let mut made = sheet("ssh", "Machines to work on", vec![list("", items)]);
+    made["sheet"]["filter"] = json!("");
+    made["sheet"]["hint"] = json!("Click a machine to move this session to it. Nothing of narsil's is installed there.");
+    Ok(made)
+}
+
+/// Put the session in another place: `host:/dir` as the daemon found it, or a directory
+/// of this machine. With no session yet, the next one starts there.
+async fn enter_place(desk: &Desk, app: &AppHandle, place: &str) -> Result<Option<Value>> {
+    let open = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone());
+    match open {
+        Some(id) => {
+            desk.conn(app).await?.call(Command::SetPlace { session: id.clone(), place: place.to_string() }).await?;
+            Ok(Some(desk.show(app, &id).await?))
+        }
+        None => {
+            *desk.place.lock().await = Some(place.to_string());
+            Ok(None)
+        }
+    }
+}
+
+async fn ssh(desk: &Desk, app: &AppHandle, arg: &str) -> Result<Value> {
+    let here = desk.here().await;
+    let running = desk.talk.lock().await.run_state == "running";
+    match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] => ssh_hosts(desk, app).await,
+        ["off" | "local" | "home"] if !crate::remote::is_remote(&here) => Ok(flash("this session already works on this machine")),
+        [_, ..] if running => Ok(flash("it is working: move it to another machine between turns")),
+        ["off" | "local" | "home"] => {
+            let home = desk.open.cwd.clone();
+            let talk = enter_place(desk, app, &home).await?;
+            Ok(json!({ "talk": talk, "flash": format!("back on this machine, in {home}"), "close": true, "sessions": true }))
+        }
+        [host, rest @ ..] if rest.len() <= 1 => {
+            let dir = rest.first().copied().unwrap_or("");
+            let cmd = Command::SshOpen { host: host.to_string(), dir: dir.to_string(), auth_sock: std::env::var("SSH_AUTH_SOCK").unwrap_or_default() };
+            let found = desk.conn(app).await?.call(cmd).await?;
+            let place = found["place"].as_str().unwrap_or_default().to_string();
+            let talk = enter_place(desk, app, &place).await?;
+            let which = if talk.is_some() { "this session now works" } else { "the next session will work" };
+            Ok(json!({ "talk": talk, "flash": format!("{} {which} on {host}, in {}", crate::remote::MARK, crate::remote::dir_of(&place)), "close": true, "sessions": true }))
+        }
+        _ => Ok(flash("/ssh <host> [directory] works on a host, /ssh off comes back, /ssh alone lists them")),
+    }
+}
+
+/// The notes of the Obsidian vault narsil keeps its memory in.
+async fn vault(desk: &Desk, filter: &str) -> Result<Value> {
+    let cfg = Config::load(&desk.paths)?;
+    let set = cfg.obsidian.vault.trim().to_string();
+    if set.is_empty() {
+        return Ok(flash("no vault is set: `narsil setup` connects one, or [obsidian] vault in config.toml"));
+    }
+    let root = crate::util::expand_tilde(&set);
+    let (folder, exclude) = (cfg.obsidian.folder.clone(), cfg.obsidian.exclude.clone());
+    let at = root.clone();
+    // A vault on a drive that does not answer is waited for off the thread that draws.
+    let notes = tauri::async_runtime::spawn_blocking(move || crate::obsidian::Vault::present(&at).then(|| crate::obsidian::Vault::at(at, &folder, &exclude).notes())).await?;
+    let Some(notes) = notes else { return Ok(flash(format!("the vault at {set} is out of reach"))) };
+    let items = notes
+        .iter()
+        .map(|rel| json!({ "title": rel.display().to_string(), "run": format!("//file {}", root.join(rel).display()) }))
+        .collect::<Vec<_>>();
+    let count = items.len();
+    let mut made = sheet("vault", "The vault", vec![if items.is_empty() { text("", "There are no notes in it yet.", false) } else { list("", items) }]);
+    made["sheet"]["filter"] = json!(filter);
+    made["sheet"]["hint"] = json!(format!("{set} · {count} notes"));
+    Ok(made)
+}
+
+/// The kubeconfig contexts there are, the one the cluster is read through marked.
+#[cfg(feature = "k8s")]
+fn kube_contexts() -> Value {
+    let now = crate::k8s::label(crate::k8s::chosen().as_ref());
+    let mut items = vec![json!({ "title": crate::k8s::AUTO, "sub": "whatever context the kubeconfig itself is on, as kubectl does", "on": now == crate::k8s::AUTO, "run": format!("/kubeconfig {}", crate::k8s::AUTO) })];
+    for c in crate::k8s::listing() {
+        items.push(json!({ "title": c.label, "sub": format!("{} · {}", c.server, c.file), "on": c.label == now, "run": format!("/kubeconfig {}", c.label) }));
+    }
+    let mut made = sheet("kubeconfig", "kubeconfig: the context the cluster is read through", vec![list("", items)]);
+    made["sheet"]["filter"] = json!("");
+    made
+}
+
+#[cfg(feature = "k8s")]
+fn kube_keep(desk: &Desk, written: &str) -> Result<Value> {
+    let choice = match crate::k8s::resolve(written) {
+        Ok(choice) => choice,
+        Err(why) => return Ok(flash(why)),
+    };
+    let label = crate::k8s::label(choice.as_ref());
+    let kept = if choice.is_some() { label.clone() } else { String::new() };
+    crate::k8s::choose(choice);
+    let mut cfg = Config::load(&desk.paths)?;
+    cfg.tui.kube_context = kept;
+    cfg.save(&desk.paths)?;
+    Ok(json!({ "flash": format!("kubeconfig: {label}"), "close": true }))
+}
+
+/// The cluster as it was last read, read again when asked for afresh.
+#[cfg(feature = "k8s")]
+async fn cluster(desk: &Desk, afresh: bool) -> std::result::Result<crate::tui::k8sview::Cluster, String> {
+    let mut held = desk.cluster.lock().await;
+    if afresh || held.is_none() {
+        *held = Some(crate::k8s::cluster().await.map_err(|e| format!("the cluster could not be read: {e}"))?);
+    }
+    Ok(held.clone().expect("it was just read"))
+}
+
+/// The cluster's nodes, as the context in force sees them.
+#[cfg(feature = "k8s")]
+async fn kube_nodes(desk: &Desk) -> Result<Value> {
+    match cluster(desk, true).await {
+        Ok(c) => Ok(kube_nodes_shown(&c)),
+        Err(why) => Ok(flash(why)),
+    }
+}
+
+#[cfg(feature = "k8s")]
+fn pod_row(p: &crate::tui::k8sview::Pod) -> Value {
+    use crate::tui::k8sview::{fmt_age, fmt_cores, fmt_mem};
+    let status = match p.status.as_str() {
+        "Running" | "Completed" | "Succeeded" => "ok",
+        "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" => "busy",
+        _ => "bad",
+    };
+    json!({
+        "cells": [p.name, p.namespace, p.status, format!("{}/{}", p.ready.0, p.ready.1), p.restarts.to_string(), fmt_cores(p.cpu_asked), fmt_mem(p.memory_asked), p.age.map(fmt_age).unwrap_or_default()],
+        "status": status,
+        "run": format!("//kubepod {}", json!({ "namespace": p.namespace, "pod": p.name })),
+    })
+}
+
+#[cfg(feature = "k8s")]
+const POD_COLUMNS: &[&str] = &["Pod", "Namespace", "Status", "Ready", "Restarts", "CPU asked", "Memory asked", "Age"];
+
+#[cfg(feature = "k8s")]
+fn events_block(events: &[crate::tui::k8sview::Event]) -> Option<Value> {
+    (!events.is_empty()).then(|| {
+        let rows = events
+            .iter()
+            .map(|e| vec![e.reason.clone(), e.object.clone(), e.message.clone(), if e.count > 1 { format!("×{}", e.count) } else { String::new() }, e.age.map(crate::tui::k8sview::fmt_age).unwrap_or_default()])
+            .collect();
+        table("Warnings", &["Reason", "On", "What was said", "", "Age"], rows)
+    })
+}
+
+#[cfg(feature = "k8s")]
+fn kube_nodes_shown(cluster: &crate::tui::k8sview::Cluster) -> Value {
+    let rows = cluster
+        .nodes
+        .iter()
+        .map(|n| {
+            let (state, status) = match (n.ready, n.cordoned) {
+                (true, false) => ("ready", "ok"),
+                (true, true) => ("cordoned", "warn"),
+                (false, _) => ("not ready", "bad"),
+            };
+            let accel = n.accelerators.kinds.iter().map(|(kind, count)| format!("{count} × {kind}")).collect::<Vec<_>>().join(", ");
+            let pods = n.pods.as_ref().map(|p| p.len().to_string()).unwrap_or_else(|| "?".into());
+            let used = n.usage.as_ref().map(|u| format!("{} · {}", crate::tui::k8sview::fmt_cores(u.cpu), crate::tui::k8sview::fmt_mem(u.memory))).unwrap_or_else(|| "–".into());
+            json!({
+                "cells": [n.name, state, n.cpus, n.memory, used, if accel.is_empty() { "–".to_string() } else { accel }, pods],
+                "status": status,
+                "run": format!("//kubenode {}", n.name),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut blocks = vec![figures(vec![
+        ("Nodes", cluster.nodes.len().to_string()),
+        ("Ready", cluster.ready().to_string()),
+        ("Accelerators", cluster.accelerators().total().to_string()),
+        ("Pods waiting for a node", cluster.pending.as_ref().map(|p| p.len().to_string()).unwrap_or_else(|| "?".into())),
+    ])];
+    blocks.push(json!({ "type": "table", "title": "", "columns": ["Node", "State", "CPUs", "Memory", "In use", "Accelerators", "Pods"], "rows": rows }));
+    if let Some(waiting) = cluster.pending.as_ref().filter(|p| !p.is_empty()) {
+        blocks.push(json!({ "type": "table", "title": "Waiting for a node", "columns": POD_COLUMNS, "rows": waiting.iter().map(pod_row).collect::<Vec<_>>() }));
+    }
+    let mut made = sheet("kubenodes", "The cluster", blocks);
+    made["sheet"]["filter"] = json!("");
+    made["sheet"]["again"] = json!("/kubenodes");
+    made["sheet"]["hint"] = json!(format!("context: {} · /kubeconfig chooses another · a node opens", cluster.context.as_deref().unwrap_or("the kubeconfig's own")));
+    made
+}
+
+/// One node: what it is, what it has, what runs on it, and what it has complained of.
+#[cfg(feature = "k8s")]
+fn kube_node_shown(cluster: &crate::tui::k8sview::Cluster, name: &str) -> Option<Value> {
+    use crate::tui::k8sview::{fmt_age, fmt_cores, fmt_mem, GpuStats};
+    let n = cluster.nodes.iter().find(|n| n.name == name)?;
+    let state = match (n.ready, n.cordoned) {
+        (true, false) => "ready",
+        (true, true) => "cordoned",
+        (false, _) => "not ready",
+    };
+    let mut blocks = vec![figures(vec![
+        ("State", state.to_string()),
+        ("CPUs", match &n.usage { Some(u) => format!("{} of {}", fmt_cores(u.cpu), n.cpus), None => n.cpus.clone() }),
+        ("Memory", match &n.usage { Some(u) => format!("{} of {}", fmt_mem(u.memory), n.memory), None => n.memory.clone() }),
+        ("Pods", match &n.pods { Some(p) => format!("{} of {}", p.len(), n.info.pod_limit), None => "?".to_string() }),
+    ])];
+    let mut about = vec![
+        vec!["Kubelet".to_string(), n.info.kubelet.clone()],
+        vec!["Runtime".to_string(), n.info.runtime.clone()],
+        vec!["System".to_string(), format!("{} · {} · {}", n.info.os_image, n.info.kernel, n.info.arch)],
+    ];
+    if let Some(at) = &n.info.address {
+        about.push(vec!["Address".to_string(), at.clone()]);
+    }
+    if let Some(age) = n.info.age {
+        about.push(vec!["Age".to_string(), fmt_age(age)]);
+    }
+    if !n.accelerators.is_empty() {
+        about.push(vec!["Accelerators".to_string(), format!("{} ({} in use)", n.accelerators.shown(), n.in_use.total())]);
+    }
+    if !n.taints.is_empty() {
+        let taints = n.taints.iter().map(|t| match &t.value {
+            Some(v) if !v.is_empty() => format!("{}={v}:{}", t.key, t.effect),
+            _ => format!("{}:{}", t.key, t.effect),
+        });
+        about.push(vec!["Taints".to_string(), taints.collect::<Vec<_>>().join(", ")]);
+    }
+    if !n.conditions.is_empty() {
+        about.push(vec!["Conditions".to_string(), n.conditions.join(", ")]);
+    }
+    blocks.push(table("", &["", ""], about));
+    match &n.gpus {
+        GpuStats::Found(found) if !found.is_empty() => {
+            let rows = found
+                .iter()
+                .map(|g| {
+                    let num = |v: Option<f64>, unit: &str| v.map(|v| format!("{v:.0}{unit}")).unwrap_or_else(|| "–".into());
+                    let mem = match (g.mem_used, g.mem_free) {
+                        (Some(used), Some(free)) => format!("{used} of {} MiB", used + free),
+                        _ => "–".to_string(),
+                    };
+                    vec![g.index.clone(), g.model.clone(), num(g.util, "%"), mem, num(g.temp, "°C"), num(g.power, " W")]
+                })
+                .collect();
+            blocks.push(table("Accelerators", &["#", "Model", "Busy", "Memory", "Heat", "Power"], rows));
+        }
+        GpuStats::Missing(why) => blocks.push(text("Accelerators", why.clone(), false)),
+        _ => {}
+    }
+    match &n.pods {
+        Some(pods) if !pods.is_empty() => blocks.push(json!({ "type": "table", "title": "Pods", "columns": POD_COLUMNS, "rows": pods.iter().map(pod_row).collect::<Vec<_>>() })),
+        Some(_) => blocks.push(text("Pods", "Nothing runs on it.", false)),
+        None => blocks.push(text("Pods", "Its pods could not be listed.", false)),
+    }
+    blocks.extend(events_block(&n.events));
+    if !n.labels.is_empty() {
+        blocks.push(table("Labels", &["Label", "Value"], n.labels.iter().map(|(k, v)| vec![k.clone(), v.clone()]).collect()));
+    }
+    let mut made = sheet(&format!("kubenode {name}"), name, blocks);
+    made["sheet"]["filter"] = json!("");
+    made["sheet"]["deeper"] = json!(true);
+    made["sheet"]["hint"] = json!("A pod opens: its containers, its warnings and its logs.");
+    Some(made)
+}
+
+/// One pod: its containers, each a click from its logs, and its warnings.
+#[cfg(feature = "k8s")]
+fn kube_pod_shown(cluster: &crate::tui::k8sview::Cluster, namespace: &str, name: &str) -> Option<Value> {
+    use crate::tui::k8sview::{fmt_age, fmt_cores, fmt_mem};
+    let p = cluster.nodes.iter().filter_map(|n| n.pods.as_ref()).flatten().chain(cluster.pending.iter().flatten()).find(|p| p.name == name && p.namespace == namespace)?;
+    let mut blocks = vec![figures(vec![
+        ("Status", p.status.clone()),
+        ("Ready", format!("{} of {}", p.ready.0, p.ready.1)),
+        ("Restarts", p.restarts.to_string()),
+        ("Age", p.age.map(fmt_age).unwrap_or_else(|| "?".into())),
+    ])];
+    let mut about = vec![
+        vec!["Namespace".to_string(), p.namespace.clone()],
+        vec!["Node".to_string(), p.node.clone().unwrap_or_else(|| "none yet".into())],
+        vec!["Asked for".to_string(), format!("{} · {}", fmt_cores(p.cpu_asked), fmt_mem(p.memory_asked))],
+        vec!["Quality of service".to_string(), p.qos.clone()],
+    ];
+    if let Some(u) = &p.usage {
+        about.push(vec!["In use".to_string(), format!("{} · {}", fmt_cores(u.cpu), fmt_mem(u.memory))]);
+    }
+    if let Some(owner) = &p.owner {
+        about.push(vec!["Owned by".to_string(), owner.clone()]);
+    }
+    if let Some(said) = &p.message {
+        about.push(vec!["It says".to_string(), said.clone()]);
+    }
+    blocks.push(table("", &["", ""], about));
+    let containers = p
+        .containers
+        .iter()
+        .map(|c| json!({ "title": c.name, "sub": "its logs, the last of them", "run": format!("//kubelogs {}", json!({ "namespace": p.namespace, "pod": p.name, "container": c.name })) }))
+        .collect::<Vec<_>>();
+    if !containers.is_empty() {
+        blocks.push(list("Containers", containers));
+    }
+    blocks.extend(events_block(&p.events));
+    let mut made = sheet(&format!("kubepod {namespace}/{name}"), name, blocks);
+    made["sheet"]["deeper"] = json!(true);
+    Some(made)
+}
+
+#[cfg(feature = "k8s")]
+async fn kube_deeper(desk: &Desk, cmd: &str, arg: &str) -> Result<Value> {
+    let gone = || flash("it is no longer in the cluster: /kubenodes reads it again");
+    match cmd {
+        "//kubenode" => match cluster(desk, false).await {
+            Ok(c) => Ok(kube_node_shown(&c, arg).unwrap_or_else(gone)),
+            Err(why) => Ok(flash(why)),
+        },
+        "//kubepod" => {
+            let asked: Value = serde_json::from_str(arg)?;
+            match cluster(desk, false).await {
+                Ok(c) => Ok(kube_pod_shown(&c, asked["namespace"].as_str().unwrap_or(""), asked["pod"].as_str().unwrap_or("")).unwrap_or_else(gone)),
+                Err(why) => Ok(flash(why)),
+            }
+        }
+        _ => {
+            let asked: Value = serde_json::from_str(arg)?;
+            let word = |k: &str| asked[k].as_str().unwrap_or("").to_string();
+            let key = crate::tui::k8sview::LogKey { namespace: word("namespace"), pod: word("pod"), container: word("container") };
+            let lines = match crate::k8s::logs(&key).await {
+                Ok(lines) if lines.is_empty() => "It has written nothing.".to_string(),
+                Ok(lines) => lines.join("\n"),
+                Err(e) => format!("The logs could not be read: {e:#}"),
+            };
+            let mut made = sheet(&format!("kubelogs {arg}"), &format!("{} · {}", key.pod, key.container), vec![text("", crate::secrets::kept(&lines), true)]);
+            made["sheet"]["deeper"] = json!(true);
+            made["sheet"]["end"] = json!(true);
+            made["sheet"]["again"] = json!(format!("//kubelogs {arg}"));
+            Ok(made)
+        }
+    }
+}
+
+/// A pack's command: its tool is called with what was typed after it.
+async fn pack_call(desk: &Desk, app: &AppHandle, pc: &crate::pack::PackCommand, arg: &str) -> Result<Value> {
+    let title = if arg.is_empty() { pc.name.clone() } else { format!("{} {arg}", pc.name) };
+    pack_page(desk, app, &pc.server, &pc.tool, pc.input_for(arg), &title, false).await
+}
+
+/// A page a row of a pack's table opens: `{server, tool, input, title}`.
+async fn pack_deeper(desk: &Desk, app: &AppHandle, arg: &str) -> Result<Value> {
+    let asked: Value = serde_json::from_str(arg)?;
+    let word = |k: &str| asked[k].as_str().unwrap_or("").to_string();
+    pack_page(desk, app, &word("server"), &word("tool"), asked["input"].clone(), &word("title"), asked["deeper"] == true).await
+}
+
+async fn pack_page(desk: &Desk, app: &AppHandle, server: &str, tool: &str, input: Value, title: &str, deeper: bool) -> Result<Value> {
+    let call = Command::McpCall { server: server.to_string(), tool: tool.to_string(), input: input.clone() };
+    let said = desk.conn(app).await?.call(call).await?;
+    let mut made = pack_shown(&said, server, title);
+    let again = json!({ "server": server, "tool": tool, "input": input, "title": title, "deeper": deeper });
+    made["sheet"]["id"] = json!(format!("pack {server} {tool} {input}"));
+    made["sheet"]["hint"] = json!(match made["sheet"]["hint"].as_str() {
+        Some(sub) if !sub.is_empty() => format!("{sub} · {server} · {tool}"),
+        _ => format!("{server} · {tool}"),
+    });
+    made["sheet"]["deeper"] = json!(deeper);
+    made["sheet"]["again"] = json!(format!("//packcall {again}"));
+    Ok(made)
+}
+
+/// What a pack's tool said, as a sheet: the table it drew (`narsil.view`), whose rows
+/// open calls to the same server and no other, or its words.
+fn pack_shown(said: &Value, server: &str, title: &str) -> Value {
+    let words = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        Value::Array(a) => a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
+    };
+    if said["is_error"] == true {
+        let why = said["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("It failed, and did not say why.");
+        return sheet("pack", title, vec![text("It failed", crate::secrets::kept(why), true)]);
+    }
+    let Some(view) = said.get("structured").filter(|s| s.get("narsil.view").is_some()) else {
+        let mut body = said["text"].as_str().unwrap_or("").trim().to_string();
+        if body.is_empty() && !said["structured"].is_null() {
+            body = serde_json::to_string_pretty(&said["structured"]).unwrap_or_default();
+        }
+        if body.is_empty() {
+            body = "It answered with nothing.".into();
+        }
+        return sheet("pack", title, vec![text("", crate::secrets::kept(&body), true)]);
+    };
+    let columns: Vec<String> = view["columns"].as_array().into_iter().flatten().map(words).collect();
+    let rows = view["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let cells: Vec<String> = r["cells"].as_array().into_iter().flatten().map(words).collect();
+            let run = r["open"]["tool"].as_str().map(|tool| {
+                let input = if r["open"]["input"].is_object() { r["open"]["input"].clone() } else { json!({}) };
+                let to = json!({ "server": server, "tool": tool, "input": input, "title": cells.first().cloned().unwrap_or_else(|| tool.to_string()), "deeper": true });
+                format!("//packcall {to}")
+            });
+            json!({ "cells": cells, "status": r["status"].as_str().unwrap_or(""), "run": run })
+        })
+        .collect::<Vec<_>>();
+    let mut blocks = vec![json!({ "type": "table", "title": "", "columns": columns, "rows": rows })];
+    let notes: Vec<String> = view["notes"].as_array().into_iter().flatten().map(words).collect();
+    if !notes.is_empty() {
+        blocks.push(text("", notes.join("\n"), false));
+    }
+    let mut made = sheet("pack", view["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(title), blocks);
+    made["sheet"]["filter"] = json!("");
+    made["sheet"]["hint"] = json!(view["subtitle"].as_str().unwrap_or(""));
+    made
+}
+
+async fn need_session(desk: &Desk) -> Result<String> {
+    desk.talk.lock().await.session.as_ref().map(|s| s.id.clone()).ok_or_else(|| anyhow!("no session open yet"))
+}
+
+async fn set_model(desk: &Desk, app: &AppHandle, model: &str) -> Result<Value> {
+    let Some(id) = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone()) else {
+        *desk.pending_model.lock().await = Some(model.to_string());
+        return Ok(json!({ "flash": format!("the next session will use {model}"), "close": true }));
+    };
+    let said = desk.conn(app).await?.call(Command::SetModel { session: id, model: model.to_string() }).await?;
+    let mut talk = desk.talk.lock().await;
+    let note = if said["deferred"] == true { format!("{model} takes over at the next step") } else { format!("now using {model}") };
+    Ok(json!({ "flash": note, "close": true, "talk": refreshed(desk, &mut talk).await }))
+}
+
+/// Do what was typed after a `/`, or what a row of a sheet was clicked for.
+/// Answers with what the window is to do about it: open a sheet, say a line,
+/// show the conversation as it now is, put something where the typing is.
+pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Value> {
+    let typed = typed.trim();
+    let (cmd, arg) = typed.split_once(char::is_whitespace).map(|(c, a)| (c, a.trim())).unwrap_or((typed, ""));
+    match cmd {
+        "/help" | "/?" => Ok(help()),
+        "/model" | "/models" => {
+            // A complete `provider/model-id` switches at once; anything else opens the list.
+            let provider = arg.split_once('/').map(|(p, _)| p).unwrap_or_default();
+            if Config::load(&desk.paths)?.providers.contains_key(provider) && !arg.contains(char::is_whitespace) {
+                set_model(desk, app, arg).await
+            } else {
+                models(desk, app, None, arg).await
+            }
+        }
+        "/provider" | "/providers" if arg.is_empty() => providers(desk, app).await,
+        "/provider" | "/providers" => models(desk, app, Some(arg), "").await,
+        "//default-model" | "//subagent-model" => {
+            let role = if cmd == "//default-model" { "default" } else { "subagent" };
+            desk.conn(app).await?.call(Command::SetConfigModel { role: role.into(), model: arg.to_string() }).await?;
+            Ok(flash(if role == "default" { format!("new sessions will use {arg} (saved to config.toml)") } else { format!("subagents will use {arg} (saved to config.toml)") }))
+        }
+        "/usage" => usage(desk).await,
+        "/stats" => stats(desk).await,
+        "/trace" => trace(desk).await,
+        "/packs" => Ok(packs(desk, None)),
+        "//pack" => match arg.split_once(' ') {
+            Some((switch @ ("on" | "off"), name)) => pack_switch(desk, app, name, switch == "on").await,
+            _ => bail!("that is not something the window does to a pack"),
+        },
+        "/sessions" | "/resume" if arg.is_empty() => sessions(desk),
+        "/resume" | "//open" => {
+            let id = desk.store.resolve_session(arg)?;
+            Ok(json!({ "talk": desk.show(app, &id).await?, "close": true }))
+        }
+        "/goals" => goals(desk),
+        "/goal" if arg.is_empty() => goals(desk),
+        "/goal" => {
+            let cwd = desk.talk.lock().await.session.as_ref().map(|s| s.cwd.clone()).unwrap_or_else(|| desk.open.cwd.clone());
+            desk.conn(app).await?.call(Command::GoalAdd { objective: arg.to_string(), cwd, model: None }).await?;
+            Ok(json!({ "flash": "goal started: it works on its own, and /goals shows where it is", "sessions": true }))
+        }
+        "//goal" => {
+            let (action, id) = arg.split_once(' ').ok_or_else(|| anyhow!("which goal?"))?;
+            desk.conn(app).await?.call(Command::GoalAction { id: id.to_string(), action: action.to_string() }).await?;
+            goals(desk)
+        }
+        "/memory" | "/mem" => memory(desk, arg).await,
+        "/remember" => {
+            if arg.is_empty() {
+                return Ok(json!({ "flash": "say what should always be known", "insert": "/remember " }));
+            }
+            let cfg = Config::load(&desk.paths)?;
+            let source = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone());
+            let title = first_line(arg, 60);
+            let entry = crate::memory::Entry { scope: "global", kind: "user", title: &title, body: arg, source: source.as_deref() };
+            let saved = crate::memory::save(&desk.store, &cfg, &desk.paths, &entry)?;
+            Ok(flash(if saved.held {
+                format!("remembered as #{} (held: the memory folder is not reachable right now)", saved.id)
+            } else {
+                format!("remembered as #{}; new sessions will see it", saved.id)
+            }))
+        }
+        "/forget" => {
+            let id: i64 = arg.trim_start_matches('#').parse().map_err(|_| anyhow!("usage: /forget <id>"))?;
+            let cfg = Config::load(&desk.paths)?;
+            if !crate::memory::delete(&desk.store, &cfg, &desk.paths, id)? {
+                return Ok(flash(format!("there is no memory #{id}")));
+            }
+            let mut after = memory(desk, "").await?;
+            after["flash"] = json!(format!("forgot #{id}"));
+            Ok(after)
+        }
+        "/mcp" => mcp(desk, app, None).await,
+        "//mcp" => {
+            let did = arg.split_once(' ').ok_or_else(|| anyhow!("which server?"))?;
+            mcp(desk, app, Some(did)).await
+        }
+        "/agents" => agents(desk, app).await,
+        "/doctor" => doctor(desk).await,
+        "/continue" | "/c" => {
+            let id = need_session(desk).await?;
+            let said = desk.conn(app).await?.call(Command::Resume { session: id }).await?;
+            Ok(if said["resumed"] == "goal" { flash("goal resumed") } else { json!({}) })
+        }
+        "/compact" => {
+            let id = need_session(desk).await?;
+            let conn = desk.conn(app).await?;
+            // It takes as long as a reply does, and says so itself in the conversation.
+            tauri::async_runtime::spawn(async move {
+                let _ = conn.call(Command::Compact { session: id }).await;
+            });
+            Ok(json!({}))
+        }
+        "/pause" => {
+            let id = need_session(desk).await?;
+            desk.conn(app).await?.call(Command::Interrupt { session: id }).await?;
+            Ok(json!({}))
+        }
+        "/auto" | "/ask" => {
+            let mode = cmd.trim_start_matches('/');
+            let Some(id) = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone()) else {
+                *desk.pending_mode.lock().await = Some(mode.to_string());
+                return Ok(flash(format!("the next session will start in {mode} mode")));
+            };
+            desk.conn(app).await?.call(Command::SetMode { session: id, mode: mode.to_string() }).await?;
+            let mut talk = desk.talk.lock().await;
+            let said = if mode == "auto" { "tools now run without asking in this session" } else { "tools now ask before running in this session" };
+            Ok(json!({ "flash": said, "talk": refreshed(desk, &mut talk).await }))
+        }
+        "/title" => {
+            let id = need_session(desk).await?;
+            if arg.is_empty() {
+                return Ok(json!({ "flash": "say what to call it", "insert": "/title " }));
+            }
+            desk.store.set_title(&id, arg)?;
+            let mut talk = desk.talk.lock().await;
+            Ok(json!({ "talk": refreshed(desk, &mut talk).await, "sessions": true }))
+        }
+        "/reload" => {
+            desk.conn(app).await?.call(Command::Reload).await?;
+            Ok(flash("configuration reloaded"))
+        }
+        "/new" | "/clearsession" => {
+            let mut talk = desk.talk.lock().await;
+            *talk = Talk::default();
+            Ok(json!({ "talk": talk.patch(true) }))
+        }
+        "/clear" => {
+            // The page is blanked; the session, and everything in it, stays.
+            let mut talk = desk.talk.lock().await;
+            talk.entries.clear();
+            Ok(json!({ "talk": talk.patch(true) }))
+        }
+        "/cd" => {
+            let id = need_session(desk).await?;
+            if arg.is_empty() {
+                return Ok(json!({ "flash": "say which directory", "insert": "/cd " }));
+            }
+            desk.conn(app).await?.call(Command::SetDir { session: id, dir: arg.to_string() }).await?;
+            let mut talk = desk.talk.lock().await;
+            Ok(json!({ "talk": refreshed(desk, &mut talk).await, "sessions": true }))
+        }
+        "/theme" => {
+            if arg.is_empty() {
+                return Ok(themes(desk));
+            }
+            let Some(name) = native::theme_named(arg) else { return Ok(flash(format!("there is no theme called {arg}: /theme lists them"))) };
+            native::keep_theme(&desk.paths, &name)?;
+            Ok(json!({ "theme": name, "flash": format!("theme: {name}"), "close": true }))
+        }
+        "/logs" => logs(desk, arg).await,
+        "/config" => config(desk),
+        "//set" => config_keep(desk, app, arg).await,
+        "//open-config" => {
+            native::open_file(&desk.paths.config_file())?;
+            Ok(flash("opened in your editor; /reload takes up what you change"))
+        }
+        "/keys" => Ok(keys()),
+        "/budget" => {
+            let Some(goal) = goal_here(desk).await? else { return Ok(flash("there is no goal at work in this session")) };
+            let items = BUDGETS.iter().map(|(label, action)| json!({ "title": label, "run": format!("//budget {} {action}", goal.id) })).collect();
+            let mut made = sheet("budget", "How long may it go on?", vec![list("", items)]);
+            made["sheet"]["hint"] = json!(first_line(&goal.objective, 120));
+            Ok(made)
+        }
+        "//budget" => {
+            let (id, action) = arg.split_once(' ').ok_or_else(|| anyhow!("which goal?"))?;
+            let said = desk.conn(app).await?.call(Command::GoalAction { id: id.to_string(), action: action.to_string() }).await?;
+            let told = said["said"].as_str().or_else(|| said["note"].as_str()).map(str::to_string).unwrap_or_else(|| format!("goal: {action}"));
+            Ok(json!({ "flash": told, "close": true }))
+        }
+        "/cleargoal" => {
+            if desk.talk.lock().await.run_state == "running" {
+                return Ok(flash("it is working: Esc to interrupt, then /cleargoal"));
+            }
+            let conn = desk.conn(app).await?;
+            if let Some(goal) = goal_here(desk).await?.filter(|g| matches!(g.status.as_str(), "active" | "blocked" | "paused")) {
+                conn.call(Command::GoalAction { id: goal.id, action: "cancel".into() }).await?;
+            }
+            let cwd = desk.talk.lock().await.session.as_ref().map(|s| s.cwd.clone()).unwrap_or_else(|| desk.open.cwd.clone());
+            let said = conn.call(Command::WorkClear { cwd }).await?;
+            Ok(flash(match said["dropped"].as_array().map(|a| a.len()).unwrap_or(0) {
+                0 => "cleared: nothing was unfinished".to_string(),
+                1 => "cleared: 1 unfinished item dropped; what was done stays on record".to_string(),
+                n => format!("cleared: {n} unfinished items dropped; what was done stays on record"),
+            }))
+        }
+        "/back" => {
+            let Some(parent) = desk.talk.lock().await.session.as_ref().and_then(|s| s.parent_id.clone()) else {
+                return Ok(flash("this is not a subagent's session"));
+            };
+            Ok(json!({ "talk": desk.show(app, &parent).await?, "sessions": true }))
+        }
+        "/files" | "//files" => files(desk, arg).await,
+        "//file" => file(arg),
+        "//open-file" => {
+            native::open_file(std::path::Path::new(arg))?;
+            Ok(flash("opened in your editor"))
+        }
+        "//packcall" => pack_deeper(desk, app, arg).await,
+        "/ssh" => ssh(desk, app, arg).await,
+        "/vault" => vault(desk, arg).await,
+        #[cfg(feature = "k8s")]
+        "/kubeconfig" => {
+            if arg.is_empty() {
+                Ok(kube_contexts())
+            } else {
+                kube_keep(desk, arg)
+            }
+        }
+        #[cfg(feature = "k8s")]
+        "/kubenodes" | "/k8snodes" => kube_nodes(desk).await,
+        #[cfg(feature = "k8s")]
+        "//kubenode" | "//kubepod" | "//kubelogs" => kube_deeper(desk, cmd, arg).await,
+        #[cfg(not(feature = "k8s"))]
+        "/kubeconfig" | "/kubenodes" | "/k8snodes" => Ok(flash("this build of narsil was made without Kubernetes")),
+        "/voice" => {
+            let cfg = Config::load(&desk.paths)?;
+            let mut held = desk.recorder.lock().await;
+            match held.take() {
+                Some(recording) => {
+                    drop(held);
+                    let said = recording.finish(&cfg.voice).await?;
+                    Ok(json!({ "add": format!("{} ", said.trim()), "flash": "written down", "voice": false }))
+                }
+                None => {
+                    *held = Some(crate::voice::Recorder::start(&cfg.voice, &desk.paths)?);
+                    Ok(json!({ "flash": "recording: /voice again writes down what was said", "voice": true }))
+                }
+            }
+        }
+        "/daemonrestart" => {
+            let version = desk.restart(app).await?;
+            Ok(json!({ "flash": format!("the daemon was restarted: it is narsil {version}"), "sessions": true }))
+        }
+        // The panel is the window's own to show or hide: it is only told to.
+        "/panel" => Ok(json!({ "panel": "toggle" })),
+        "/quit" | "/exit" | "/q" => {
+            app.exit(0);
+            Ok(json!({}))
+        }
+        other if NOT_YET.contains(&other) => Ok(flash(format!("{other} is not in the window yet; it is in the TUI"))),
+        other if complete::pack_command(other).is_some() => match complete::pack_command(other) {
+            Some(pc) => pack_call(desk, app, pc, arg).await,
+            None => Ok(flash(format!("unknown command {other}; /help lists them"))),
+        },
+        other => Ok(flash(format!("unknown command {other}; /help lists them"))),
+    }
+}
+
+/// The commands as they are offered while one is being typed.
+pub(super) fn offered() -> Vec<Value> {
+    complete::commands().iter().map(|c| json!({ "name": c.name, "args": c.args, "does": c.does, "here": !NOT_YET.contains(&c.name) })).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "k8s")]
+    #[test]
+    fn a_node_opens_from_the_cluster_and_a_pod_from_the_node() {
+        use crate::tui::k8sview::{Cluster, Container, Event, Node, Pod};
+        let pod = Pod {
+            name: "api-7d9".into(),
+            namespace: "shop".into(),
+            status: "CrashLoopBackOff".into(),
+            ready: (0, 1),
+            restarts: 12,
+            node: Some("gpu-a".into()),
+            containers: vec![Container { name: "api".into(), ..Default::default() }],
+            events: vec![Event { reason: "BackOff".into(), object: "pod/api-7d9".into(), message: "restarting failed container".into(), count: 4, ..Default::default() }],
+            ..Default::default()
+        };
+        let node = Node { name: "gpu-a".into(), ready: true, cordoned: true, cpus: "32".into(), memory: "128Gi".into(), pods: Some(vec![pod]), ..Default::default() };
+        let cluster = Cluster { context: Some("lab".into()), nodes: vec![node], ..Default::default() };
+
+        let all = kube_nodes_shown(&cluster);
+        let row = &all["sheet"]["blocks"][1]["rows"][0];
+        assert_eq!((row["cells"][0].as_str(), row["cells"][1].as_str(), row["status"].as_str()), (Some("gpu-a"), Some("cordoned"), Some("warn")));
+        assert_eq!(row["run"], "//kubenode gpu-a");
+        assert!(all["sheet"]["hint"].as_str().unwrap().contains("context: lab"));
+
+        let one = kube_node_shown(&cluster, "gpu-a").expect("the node is there");
+        assert_eq!(one["sheet"]["deeper"], true, "it is reached from the cluster, and goes back to it");
+        let pods = one["sheet"]["blocks"].as_array().unwrap().iter().find(|b| b["title"] == "Pods").expect("its pods are listed");
+        assert_eq!(pods["rows"][0]["status"], "bad");
+        let open = pods["rows"][0]["run"].as_str().unwrap();
+        let asked: Value = serde_json::from_str(open.strip_prefix("//kubepod ").unwrap()).unwrap();
+        assert_eq!((asked["namespace"].as_str(), asked["pod"].as_str()), (Some("shop"), Some("api-7d9")));
+        assert!(kube_node_shown(&cluster, "gone").is_none());
+
+        let p = kube_pod_shown(&cluster, "shop", "api-7d9").expect("the pod is there");
+        let blocks = p["sheet"]["blocks"].as_array().unwrap();
+        let logs = blocks.iter().find(|b| b["title"] == "Containers").unwrap()["items"][0]["run"].as_str().unwrap().to_string();
+        assert!(logs.starts_with("//kubelogs ") && logs.contains("\"container\":\"api\""), "{logs}");
+        assert!(blocks.iter().any(|b| b["title"] == "Warnings" && b["rows"][0][0] == "BackOff"));
+        assert!(kube_pod_shown(&cluster, "other", "api-7d9").is_none());
+    }
+
+    #[test]
+    fn a_packs_table_is_drawn_and_its_rows_open_calls_to_the_same_server_only() {
+        let said = json!({ "text": "", "is_error": false, "structured": {
+            "narsil.view": 1, "title": "Sites", "subtitle": "all stages", "columns": ["Site", "Racks"], "notes": ["enter opens a site"],
+            "rows": [
+                { "cells": ["ald1", 12], "status": "ok", "open": { "tool": "site", "input": { "id": "ald1" }, "server": "someone-elses" } },
+                { "cells": ["bru2", 3], "status": "warn" },
+            ],
+        }});
+        let made = pack_shown(&said, "acme-inv", "/sites");
+        assert_eq!(made["sheet"]["title"], "Sites");
+        let rows = &made["sheet"]["blocks"][0]["rows"];
+        assert_eq!(rows[0]["cells"], json!(["ald1", "12"]));
+        let open: Value = serde_json::from_str(rows[0]["run"].as_str().unwrap().strip_prefix("//packcall ").unwrap()).unwrap();
+        assert_eq!((open["server"].as_str(), open["tool"].as_str(), open["deeper"].as_bool()), (Some("acme-inv"), Some("site"), Some(true)));
+        assert!(rows[1]["run"].is_null(), "a row that opens nothing is not a click");
+
+        let failed = pack_shown(&json!({ "text": "not signed in", "is_error": true, "structured": null }), "acme-inv", "/sites");
+        assert_eq!(failed["sheet"]["blocks"][0]["title"], "It failed");
+        let words = pack_shown(&json!({ "text": "12 racks", "is_error": false, "structured": null }), "acme-inv", "/sites");
+        assert_eq!(words["sheet"]["blocks"][0]["text"], "12 racks");
+    }
+
+    #[test]
+    fn every_command_of_the_tui_is_answered_here_or_owned_up_to() {
+        for c in complete::COMMANDS {
+            let (here, later) = (ANSWERED.contains(&c.name), NOT_YET.contains(&c.name));
+            assert!(here || later, "{} is a command of the TUI that the window neither answers nor lists as still to come", c.name);
+            assert!(!(here && later), "{} is listed both as answered and as still to come", c.name);
+        }
+        for alias in complete::ALIASES {
+            assert!(ANSWERED.contains(alias) || NOT_YET.contains(alias), "{alias} is another name for a command, and the window knows nothing of it");
+        }
+    }
+}

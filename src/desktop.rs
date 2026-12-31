@@ -1,0 +1,759 @@
+//! The desktop window: narsil as an application of its own (`narsil ui`),
+//! beside the TUI and for the same sessions. It is a client of the daemon as
+//! the TUI is, over the same socket, and it keeps the conversation the same
+//! way (`crate::view`). This side holds everything that is not drawing: the
+//! connection, the conversation as items, and what each item says. The web
+//! view is sent rows ready to show and sends back what the user did.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::client::Conn;
+use crate::config::Paths;
+use crate::proto::{ApprovalInfo, Command, Envelope, Event};
+use crate::store::{Session, Store};
+use crate::types::StoredMessage;
+use crate::util::{first_line, fmt_tokens};
+use crate::view::{self, Item, Transcript};
+
+mod native;
+mod sheets;
+
+/// What `narsil ui` was asked to open.
+pub struct Open {
+    pub cwd: String,
+    /// A session to open at once (an id or a unique prefix).
+    pub session: Option<String>,
+    /// Open the latest session of this directory.
+    pub cont: bool,
+}
+
+/// The most of a tool's output a row carries: the rest is a keypress away in the TUI
+/// and will be a click away here.
+const OUTPUT_SHOWN: usize = 20_000;
+
+struct Entry {
+    key: u64,
+    item: Item,
+    /// Changed since it was last sent to the window.
+    fresh: bool,
+    /// The message it was made from, once there is one: a `!` command has none
+    /// until the daemon has put it in the conversation for the agent to see.
+    msg: i64,
+}
+
+/// The conversation in the window.
+#[derive(Default)]
+struct Talk {
+    session: Option<Session>,
+    entries: Vec<Entry>,
+    next_key: u64,
+    last_msg_id: i64,
+    /// The reply as it has come so far, and the reasoning before it.
+    stream: String,
+    thinking: String,
+    run_state: String,
+    approvals: Vec<ApprovalInfo>,
+    context_tokens: i64,
+    /// The `!` commands still running.
+    shells: Vec<String>,
+}
+
+impl Transcript for Talk {
+    fn push(&mut self, item: Item) {
+        self.next_key += 1;
+        self.entries.push(Entry { key: self.next_key, item, fresh: true, msg: 0 });
+    }
+
+    fn with_tool(&mut self, id: &str, change: &mut dyn FnMut(&mut Item)) -> bool {
+        let Some(e) = self.entries.iter_mut().rev().find(|e| matches!(&e.item, Item::Tool { id: i, .. } if i == id)) else { return false };
+        change(&mut e.item);
+        e.fresh = true;
+        true
+    }
+
+    fn claim_shell(&mut self, command: &str, msg: i64) -> bool {
+        // The command was run from here and is on the page already: the message is that same command.
+        let Some(e) = self.entries.iter_mut().rev().find(|e| e.msg == 0 && matches!(&e.item, Item::Shell { command: c, .. } if c == command)) else { return false };
+        e.msg = msg;
+        true
+    }
+}
+
+impl Talk {
+    fn message(&mut self, m: &StoredMessage) {
+        self.last_msg_id = self.last_msg_id.max(m.id);
+        view::fold_message(self, m);
+    }
+
+    /// Take in something the daemon pushed. False if it was not for this conversation.
+    fn event(&mut self, env: Envelope) -> bool {
+        let Some(session) = &self.session else { return false };
+        if env.root != session.root_id {
+            return false;
+        }
+        // Whoever in the tree asks, the user is the one to answer.
+        match &env.event {
+            Event::Approval { id, tool, summary, asked_by } => {
+                self.approvals.retain(|a| a.id != *id);
+                self.approvals.push(ApprovalInfo {
+                    id: id.clone(),
+                    session: env.session.clone(),
+                    agent: env.agent.clone(),
+                    tool: tool.clone(),
+                    summary: summary.clone(),
+                    asked_by: asked_by.clone(),
+                });
+                return true;
+            }
+            Event::ApprovalDone { id } => {
+                self.approvals.retain(|a| a.id != *id);
+                return true;
+            }
+            _ => {}
+        }
+        if env.session != session.id {
+            return false;
+        }
+        match env.event {
+            Event::TextDelta { text } => self.stream.push_str(&text),
+            Event::ThinkingDelta { text } => self.thinking.push_str(&text),
+            Event::StreamReset => {
+                self.stream.clear();
+                self.thinking.clear();
+            }
+            Event::Message { msg } => {
+                if msg.role == crate::types::Role::Assistant {
+                    self.stream.clear();
+                    self.thinking.clear();
+                }
+                if msg.id > self.last_msg_id {
+                    self.message(&msg);
+                }
+            }
+            Event::ToolStart { id, name, input } => view::fold_tool_start(self, &id, &name, &input),
+            Event::ToolEnd { id, is_error, output } => view::fold_tool_end(self, &id, is_error, output),
+            Event::RunState { state } => {
+                if state != "running" {
+                    self.stream.clear();
+                    self.thinking.clear();
+                    for e in &mut self.entries {
+                        if let Item::Tool { running: running @ true, .. } = &mut e.item {
+                            *running = false;
+                            e.fresh = true;
+                        }
+                    }
+                }
+                self.run_state = state;
+            }
+            Event::Usage { context_tokens, .. } => self.context_tokens = context_tokens,
+            Event::Notice { level, text } => {
+                let item = if level == "error" { Item::Error { text } } else { Item::Note { text } };
+                self.push(item);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// What the window is to be told: the rows that changed (all of them when
+    /// `whole`), and everything around the conversation as it now stands.
+    fn patch(&mut self, whole: bool) -> Value {
+        let cwd = self.session.as_ref().map(|s| s.cwd.clone()).unwrap_or_default();
+        let rows: Vec<Value> = self.entries.iter_mut().filter(|e| whole || e.fresh).map(|e| {
+            e.fresh = false;
+            row(e, &cwd)
+        }).collect();
+        json!({
+            "whole": whole,
+            // Patches are numbered as they are made. One can reach the window by two roads
+            // (the answer to what it asked, and news pushed to it), and the window must be
+            // able to tell when the older has arrived after the newer.
+            "seq": PATCHES.fetch_add(1, Ordering::SeqCst) + 1,
+            "rows": rows,
+            "stream": if self.stream.trim().is_empty() { Value::Null } else { json!(markdown(&self.stream)) },
+            "thinking": first_line(self.thinking.trim(), 200),
+            "run_state": if self.shells.is_empty() { self.run_state.as_str() } else { "running" },
+            "approvals": self.approvals,
+            "session": self.session.as_ref().map(session_row),
+            "context": if self.context_tokens > 0 { fmt_tokens(self.context_tokens) } else { String::new() },
+        })
+    }
+}
+
+static PATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// An item as the window shows it. Everything said here is text or HTML this
+/// side made: the window puts it on screen and decides nothing.
+fn row(e: &Entry, cwd: &str) -> Value {
+    let (kind, body) = match &e.item {
+        Item::User { text } => ("user", json!({ "text": text, "images": crate::attach::marked(text) })),
+        Item::Assistant { text } => ("assistant", json!({ "html": markdown(text), "text": text })),
+        Item::Thinking { text } => ("thinking", json!({ "text": text })),
+        Item::Note { text } => ("note", json!({ "text": text })),
+        Item::Error { text } => ("error", json!({ "text": text })),
+        Item::Receipt { text, .. } => ("receipt", json!({ "text": text })),
+        Item::Divider { text } => ("divider", json!({ "text": text })),
+        Item::Shell { command, host, output, is_error, .. } => (
+            "tool",
+            json!({
+                "name": "!",
+                "summary": match host { Some(h) => format!("{command}  @{h}"), None => command.clone() },
+                "output": output.as_deref().map(shown),
+                "is_error": is_error,
+                "running": output.is_none(),
+            }),
+        ),
+        Item::Tool { name, input, output, is_error, running, agents, .. } => (
+            "tool",
+            json!({
+                "name": name,
+                "summary": crate::tools::describe_call_at(cwd, name, input),
+                "output": output.as_deref().map(shown),
+                "is_error": is_error,
+                "running": running,
+                "agents": agents.iter().map(|a| json!({ "name": a.name, "state": a.state, "task": first_line(&a.task, 120) })).collect::<Vec<_>>(),
+            }),
+        ),
+    };
+    json!({ "key": e.key, "kind": kind, "body": body })
+}
+
+/// A tool's output as it is shown: secrets kept out, and not without end.
+fn shown(output: &str) -> String {
+    let kept = crate::secrets::kept(output);
+    let kept = kept.trim_end();
+    if kept.len() <= OUTPUT_SHOWN {
+        return kept.to_string();
+    }
+    let mut cut = OUTPUT_SHOWN;
+    while !kept.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n… {} more characters", &kept[..cut], kept.len() - cut)
+}
+
+/// A reply as HTML. What the model wrote is text and stays text: any HTML in
+/// it is shown as it was typed and never becomes part of the page.
+fn markdown(text: &str) -> String {
+    use pulldown_cmark::{Event as Md, Options, Parser, html};
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(text, options).map(|event| match event {
+        Md::Html(raw) | Md::InlineHtml(raw) => Md::Text(raw),
+        other => other,
+    });
+    let mut out = String::with_capacity(text.len() * 3 / 2);
+    html::push_html(&mut out, parser);
+    out
+}
+
+/// A session as the sidebar lists it.
+fn session_row(s: &Session) -> Value {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let place = match s.cwd.strip_prefix(&home).filter(|_| !home.is_empty()) {
+        Some(rest) => format!("~{rest}"),
+        None => s.cwd.clone(),
+    };
+    json!({
+        "id": s.id,
+        "title": if s.title.trim().is_empty() { "New session".to_string() } else { first_line(&s.title, 80) },
+        "place": place,
+        "folder": s.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or(""),
+        "model": s.model,
+        "mode": s.perm_mode,
+        "running": s.run_state == "running",
+        "age": crate::util::fmt_age(s.updated_at),
+    })
+}
+
+struct Desk {
+    paths: Paths,
+    open: Open,
+    store: Store,
+    conn: Mutex<Option<Arc<Conn>>>,
+    /// The daemon is being restarted from here: its going is no news.
+    restarting: Arc<AtomicBool>,
+    /// Counts the `!` commands, to tell them apart.
+    shells: AtomicU64,
+    talk: Arc<Mutex<Talk>>,
+    /// Chosen with no session open: what the next one starts with.
+    pending_model: Mutex<Option<String>>,
+    pending_mode: Mutex<Option<String>>,
+    /// Where the next session starts, when it is not where the window was opened: a host `/ssh` reached.
+    place: Mutex<Option<String>>,
+    /// What `/voice` is recording, while it is.
+    recorder: Mutex<Option<crate::voice::Recorder>>,
+    /// The cluster as `/kubenodes` last read it: what a node or a pod opened from it is drawn from.
+    #[cfg(feature = "k8s")]
+    cluster: Mutex<Option<crate::tui::k8sview::Cluster>>,
+}
+
+impl Desk {
+    /// The connection to the daemon, made (and the daemon started) at the first need of it.
+    async fn conn(&self, app: &AppHandle) -> Result<Arc<Conn>> {
+        let mut held = self.conn.lock().await;
+        if let Some(conn) = held.as_ref() {
+            return Ok(conn.clone());
+        }
+        let mut conn = Conn::connect_or_start(&self.paths).await?;
+        let events = conn.take_events();
+        tauri::async_runtime::spawn(follow(app.clone(), self.talk.clone(), events, self.restarting.clone()));
+        let conn = Arc::new(conn);
+        *held = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// Stop the daemon and start it again, as `narsil restart` does, and take up
+    /// with the new one where the window was. What the new daemon says its version is.
+    async fn restart(&self, app: &AppHandle) -> Result<String> {
+        self.restarting.store(true, Ordering::SeqCst);
+        let program = crate::service::program();
+        let ran = tauri::async_runtime::spawn_blocking(move || std::process::Command::new(&program).arg("restart").stdin(std::process::Stdio::null()).output()).await;
+        // Whatever happened, the old connection is gone: connect afresh (which starts a daemon if none is up).
+        *self.conn.lock().await = None;
+        let conn = self.conn(app).await;
+        self.restarting.store(false, Ordering::SeqCst);
+        let conn = conn?;
+        match ran {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => anyhow::bail!("{}", first_line(String::from_utf8_lossy(&out.stderr).trim(), 200)),
+            Ok(Err(e)) => anyhow::bail!("could not run narsil restart: {e}"),
+            Err(e) => anyhow::bail!("{e}"),
+        }
+        let open = self.talk.lock().await.session.as_ref().map(|s| s.id.clone());
+        if let Some(id) = open {
+            let _ = app.emit("narsil:patch", self.show(app, &id).await?);
+        }
+        let status = conn.call(Command::Status).await.ok();
+        Ok(status.as_ref().and_then(|s| s["version"].as_str()).unwrap_or("?").to_string())
+    }
+
+    /// Where a `!` command runs and a new session starts: the session's directory, or the window's.
+    async fn here(&self) -> String {
+        if let Some(s) = &self.talk.lock().await.session {
+            return s.cwd.clone();
+        }
+        self.place.lock().await.clone().unwrap_or_else(|| self.open.cwd.clone())
+    }
+
+    /// Whether what is typed is a shell command of the user's own: it starts with `!`.
+    /// A scripted model is told what to do in the same way (`!bash`, `!say`), and keeps those.
+    async fn is_shell(&self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix('!') else { return false };
+        if text.contains('\n') {
+            return false;
+        }
+        let cfg = crate::config::Config::load(&self.paths).ok();
+        let model = match &self.talk.lock().await.session {
+            Some(s) => s.model.clone(),
+            None => cfg.as_ref().map(|c| c.model.default.clone()).unwrap_or_default(),
+        };
+        let scripted = cfg.is_some_and(|c| c.providers.get(model.split('/').next().unwrap_or("")).is_some_and(|p| p.kind == "mock"));
+        let word = rest.split_whitespace().next().unwrap_or("");
+        !(scripted && matches!(word, "bash" | "tool" | "tools" | "say" | "after" | "images"))
+    }
+
+    /// Run a command of the user's own where the session is: on this machine, or on its
+    /// host. It is on the page at once, and its output joins it when the daemon has it.
+    async fn shell(&self, app: &AppHandle, command: &str) -> Result<Value> {
+        if command.is_empty() {
+            anyhow::bail!("! runs a shell command: ! ls");
+        }
+        let conn = self.conn(app).await?;
+        let id = format!("{}-{}", std::process::id(), self.shells.fetch_add(1, Ordering::SeqCst) + 1);
+        let place = self.here().await;
+        let host = crate::remote::split(&place).map(|(host, _)| host.to_string());
+        let mut talk = self.talk.lock().await;
+        talk.push(Item::Shell { id: id.clone(), command: command.to_string(), host, output: None, is_error: false, seen: true });
+        talk.shells.push(id.clone());
+        let cmd = Command::Shell {
+            session: talk.session.as_ref().map(|s| s.id.clone()),
+            place,
+            command: command.to_string(),
+            id: id.clone(),
+            auth_sock: std::env::var("SSH_AUTH_SOCK").unwrap_or_default(),
+        };
+        let (app, shared) = (app.clone(), self.talk.clone());
+        tauri::async_runtime::spawn(async move {
+            let result = conn.call(cmd).await;
+            let mut talk = shared.lock().await;
+            talk.shells.retain(|s| *s != id);
+            let (said, failed, noted) = match result {
+                Ok(v) => (v["output"].as_str().unwrap_or("").to_string(), v["is_error"] == true, v["noted"] == true),
+                Err(e) => (format!("{e:#}"), true, false),
+            };
+            let in_session = talk.session.is_some();
+            if let Some(e) = talk.entries.iter_mut().rev().find(|e| matches!(&e.item, Item::Shell { id: i, .. } if *i == id)) {
+                if let Item::Shell { output, is_error, seen, .. } = &mut e.item {
+                    *output = Some(said);
+                    *is_error = failed;
+                    *seen = noted || !in_session;
+                }
+                e.fresh = true;
+            }
+            let _ = app.emit("narsil:patch", talk.patch(false));
+        });
+        Ok(talk.patch(false))
+    }
+
+    /// What the side panel shows: the goal this session works on, the work of its
+    /// directory, and the subagents it has spawned.
+    async fn panel(&self) -> Result<Value> {
+        let session = self.talk.lock().await.session.clone();
+        let cwd = session.as_ref().map(|s| s.cwd.clone()).unwrap_or_else(|| self.open.cwd.clone());
+        let project = crate::context::project_dir(&cwd);
+        let goal = match session.as_ref().and_then(|s| s.goal_id.clone()) {
+            Some(id) => self.store.goal_get(&id)?,
+            None => None,
+        };
+        let work = crate::work::load(&self.store, Some(&project)).unwrap_or_default();
+        let agents = match &session {
+            Some(s) => self.store.subagents(&s.root_id).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok(json!({
+            "goal": goal.map(|g| json!({
+                "id": g.id,
+                "objective": first_line(&g.objective, 240),
+                "status": g.status,
+                "note": first_line(&g.note, 240),
+                "turns": g.iterations,
+            })),
+            "work": work.iter().filter(|i| i.status != "removed").map(|i| json!({
+                "id": i.id,
+                "title": first_line(&i.title, 160),
+                "status": i.status,
+                "kind": i.kind,
+                "parent": i.parent,
+                "agent": i.claimed_agent,
+                "closed": i.closed(),
+            })).collect::<Vec<_>>(),
+            "agents": agents.iter().map(|a| json!({
+                "id": a.id,
+                "name": a.name,
+                "task": first_line(&a.task, 160),
+                "state": a.state,
+                "activity": first_line(&a.activity, 120),
+                "calls": a.calls,
+            })).collect::<Vec<_>>(),
+            "parent": session.as_ref().and_then(|s| s.parent_id.clone()),
+        }))
+    }
+
+    fn sessions(&self) -> Result<Vec<Value>> {
+        Ok(self.store.list_sessions(false, 200)?.iter().map(session_row).collect())
+    }
+
+    /// Show a session in the window and follow it.
+    async fn show(&self, app: &AppHandle, id: &str) -> Result<Value> {
+        let conn = self.conn(app).await?;
+        // Subscribe first, then read: an event in between is told apart by its message id.
+        conn.call(Command::Attach { id: id.to_string() }).await?;
+        let v = conn.call(Command::SessionGet { id: id.to_string() }).await?;
+        let session: Session = serde_json::from_value(v["session"].clone())?;
+        let messages: Vec<StoredMessage> = serde_json::from_value(v["messages"].clone())?;
+        let mut talk = self.talk.lock().await;
+        *talk = Talk {
+            run_state: if v["running"] == true { "running".into() } else { session.run_state.clone() },
+            approvals: serde_json::from_value(v["approvals"].clone()).unwrap_or_default(),
+            context_tokens: session.context_tokens,
+            session: Some(session),
+            ..Talk::default()
+        };
+        for m in &messages {
+            talk.message(m);
+        }
+        retitle(app, talk.session.as_ref());
+        Ok(talk.patch(true))
+    }
+}
+
+/// Take in what the daemon pushes for as long as the connection lasts, and tell
+/// the window. Everything already waiting is taken in before the window is told
+/// once, so a reply that streams fast is drawn as fast as the window can, not
+/// once a word.
+async fn follow(app: AppHandle, talk: Arc<Mutex<Talk>>, mut events: mpsc::UnboundedReceiver<Envelope>, restarting: Arc<AtomicBool>) {
+    // What the side panel is made of: news of any of it, and the panel is read again.
+    let side = |e: &Envelope| matches!(e.event, Event::Work { .. } | Event::Goal { .. } | Event::Agent { .. } | Event::SessionChanged | Event::RunState { .. });
+    while let Some(first) = events.recv().await {
+        let mut talk = talk.lock().await;
+        let (was_running, asked) = (talk.run_state == "running", talk.approvals.len());
+        let mut beside = side(&first);
+        let mut changed = talk.event(first);
+        while let Ok(more) = events.try_recv() {
+            beside |= side(&more);
+            changed |= talk.event(more);
+        }
+        if beside {
+            let _ = app.emit("narsil:panel", ());
+        }
+        if changed {
+            let _ = app.emit("narsil:patch", talk.patch(false));
+        }
+        let title = talk.session.as_ref().map(|s| first_line(&s.title, 60)).unwrap_or_default();
+        if talk.approvals.len() > asked {
+            let ask = talk.approvals.last().map(|a| format!("Allow {}? {}", a.tool, first_line(&a.summary, 120))).unwrap_or_default();
+            elsewhere(&app, &title, &ask);
+        } else if was_running && talk.run_state != "running" {
+            let last = talk.entries.iter().rev().find_map(|e| match &e.item {
+                Item::Assistant { text } => Some(first_line(text, 140)),
+                Item::Error { text } => Some(first_line(text, 140)),
+                _ => None,
+            });
+            elsewhere(&app, &title, &last.unwrap_or_else(|| "It has stopped.".to_string()));
+        }
+    }
+    if !restarting.load(Ordering::SeqCst) {
+        let _ = app.emit("narsil:lost", "the daemon closed the connection");
+    }
+}
+
+/// Something happened that the user would want to know of: if the window is not
+/// the one in front, the system is asked to say so, and the window to ask for a look.
+fn elsewhere(app: &AppHandle, title: &str, body: &str) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    if window.is_focused().unwrap_or(true) {
+        return;
+    }
+    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    native::notify(if title.is_empty() { "narsil" } else { title }, &first_line(&native::plain(body), 240));
+}
+
+/// The window is called after the conversation in it, as a document's is after the document.
+fn retitle(app: &AppHandle, session: Option<&Session>) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    let title = match session.map(|s| first_line(&s.title, 70)).filter(|t| !t.trim().is_empty()) {
+        Some(t) => format!("{t} · narsil"),
+        None => "narsil".to_string(),
+    };
+    let _ = window.set_title(&title);
+}
+
+fn said(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+/// What the window starts with: where it is, the sessions there are, and the
+/// conversation it was asked to open, if any.
+#[tauri::command]
+async fn boot(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
+    let wanted = match (&desk.open.session, desk.open.cont) {
+        (Some(id), _) => Some(desk.store.resolve_session(id).map_err(said)?),
+        (None, true) => desk.store.list_sessions(false, 200).map_err(said)?.into_iter().find(|s| s.cwd == desk.open.cwd).map(|s| s.id),
+        (None, false) => None,
+    };
+    let talk = match wanted {
+        Some(id) => Some(desk.show(&app, &id).await.map_err(said)?),
+        None => None,
+    };
+    let start = json!({
+        "version": crate::VERSION,
+        "cwd": desk.open.cwd,
+        "mac": cfg!(target_os = "macos"),
+        "sessions": desk.sessions().map_err(said)?,
+        "commands": sheets::offered(),
+        "sections": sheets::sections(),
+        "themes": native::themes(),
+        "theme": native::theme_kept(&desk.paths),
+        // For the documentation's screenshots, as NARSIL_MOCK_SCRIPT is for the TUI's: what
+        // to type as the window opens, apart by `;;`. Not in a release build.
+        "demo": if cfg!(debug_assertions) { std::env::var("NARSIL_UI_DEMO").ok() } else { None },
+        "talk": talk,
+    });
+    witness("boot", &start);
+    Ok(start)
+}
+
+#[tauri::command]
+async fn sessions(desk: State<'_, Desk>) -> Result<Vec<Value>, String> {
+    desk.sessions().map_err(said)
+}
+
+#[tauri::command]
+async fn open_session(app: AppHandle, desk: State<'_, Desk>, id: String) -> Result<Value, String> {
+    desk.show(&app, &id).await.map_err(said)
+}
+
+/// Say something to the session in the window, starting one here if there is none.
+#[tauri::command]
+async fn send(app: AppHandle, desk: State<'_, Desk>, text: String, images: Vec<String>) -> Result<Value, String> {
+    if images.is_empty() && desk.is_shell(text.trim()).await {
+        let shown = desk.shell(&app, text.trim()[1..].trim()).await.map_err(said)?;
+        return Ok(json!({ "talk": shown }));
+    }
+    let text = native::with_marks(&text, &images);
+    let images = crate::attach::marked(&text);
+    let conn = desk.conn(&app).await.map_err(said)?;
+    let current = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone());
+    let (id, started) = match current {
+        Some(id) => (id, None),
+        None => {
+            let model = desk.pending_model.lock().await.take();
+            let made = conn.call(Command::SessionCreate { cwd: desk.here().await, title: None, model }).await.map_err(said)?;
+            let id = made["session"]["id"].as_str().ok_or("the daemon did not say which session it made")?.to_string();
+            if let Some(mode) = desk.pending_mode.lock().await.take() {
+                conn.call(Command::SetMode { session: id.clone(), mode }).await.map_err(said)?;
+            }
+            let shown = desk.show(&app, &id).await.map_err(said)?;
+            (id, Some(shown))
+        }
+    };
+    conn.call(Command::Send { session: id, text, images }).await.map_err(said)?;
+    Ok(json!({ "talk": started }))
+}
+
+/// A slash command, or what a row of a sheet was clicked for.
+#[tauri::command]
+async fn command(app: AppHandle, desk: State<'_, Desk>, text: String) -> Result<Value, String> {
+    let came = sheets::run(&desk, &app, &text).await.map_err(said);
+    if let Ok(came) = &came {
+        witness(&text, came);
+    }
+    came
+}
+
+/// With NARSIL_UI_WITNESS naming a file, a debug build writes there what it told
+/// the window, a line each: how the interface is tried against what it is really sent.
+fn witness(what: &str, told: &Value) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(file) = std::env::var_os("NARSIL_UI_WITNESS") else { return };
+    if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        use std::io::Write;
+        let _ = writeln!(out, "{}", json!({ "what": what, "told": told }));
+    }
+}
+
+/// Leave the session in the window for an empty one: the next thing said starts a session.
+#[tauri::command]
+async fn new_session(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
+    let mut talk = desk.talk.lock().await;
+    *talk = Talk::default();
+    retitle(&app, None);
+    Ok(talk.patch(true))
+}
+
+#[tauri::command]
+async fn interrupt(app: AppHandle, desk: State<'_, Desk>) -> Result<(), String> {
+    // The `!` commands still running are stopped with the run.
+    let shells = desk.talk.lock().await.shells.clone();
+    for id in shells {
+        let _ = desk.conn(&app).await.map_err(said)?.call(Command::ShellStop { id }).await;
+    }
+    let Some(id) = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone()) else { return Ok(()) };
+    desk.conn(&app).await.map_err(said)?.call(Command::Interrupt { session: id }).await.map_err(said)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn approve(app: AppHandle, desk: State<'_, Desk>, id: String, decision: String) -> Result<(), String> {
+    desk.conn(&app).await.map_err(said)?.call(Command::Approve { id, decision }).await.map_err(said)?;
+    Ok(())
+}
+
+/// What the super bar says beside its commands just now, and which of them do not apply.
+#[tauri::command]
+async fn bar(app: AppHandle, desk: State<'_, Desk>, choices: Option<String>) -> Result<Value, String> {
+    sheets::bar(&desk, &app, choices.as_deref()).await.map_err(said)
+}
+
+/// The whole conversation again: for a window that was told things out of their order.
+#[tauri::command]
+async fn resync(desk: State<'_, Desk>) -> Result<Value, String> {
+    Ok(desk.talk.lock().await.patch(true))
+}
+
+/// What the side panel shows just now.
+#[tauri::command]
+async fn panel(desk: State<'_, Desk>) -> Result<Value, String> {
+    desk.panel().await.map_err(said)
+}
+
+/// An image pasted into the window: the bytes come as they are, and a file is made of them.
+#[tauri::command]
+async fn keep_image(desk: State<'_, Desk>, request: tauri::ipc::Request<'_>) -> Result<Value, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("the image did not arrive as bytes".into()) };
+    native::keep_image(&desk.paths, bytes).map_err(said)
+}
+
+/// The image on the system's clipboard, for a paste that brought the window none.
+#[tauri::command]
+async fn clipboard_image(desk: State<'_, Desk>) -> Result<Value, String> {
+    native::clipboard_image(&desk.paths).await.map_err(said)
+}
+
+/// Files dropped on the window.
+#[tauri::command]
+async fn adopt(paths: Vec<String>) -> Result<Vec<Value>, String> {
+    Ok(native::adopt(&paths))
+}
+
+/// An image a message carries, to show in the conversation.
+#[tauri::command]
+async fn thumb(path: String) -> Result<Value, String> {
+    native::thumb(&path).map_err(said)
+}
+
+#[tauri::command]
+async fn open_link(url: String) -> Result<(), String> {
+    native::open_link(&url).map_err(said)
+}
+
+/// How large everything in the window is drawn: 1 is as designed.
+#[tauri::command]
+async fn zoom(app: AppHandle, level: f64) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("main") else { return Ok(()) };
+    window.set_zoom(level.clamp(0.5, 3.0)).map_err(|e| e.to_string())
+}
+
+/// Open the window and stay until it is closed. Runs on the thread it is called
+/// from, which on macOS has to be the first.
+pub fn run(open: Open) -> Result<()> {
+    let paths = Paths::resolve();
+    paths.ensure()?;
+    let store = Store::open(&paths.db_file())?;
+    let desk = Desk { paths, open, store, conn: Mutex::new(None), restarting: Arc::new(AtomicBool::new(false)), shells: AtomicU64::new(0), talk: Arc::new(Mutex::new(Talk::default())), pending_model: Mutex::new(None), pending_mode: Mutex::new(None), place: Mutex::new(None), recorder: Mutex::new(None), #[cfg(feature = "k8s")] cluster: Mutex::new(None) };
+    // The cluster is read through the context the TUI was last told to use.
+    #[cfg(feature = "k8s")]
+    if let Some(choice) = crate::config::Config::load(&desk.paths).ok().and_then(|cfg| crate::k8s::resolve(&cfg.tui.kube_context).ok()) {
+        crate::k8s::choose(choice);
+    }
+    // The packs' own commands are offered beside narsil's.
+    let packs = crate::pack::load(&desk.paths);
+    crate::tui::complete::add_packs(&packs);
+    crate::tui::quick::add_packs(&packs);
+    let (width, height) = native::size_kept(&desk.paths).unwrap_or((1180.0, 780.0));
+    let kept_in = desk.paths.clone();
+    tauri::Builder::default()
+        .manage(desk)
+        .invoke_handler(tauri::generate_handler![
+            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, keep_image, clipboard_image, adopt, thumb, open_link, zoom
+        ])
+        .setup(move |app| {
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("narsil")
+                .inner_size(width, height)
+                .min_inner_size(640.0, 420.0);
+            // On a Mac the window has no title bar of its own: the sidebar runs to the
+            // top and the traffic lights sit in it, as in the system's own applications.
+            #[cfg(target_os = "macos")]
+            let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+            window.build()?;
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            // The size it is closed at is the size it next opens at.
+            if let (tauri::WindowEvent::CloseRequested { .. }, Ok(size), Ok(scale)) = (event, window.inner_size(), window.scale_factor()) {
+                let size = size.to_logical::<f64>(scale);
+                native::keep_size(&kept_in, size.width, size.height);
+            }
+        })
+        .run(tauri::generate_context!())
+        .map_err(|e| anyhow!("the window could not be opened: {e}"))
+}
