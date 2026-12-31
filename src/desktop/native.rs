@@ -157,12 +157,12 @@ fn hand_to(program: &str, args: &[&str]) -> Result<()> {
 
 /// A directory, chosen in the system's own window for choosing one, which opens at
 /// `from`. None: none was chosen, or there is no asking (`NARSIL_UI_QUIET`).
-pub(super) async fn choose_directory(app: &tauri::AppHandle, from: &str) -> Option<String> {
+pub(super) async fn choose_directory(app: &tauri::AppHandle, title: &str, from: &str) -> Option<String> {
     use tauri::Manager;
     if std::env::var_os("NARSIL_UI_QUIET").is_some() {
         return None;
     }
-    let mut dialog = rfd::AsyncFileDialog::new().set_title("Work in a directory").set_can_create_directories(true);
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title).set_can_create_directories(true);
     if Path::new(from).is_dir() {
         dialog = dialog.set_directory(from);
     }

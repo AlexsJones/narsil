@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use crate::config::{Config, Paths, api_key};
+use crate::config::{Config, Paths, ProviderConfig, api_key};
 use crate::types::{Block, Message, ToolSpec, Usage};
 
 pub struct ChatRequest<'a> {
@@ -155,7 +155,12 @@ pub fn build(cfg: &Config, paths: &Paths, name: &str) -> Result<Provider> {
     let Some(p) = cfg.providers.get(name) else {
         bail!("provider {name:?} is not configured; add [providers.{name}] to config.toml or run `narsil setup`");
     };
-    let key = api_key(paths, name, p);
+    build_with(name, p, api_key(paths, name, p))
+}
+
+/// The client for a provider and a key that need not be kept anywhere yet: how
+/// setup tries both before it writes either down.
+pub fn build_with(name: &str, p: &ProviderConfig, key: String) -> Result<Provider> {
     match p.kind.as_str() {
         "anthropic" => Ok(Provider::Anthropic(anthropic::Client::new(p, key)?)),
         "openai" => Ok(Provider::OpenAi(openai::Client::new(p, key)?)),

@@ -1,6 +1,10 @@
 //! `narsil setup`: choose a backend, store its key, pick a model, check that it
 //! answers, and configure permissions and sudo. Safe to run again at any time;
 //! existing settings are kept unless you change them.
+//!
+//! The desktop window asks the same questions in a page of its own when it is
+//! opened on a narsil that is not set up (`desktop::welcome`), from the same
+//! backends and by the same steps: what both do is in the functions below.
 
 use std::time::Duration;
 
@@ -9,7 +13,7 @@ use dialoguer::theme::ColorfulTheme;
 use dialoguer::{Confirm, Input, Password, Select};
 
 use crate::config::{Config, Credentials, Paths, ProviderConfig, write_default_guidance};
-use crate::provider::{self, ChatRequest, StreamEvent};
+use crate::provider::{self, ChatRequest, Provider, StreamEvent};
 use crate::types::Message;
 use crate::util;
 
@@ -26,16 +30,16 @@ pub struct SetupOpts {
     pub obsidian: Option<String>,
 }
 
-struct Preset {
-    key: &'static str,
-    label: &'static str,
-    kind: &'static str,
-    base_url: &'static str,
-    env: &'static str,
-    default_model: &'static str,
+pub struct Preset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: &'static str,
+    pub base_url: &'static str,
+    pub env: &'static str,
+    pub default_model: &'static str,
 }
 
-const PRESETS: &[Preset] = &[
+pub const PRESETS: &[Preset] = &[
     Preset { key: "anthropic", label: "Anthropic (Claude)", kind: "anthropic", base_url: "https://api.anthropic.com", env: "ANTHROPIC_API_KEY", default_model: "claude-opus-5-5" },
     Preset { key: "openai", label: "OpenAI", kind: "openai", base_url: "https://api.openai.com/v1", env: "OPENAI_API_KEY", default_model: "" },
     Preset { key: "gemini", label: "Google Gemini", kind: "openai", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", env: "GEMINI_API_KEY", default_model: "" },
@@ -53,8 +57,47 @@ fn theme() -> ColorfulTheme {
     ColorfulTheme::default()
 }
 
+pub fn preset(key: &str) -> Result<&'static Preset> {
+    PRESETS
+        .iter()
+        .find(|p| p.key == key)
+        .with_context(|| format!("unknown provider {key:?}; choose from: {}", PRESETS.iter().map(|p| p.key).collect::<Vec<_>>().join(", ")))
+}
+
+impl Preset {
+    /// Whether the backend answers nobody without a key.
+    pub fn needs_key(&self) -> bool {
+        !matches!(self.key, "local" | "custom" | "mock")
+    }
+}
+
+/// The models the backend offers, in order.
+pub async fn models_of(client: &Provider) -> Result<Vec<String>> {
+    let mut models = tokio::time::timeout(Duration::from_secs(20), client.list_models()).await.context("the backend did not answer in time")??;
+    models.sort();
+    Ok(models)
+}
+
+/// Ask the model for a word. What it said, or None if it had not answered in two minutes
+/// (a local server may still be reading the model in).
+pub async fn try_out(client: &Provider, model: &str) -> Result<Option<String>> {
+    let messages = [Message::user_text("Reply with the single word: ready")];
+    let req = ChatRequest { model, system: "", messages: &messages, tools: &[], max_tokens: 2000, effort: "low", thinking: "auto", strip_thinking: false };
+    let sink = |_e: StreamEvent| {};
+    match tokio::time::timeout(Duration::from_secs(120), client.chat(&req, &sink)).await {
+        Ok(Ok(resp)) => Ok(Some(util::first_line(&crate::types::blocks_text(&resp.blocks), 60))),
+        Ok(Err(e)) => bail!("{e}"),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Where to compact a conversation with a model of this context window: well before the limit.
+pub fn compact_at(window: i64) -> i64 {
+    (window.saturating_mul(7) / 10).max(2000)
+}
+
 /// Context size reported by a llama.cpp server, if this is one.
-async fn llama_context(base_url: &str) -> Option<i64> {
+pub async fn llama_context(base_url: &str) -> Option<i64> {
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
     let client = reqwest::Client::builder().timeout(Duration::from_secs(4)).build().ok()?;
     let v: serde_json::Value = client.get(format!("{root}/props")).send().await.ok()?.json().await.ok()?;
@@ -70,10 +113,7 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
 
     // 1. Backend
     let preset = match &opts.provider {
-        Some(key) => PRESETS
-            .iter()
-            .find(|p| p.key == key)
-            .with_context(|| format!("unknown provider {key:?}; choose from: {}", PRESETS.iter().map(|p| p.key).collect::<Vec<_>>().join(", ")))?,
+        Some(key) => preset(key)?,
         None if interactive => {
             let shown: Vec<&Preset> = PRESETS.iter().filter(|p| p.key != "mock").collect();
             let labels: Vec<&str> = shown.iter().map(|p| p.label).collect();
@@ -106,7 +146,7 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
         if p.api_key_env.is_empty() { preset.env.to_string() } else { p.api_key_env.clone() }
     });
     let mut creds = Credentials::load(paths);
-    let needs_key = !matches!(preset.key, "local" | "mock");
+    let needs_key = preset.needs_key();
     if interactive && (needs_key || preset.key == "custom") {
         let from_env = if p.api_key_env.is_empty() { None } else { std::env::var(&p.api_key_env).ok().filter(|v| !v.is_empty()) };
         if let Some(value) = from_env {
@@ -140,20 +180,10 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
 
     // 3. Model
     let client = provider::build(&cfg, paths, &name)?;
-    let models = match tokio::time::timeout(Duration::from_secs(20), client.list_models()).await {
-        Ok(Ok(mut m)) => {
-            m.sort();
-            m
-        }
-        Ok(Err(e)) => {
-            println!("Could not list models: {e:#}");
-            Vec::new()
-        }
-        Err(_) => {
-            println!("Could not list models: the backend did not answer in time.");
-            Vec::new()
-        }
-    };
+    let models = models_of(&client).await.unwrap_or_else(|e| {
+        println!("Could not list models: {e:#}");
+        Vec::new()
+    });
     let (current_provider, current_model) = crate::config::split_model_ref(&cfg.model.default);
     let remembered = if current_provider == name { current_model.to_string() } else { String::new() };
     let suggestion = if !remembered.is_empty() { remembered } else { preset.default_model.to_string() };
@@ -209,7 +239,7 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
             None => None,
         };
         if let (Some(n), Some(pc)) = (window, cfg.providers.get_mut(&name)) {
-            pc.compact_at_tokens = (n * 7 / 10).max(2000);
+            pc.compact_at_tokens = compact_at(n);
         }
     }
 
@@ -219,28 +249,16 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         let client = provider::build(&cfg, paths, &name)?;
-        let messages = [Message::user_text("Reply with the single word: ready")];
-        let req = ChatRequest {
-            model: &model_id,
-            system: "",
-            messages: &messages,
-            tools: &[],
-            max_tokens: 2000,
-            effort: "low",
-            thinking: "auto",
-            strip_thinking: false,
-        };
-        let sink = |_e: StreamEvent| {};
-        match tokio::time::timeout(Duration::from_secs(120), client.chat(&req, &sink)).await {
-            Ok(Ok(resp)) => println!("ok: {}", util::first_line(&crate::types::blocks_text(&resp.blocks), 60)),
-            Ok(Err(e)) => {
+        match try_out(&client, &model_id).await {
+            Ok(Some(said)) => println!("ok: {said}"),
+            Err(e) => {
                 println!("failed");
                 println!("  {e}");
                 if interactive && !Confirm::with_theme(&theme()).with_prompt("Save this configuration anyway?").default(false).interact()? {
                     bail!("setup cancelled; nothing was changed");
                 }
             }
-            Err(_) => println!("no answer within 120s; saving anyway"),
+            Ok(None) => println!("no answer within 120s; saving anyway"),
         }
     }
 

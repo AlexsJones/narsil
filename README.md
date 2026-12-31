@@ -7,7 +7,7 @@
 </p>
 
 ```sh
-brew install AlexsJones/narsil/narsil && narsil setup
+brew install AlexsJones/narsil/narsil && narsil ui
 ```
 
 <p align="center">
@@ -131,14 +131,16 @@ You can see what it did, what it is doing, and whose work each line is.
 
 ## Install
 
-One line installs narsil and sets it up, on macOS and on Linux:
+One line installs narsil, on macOS and on Linux:
 
 ```sh
-brew install AlexsJones/narsil/narsil && narsil setup
+brew install AlexsJones/narsil/narsil
 ```
 
-`narsil setup` chooses a backend, stores the key and picks a model. Then open it whichever way
-you like; both show the same sessions:
+Then open it. There is nothing to run first for the application: the first time it opens it [sets
+narsil up](docs/desktop.md#the-first-opening), asking for a backend, its key and a model. To use
+only the terminal, `narsil setup` asks the same there. Either is enough for both, and both show the
+same sessions:
 
 | | macOS | Linux |
 | --- | --- | --- |

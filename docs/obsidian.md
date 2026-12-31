@@ -1,6 +1,7 @@
 # Obsidian
 
-`narsil setup` offers the vaults Obsidian knows about (or `narsil setup --obsidian <folder>`). With
+[The window](desktop.md#the-first-opening), the first time it is opened, and `narsil setup` both
+offer the vaults Obsidian knows about (or `narsil setup --obsidian <folder>`). With
 a vault set under `[obsidian]`:
 
 - **Your notes become something the agent can use.** `vault_search` finds notes by their words,

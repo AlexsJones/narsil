@@ -5,21 +5,33 @@
 One line, on macOS and on Linux:
 
 ```sh
-brew install AlexsJones/narsil/narsil && narsil setup
+brew install AlexsJones/narsil/narsil
 ```
 
-It installs the `narsil` command and the [desktop application](desktop.md) together, and
-`narsil setup` chooses a backend, stores the key, picks a model, and sets permissions and sudo.
+It installs the `narsil` command and the [desktop application](desktop.md) together.
 
 or from source, with a Rust toolchain:
 
 ```sh
 cargo install --path .                    # the command alone: puts `narsil` in ~/.cargo/bin
 make desktop                              # the command and the application
-narsil setup
 ```
 
-Then open it, in the terminal or in a window:
+## Set up
+
+narsil needs a backend, its key and a model. Say which in the window or in the terminal; once is
+enough for both.
+
+- **In the application**, open it: `narsil ui`, or its icon. The first time, it [asks for what it
+  needs](desktop.md#the-first-opening), and `narsil setup` is not needed.
+- **In the terminal**, run `narsil setup`. It asks the same, and can also arrange for sudo to work
+  without a password. On a server, or to change backend later, this is the one to use.
+
+![The first page of the setup in the window: the backends to choose from](img/desktop-setup.png)
+
+## Open it
+
+In the terminal or in a window:
 
 | | macOS | Linux |
 | --- | --- | --- |

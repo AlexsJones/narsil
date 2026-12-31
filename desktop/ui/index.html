@@ -114,6 +114,25 @@
     <div id="sheet-body"></div>
   </section>
 </div>
+<div id="welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title" hidden>
+  <div class="bar" data-tauri-drag-region></div>
+  <form id="welcome-form" novalidate>
+    <ol id="welcome-steps" aria-label="Steps"></ol>
+    <header>
+      <h1 id="welcome-title" tabindex="-1"></h1>
+      <p id="welcome-text"></p>
+    </header>
+    <div id="welcome-body"></div>
+    <div id="welcome-wrong" role="alert" hidden></div>
+    <footer>
+      <button id="welcome-back" class="plain" type="button">Back</button>
+      <span id="welcome-note" role="status"></span>
+      <button id="welcome-skip" class="plain" type="button" hidden></button>
+      <button id="welcome-next" class="plain yes" type="submit"></button>
+    </footer>
+  </form>
+</div>
+<script src="welcome.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

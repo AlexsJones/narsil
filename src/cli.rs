@@ -530,7 +530,9 @@ fn open_window(window: Window) -> Result<()> {
         println!("{}", if window.install { crate::desktop::install::install()? } else { crate::desktop::install::uninstall()? });
         return Ok(());
     }
-    require_configured(&Paths::resolve())?;
+    // Not set up yet is no reason to stay shut: the window asks what `narsil setup` would.
+    // A config.toml that cannot be read is, and is said rather than written over.
+    Config::load(&Paths::resolve())?;
     // Started from an icon there is no directory to speak of: home is where it works.
     let here = cwd().ok().filter(|dir| dir != "/").or_else(|| std::env::var("HOME").ok()).unwrap_or_else(|| "/".into());
     crate::desktop::run(crate::desktop::Open { cwd: here, session: window.session, cont: window.cont })

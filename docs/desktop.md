@@ -20,7 +20,8 @@ the window stops nothing; the daemon carries on.
 brew install AlexsJones/narsil/narsil
 ```
 
-installs the application with the command, on macOS and on Linux.
+installs the application with the command, on macOS and on Linux. `narsil setup` is not needed: the
+application [asks for what it needs](#the-first-opening) the first time it is opened.
 
 | | macOS | Linux |
 | --- | --- | --- |
@@ -51,11 +52,34 @@ Opened from its icon, the application works in your home directory and is given 
 `PATH`. It asks your login shell for the `PATH` a terminal would have, so that a daemon it starts, and
 the commands the agent runs, find what you have installed; a shell that does not say within a few
 seconds leaves the `PATH` as it was, with Homebrew's, cargo's and `~/.local/bin` added. Something
-that stops it opening (narsil not yet set up with `narsil setup`, say) is said in a dialog, since
+that stops it opening (a `config.toml` that cannot be read, say) is said in a dialog, since
 there is no terminal to say it in.
 
 `narsil update` keeps the application with the command ([Updating](getting-started.md#updating)),
 and the window can do it itself: see the daemon's light below.
+
+## The first opening
+
+Opened on a narsil that is not set up, the window asks what `narsil setup` would, before anything
+else:
+
+![The first page of the setup: the backends to choose from, one marked as having a key in the environment and the local one as running](img/desktop-setup.png)
+
+1. **Backend.** One whose key is in your environment is marked, and so is a model server already
+   running on this machine.
+2. **Connect.** The API key, or the address of the server. Servers on the usual ports of llama.cpp,
+   Ollama, LM Studio and vLLM are found and offered. narsil goes on once the backend has answered.
+3. **Model.** From the backend's own list, or an id typed.
+4. **Preferences.** Whether to ask before commands and writes, sudo, and an [Obsidian
+   vault](obsidian.md).
+5. **Check.** The model is asked for a word. If it does not give one, the reason is shown, and any
+   step can be gone back to.
+
+Nothing is written until the end: a window closed halfway leaves narsil as it was. A key goes to
+`credentials.toml` (mode 0600), the rest to `config.toml`, where anything already there stays, and
+the daemon is restarted on them. If `narsil setup` is run in a terminal meanwhile, the window sees
+that when it is next in front, and stops asking. Changing sudo's own rules needs a password, so that
+part is left to `narsil setup`.
 
 ## What is in it
 
@@ -238,6 +262,8 @@ together](development.md#releasing).
   brought to it, links, notifications, its size.
 - `src/desktop/install.rs` puts narsil among the desktop's applications: the entry and icons on
   Linux, `narsil.app` on a Mac.
+- `src/desktop/welcome.rs` and `desktop/ui/welcome.js` are the first opening. What is done with the
+  answers is in `src/setup.rs`, which `narsil setup` shares.
 - `src/desktop/sheets.rs` answers the slash commands, and describes each sheet as blocks (figures,
   bars, tables, lists) from the same parts of narsil the TUI reads.
 - `desktop/ui/` is what the web view draws: plain HTML, CSS and JavaScript with no build step and no

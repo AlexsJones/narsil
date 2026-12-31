@@ -25,6 +25,7 @@ pub mod install;
 mod native;
 mod packs;
 mod sheets;
+mod welcome;
 
 /// What `narsil ui` was asked to open.
 pub struct Open {
@@ -776,6 +777,8 @@ async fn boot(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
         // Whether to ask, unasked, if there is a newer release: not while being tried out.
         "checks": (!cfg!(debug_assertions) || std::env::var_os("NARSIL_UI_LATEST").is_some()) && std::env::var_os("NARSIL_UI_QUIET").is_none(),
         "talk": talk,
+        // What to ask, when narsil is not set up; null when it is.
+        "setup": welcome::questions(&desk).await.map_err(said)?,
     });
     witness("boot", &start);
     Ok(start)
@@ -1079,7 +1082,8 @@ pub fn run(open: Open) -> Result<()> {
     tauri::Builder::default()
         .manage(desk)
         .invoke_handler(tauri::generate_handler![
-            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, daemon_state, update_check, update_run, reopen, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of
+            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, daemon_state, update_check, update_run, reopen, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of,
+            welcome::setup_questions, welcome::setup_local, welcome::setup_models, welcome::setup_try, welcome::setup_keep, welcome::setup_folder
         ])
         .setup(move |app| {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

@@ -1891,7 +1891,7 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
                 return Ok(json!({ "flash": "say which directory of that machine", "insert": "/cd " }));
             } else {
                 // No directory said: the system's own window for choosing one.
-                match native::choose_directory(app, &here).await {
+                match native::choose_directory(app, "Work in a directory", &here).await {
                     Some(chosen) => chosen,
                     None if std::env::var_os("NARSIL_UI_QUIET").is_some() => return Ok(json!({ "flash": "say which directory", "insert": "/cd " })),
                     None => return Ok(json!({})),
