@@ -7,6 +7,9 @@ on the right, the file explorer on the left.
 
 <p align="center"><sub>A request being worked on. Left, the files it has made (+), changed (~) and read (○). Right, the plan: one item done, two held by subagents.</sub></p>
 
+The same sessions, with the same commands, are in a window with `narsil ui`: see [the desktop
+application](desktop.md). What is started in one can be carried on in the other.
+
 ## Keys
 
 Every key in this table can be changed: see [Changing the keys](#changing-the-keys).

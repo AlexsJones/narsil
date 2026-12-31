@@ -135,6 +135,10 @@ An archive holds two things. `narsil` is the daemon, the TUI and the command lin
   (`brew install cargo-zigbuild`). The macOS builds need a Mac, and the Linux archives need a
   `narsil-desktop` in each of `prebuilt/linux_amd64` and `prebuilt/linux_arm64` (from a Linux
   machine: `cargo build --release --features desktop --bin narsil-desktop`).
+- **Before a tag**: rehearse on the commit to be tagged. The tagged run builds the desktop
+  application for both kinds of Mac and both Linux architectures before it makes any archive, so
+  a break in any of them stops the whole release, the terminal program's with it. Only the
+  job that publishes can write to the repository; the Linux builds are given a token that reads.
 - **The tap** is written with a deploy key that can push to that repository and nothing else. Its
   private half is the `HOMEBREW_TAP_DEPLOY_KEY` secret of this repository.
 - `.github/workflows/ci.yml` builds and tests every push and pull request on Linux, and on macOS

@@ -22,14 +22,23 @@ brew install AlexsJones/narsil/narsil
 
 installs the application with the command, on macOS and on Linux.
 
+| | macOS | Linux |
+| --- | --- | --- |
+| **The TUI** | `narsil` | `narsil` |
+| **The app** | `narsil ui`, or **narsil** in Spotlight, the Launchpad or the Dock (`open -a narsil`) | `narsil ui`, or **narsil** among your applications |
+
 - **On a Mac** it is `narsil.app`, in Applications: open it from Spotlight, the Launchpad or the
-  Dock. `narsil ui` in a terminal opens the same application.
+  Dock. `narsil ui` in a terminal opens the same application. It is signed for the machine it
+  runs on and not with a developer certificate, which Homebrew's install allows for; the first
+  time `/voice` is used from the application, macOS asks leave for the microphone.
 - **On Linux** it is `narsil-desktop`, beside `narsil`, and `narsil ui` starts it. The first time
   the window opens, narsil lists itself among your applications (an entry in
   `~/.local/share/applications` and icons in `~/.local/share/icons`), so from then on it is also in
   the launcher and has its icon in the dock. `narsil ui --install` does that without opening the
-  window, and `narsil ui --uninstall` takes it away. It needs WebKitGTK 4.1, which a GNOME desktop
-  has; elsewhere it is the package named `webkit2gtk4.1` or `libwebkit2gtk-4.1-0`.
+  window, and `narsil ui --uninstall` takes it away, after which it stays away until it is
+  installed again. It needs WebKitGTK 4.1, which a GNOME desktop has; elsewhere it is the package
+  named `webkit2gtk4.1` or `libwebkit2gtk-4.1-0`, and without it `narsil ui` fails saying that
+  `libwebkit2gtk-4.1.so.0` cannot be found.
 
 The `narsil` command itself has no window in it and links no desktop library: it is what runs the
 daemon, and it is the whole of narsil on a server. Asked for `narsil ui`, it starts the application.
@@ -40,12 +49,20 @@ restarts the daemon on it, and puts it among your applications (on a Mac, as `na
 
 Opened from its icon, the application works in your home directory and is given the desktop's short
 `PATH`. It asks your login shell for the `PATH` a terminal would have, so that a daemon it starts, and
-the commands the agent runs, find what you have installed.
+the commands the agent runs, find what you have installed; a shell that does not say within a few
+seconds leaves the `PATH` as it was, with Homebrew's, cargo's and `~/.local/bin` added. Something
+that stops it opening (narsil not yet set up with `narsil setup`, say) is said in a dialog, since
+there is no terminal to say it in.
+
+`narsil update` keeps the application with the command ([Updating](getting-started.md#updating)),
+and the window can do it itself: see the daemon's light below.
 
 ## What is in it
 
 It has the session list, the conversation with replies as they stream, tool calls with their
-output, sending and interrupting, and approvals; and around those:
+output, sending and interrupting, and approvals. Enter sends and Shift+Enter makes a new line; a
+run is stopped with Esc or the button, not by Enter in an empty box. Where a key below is given
+with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl+Tab. Around those:
 
 - **The super bar.** `/` or Ctrl+K (⌘K) slides it out over the message box: every command in the
   TUI's own sections, what each does, how things stand with it now (`now nord`, `on now`) and why one
@@ -66,12 +83,16 @@ output, sending and interrupting, and approvals; and around those:
   session shows under the pointer, Delete on one that has the keys, and a button on each row of
   `/sessions`. It is asked about first, saying what goes with it (its messages, its subagents,
   a goal it was still working on, which is cancelled), and a session at work is not deleted
-  until it is stopped.
-- **The side panel** (Ctrl+. or `/panel`): the goal this session works on, the work of its
-  directory, and its subagents, each a click from its own conversation. The goal is paused,
-  resumed, budgeted and cancelled from its card; cancelling, which cannot be taken back, is
-  asked about first. A click on an item of the
-  plan goes to where the conversation last touched it and lights that row; an item only another
+  until it is stopped. *Delete all*, at the head of the list (and at the top of `/sessions`,
+  and on a right-click in the list), deletes every session that is not at work: it says how many go and asks first, and deletes
+  the ones that were agreed to, not any begun since.
+- **The side panel** (Ctrl+. or `/panel`): the goal this session works on, its work, and its
+  subagents, each a click from its own conversation. The work is the session's own: what it and
+  its subagents planned or took up, in the trees that belongs to, and not what other sessions in
+  the same directory are doing; *This directory* beside it lists all of it, and says how much
+  more there is. The goal is paused, resumed, budgeted and cancelled from its card; cancelling,
+  which cannot be taken back, is asked about first. A click on an item of the plan goes to where
+  the conversation last touched it and lights that row; in *This directory*, an item only another
   session worked on opens that session in a tab. Hovering shows what the item says and what came
   of it.
 - **The vault** (Ctrl+O, ⌘O), under the sessions when an [Obsidian vault](obsidian.md) is set: its
@@ -88,17 +109,12 @@ output, sending and interrupting, and approvals; and around those:
 - **Copying.** Every reply, message, code block and tool output has a Copy button; Ctrl+Shift+C
   copies the last reply as it was written.
 - **`!`** at the start of a message runs it as a shell command where the session is, as in the TUI.
+  A message that begins with a path (`/var/log/…`) is a message; a `/word` that is no command is
+  said to be none, and what was typed stays in the box.
 - **Of the desktop:** a word from the system when a run ends or asks leave while the window is not
-  in front (`NARSIL_UI_QUIET` silences it), links opened in the browser, the window named after its
-  conversation, its size kept between openings, and Ctrl +/-/0 to draw everything larger or smaller.
-
-- **Work is the session's own.** The side panel lists what this session and its subagents
-  planned or worked on, in the trees it belongs to, and not what other sessions in the same
-  directory are doing. *This directory* beside it lists all of it, and says how much more
-  there is.
-- **Deleting every session** is *Delete all…* at the top of `/sessions`, and in the menu of
-  any session in the sidebar. It says how many go and asks first; sessions at work are left,
-  and goals still being worked on are cancelled.
+  in front (`NARSIL_UI_QUIET` silences it), links opened in the browser (the window itself goes
+  nowhere but narsil), the window named after its conversation, its size kept between openings,
+  and Ctrl +/-/0 to draw everything larger or smaller.
 - **The daemon's light** is at the foot of the sidebar, beside the version: green while the
   daemon answers, amber when the daemon is an older narsil than the window, red when it does
   not answer. A click says which narsil the daemon is and how long it has been up, and
@@ -126,13 +142,12 @@ output, sending and interrupting, and approvals; and around those:
   `/kubenodes` opens its pods, warnings and accelerators, a pod its containers and their logs. The
   arrow in the sheet's corner (Alt+←) goes back to where it was opened from, at the place and
   filter it was left; the circle reads it again.
-
 - **The trace** (`/trace`): what the session did, a step to a row, with everything about the step
   chosen beside it: what the model was sent and said, what the tool was called with, what came
   back. Click a step or walk them with the arrows; the two sides scroll apart. Runs and subagents
   fold at their arrows (or ← and →), "What failed" keeps only that, and Enter, a double click or
   "Show in the conversation" goes to the step where it is in the conversation. While the session
-  works, the trace follows it.
+  works, the trace follows it, leaving the step being read where it was.
 - **`/usage` and `/stats`** say the few figures that matter first, each with what it is made of;
   then how a whole divides, as one bar shared out (what was sent between cache and new, what a
   call carries, where the time went); then the tables, whose rows unfold: a tool to its slowest
@@ -148,6 +163,9 @@ to the TUI is noticed here.
 
 `/voice` records with `[voice] record_command` and writes what `transcribe_command` hears into the
 message; the message box is ringed red while it records.
+
+The window talks to whatever daemon is running, which may be an older narsil than the window (after
+an update that did not restart it): the light says so, and a click restarts it.
 
 Icons for every system are in `desktop/icons/` (`icon.icns`, `icon.ico`, and the PNG sizes Linux
 wants), `desktop/narsil.desktop` is the entry a Linux desktop lists the application by, and
