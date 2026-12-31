@@ -204,20 +204,69 @@ function draw(row) {
   }
 }
 
-// The number of the last patch drawn.
+// The number of the last patch drawn, and the latest patches of news: a conversation
+// that arrives whole after news of it has is drawn, and the news after it drawn again.
 let drawn = 0;
+let wholeDrawn = 0;
+let recent = [];
+let resyncing = false;
 
+// The whole conversation, asked for again: for a page that was told things out of their order.
+function resync() {
+  if (resyncing) return;
+  resyncing = true;
+  invoke("resync").then(
+    (p) => {
+      resyncing = false;
+      patch(p);
+    },
+    () => (resyncing = false),
+  );
+}
+
+// Patches reach the page by two roads (the answer to what it asked, and news pushed
+// to it) and can cross on the way.
 function patch(p) {
-  // An older patch arriving after a newer one would put the page back: what was
-  // said by two roads is asked for again, whole, instead.
-  if (p.seq < drawn) {
-    invoke("resync").then(patch, () => {});
+  const of = (q) => q.session?.id || null;
+  if (p.whole) {
+    // The whole of a conversation is drawn whenever it comes, and what was told of it since
+    // after it; unless a later whole has been drawn already, which an earlier one never replaces.
+    if (p.seq < wholeDrawn) return;
+    wholeDrawn = p.seq;
+    recent = recent.filter((q) => q.seq > p.seq && of(q) === of(p));
+    drawPatch(p);
+    drawn = p.seq;
+    for (const q of recent) {
+      drawPatch(q);
+      drawn = q.seq;
+    }
     return;
   }
+  // Older news after newer would put the page back.
+  if (p.seq < drawn) return resync();
+  recent.push(p);
+  if (recent.length > 80) recent.shift();
+  // News of a conversation the page is not yet showing waits for that conversation.
+  if (of(p) !== current) return resync();
+  drawPatch(p);
   drawn = p.seq;
+}
+
+// Whether the reader is at the foot of the conversation, and so is kept there as it
+// grows: by what is said, by a picture arriving, by the page being made narrower.
+let atFoot = true;
+$("talk").addEventListener("scroll", () => {
+  const talk = $("talk");
+  atFoot = talk.scrollHeight - talk.scrollTop - talk.clientHeight < 60;
+});
+new ResizeObserver(() => {
+  if (atFoot) $("talk").scrollTop = $("talk").scrollHeight;
+}).observe($("rows"));
+
+function drawPatch(p) {
   const talk = $("talk");
   // Stay at the foot of the page only if the reader was already there.
-  const pinned = p.whole || talk.scrollHeight - talk.scrollTop - talk.clientHeight < 60;
+  const pinned = p.whole || atFoot;
   if (p.whole) {
     rows.clear();
     $("rows").replaceChildren();
@@ -253,11 +302,20 @@ function patch(p) {
   mark();
   tabSeen();
   go();
-  if (pinned) talk.scrollTop = talk.scrollHeight;
+  if (pinned) {
+    talk.scrollTop = talk.scrollHeight;
+    atFoot = true;
+  }
 }
+
+let asked_for = "";
 
 function asks(list) {
   const box = $("asks");
+  // Drawn again only when they are other asks: a button made anew under the pointer loses its click.
+  const now = JSON.stringify(list);
+  if (now === asked_for) return;
+  asked_for = now;
   box.replaceChildren();
   for (const a of list) {
     const ask = el("div", "ask");
@@ -584,6 +642,8 @@ function drawTabs() {
 
 // The conversation shown is the tab in front: one of the tabs if it is among
 // them, and otherwise where the tab in front has now gone.
+let tabs_drawn = "";
+
 function tabSeen() {
   if (switching) return;
   const at = current ? tabs.indexOf(current) : -1;
@@ -596,6 +656,10 @@ function tabSeen() {
     tabAt = Math.min(tabAt, tabs.length - 1);
     tabs[tabAt] = current;
   }
+  // Told of with every word of a reply, and drawn only when there is something new to draw.
+  const now = JSON.stringify([tabs, tabAt, $("title").textContent]);
+  if (now === tabs_drawn) return;
+  tabs_drawn = now;
   kept.set("tabs", tabs);
   drawTabs();
 }
@@ -1197,7 +1261,9 @@ async function run(text, quiet) {
   if (commands.some((c) => c.name === name)) {
     kept.set("recent", [name, ...kept.get("recent", []).filter((n) => n !== name)].slice(0, 6));
   }
-  took(await call("command", { text }), text, quiet);
+  const r = await call("command", { text });
+  took(r, text, quiet);
+  return r;
 }
 
 // One setting, changed where it stands: a switch for what is on or off, a
@@ -1476,6 +1542,10 @@ let traceAt = { chosen: null, folded: new Set(), failed: false, timer: null };
 function traceBlock(b) {
   const was = document.querySelector(".trace-list");
   const top = was ? was.scrollTop : null;
+  // Read again as a session works, it is left as the reader had it: the step open and
+  // where it was scrolled to, and the keys still walking the list.
+  const before = $("trace-detail");
+  const [walking, beforeTop] = [!!was && document.activeElement === was, before ? before.scrollTop : 0];
   if (b.chosen != null) {
     traceAt.chosen = b.chosen;
     traceAt.failed = false;
@@ -1500,6 +1570,11 @@ function traceBlock(b) {
   const list = el("div", "trace-list");
   list.tabIndex = 0;
   const detail = el("div", "trace-detail");
+  if (before) {
+    detail.dataset.shown = before.dataset.shown || "";
+    detail.append(...before.childNodes);
+    before.removeAttribute("id");
+  }
   detail.id = "trace-detail";
   panes.append(list, detail);
   root.append(tools, panes);
@@ -1626,15 +1701,18 @@ function traceBlock(b) {
   requestAnimationFrame(() => {
     if (top != null && b.chosen == null) list.scrollTop = top;
     else list.querySelector(".on")?.scrollIntoView({ block: "center" });
+    detail.scrollTop = beforeTop;
     if (traceAt.chosen != null) choose(traceAt.chosen, true);
-    if (document.activeElement === $("sheet-close")) list.focus();
+    if (walking || document.activeElement === $("sheet-close")) list.focus();
   });
   // A session at work is read again as it goes.
   clearTimeout(traceAt.timer);
   if (b.running) {
     traceAt.timer = setTimeout(() => {
       // Asked of narsil directly: reading it again is not the user running a command.
-      if (sheetId === "trace" && !$("veil").hidden) call("command", { text: "/trace" }).then((r) => took(r, "/trace"));
+      const open = () => sheetId === "trace" && !$("veil").hidden;
+      // (Still open when the answer comes, or it was closed meanwhile and stays closed.)
+      if (open()) call("command", { text: "/trace" }).then((r) => open() && took(r, "/trace"));
     }, 2500);
   }
   return root;
@@ -2113,7 +2191,7 @@ function barKey(e) {
     if (p?.kind === "command") setInput(`${p.name} `);
     else if (p?.kind === "choice" && p.run.includes(" ")) setInput(p.run);
     else shake();
-  } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+  } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     takePick();
   } else if (e.key === "Escape") {
     if (want.level === "choices") setInput("/");
@@ -2136,9 +2214,15 @@ async function send() {
     return;
   }
   if (typed.startsWith("/") && chips.length === 0) {
-    setInput("");
-    run(typed);
-    return;
+    const word = typed.split(/\s/)[0];
+    // A path at the head of what is said (/var/log/…) is something said, and not a command.
+    if (word.startsWith("//") || !word.slice(1).includes("/") || commands.some((c) => c.name === word)) {
+      setInput("");
+      const r = await run(typed);
+      // Not a command after all: what was typed is not lost with it.
+      if (r?.flash?.startsWith("unknown command") && !$("input").value) setInput(typed);
+      return;
+    }
   }
   const waiting = chips;
   const parts = [typed, ...waiting.map(chipText)].filter(Boolean);
@@ -2174,9 +2258,11 @@ $("input").addEventListener("input", () => {
 
 $("input").addEventListener("keydown", (e) => {
   if (barKey(e)) return;
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+  // (229: the Enter that ends a word being composed, which WebKit says is no longer composing.)
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
-    send();
+    // Enter with nothing typed does nothing: stopping a run is Esc, or the button.
+    if ($("input").value.trim() || chips.length) send();
   } else if (e.key === "Backspace" && !$("input").value && chips.length) {
     // Backspace in an empty message takes the last thing brought to it.
     chips.pop();
@@ -2202,8 +2288,10 @@ function zoom(to) {
 }
 
 document.addEventListener("keydown", (e) => {
-  const mod = e.metaKey || e.ctrlKey;
+  // On a Mac the window's keys are ⌘'s: Ctrl's are the text's own (Ctrl+N next line, Ctrl+K cut to its end).
+  const mod = mac ? e.metaKey : e.ctrlKey;
   const key = e.key.toLowerCase();
+  if (e.keyCode === 229) return;
   if (mod && key === "k") {
     e.preventDefault();
     summon();
@@ -2263,7 +2351,7 @@ document.addEventListener("keydown", (e) => {
   } else if (mod && e.key === "0") {
     e.preventDefault();
     zoom(1);
-  } else if (!mod && !e.altKey && e.key.length === 1 && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "") && !window.getSelection()?.toString()) {
+  } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "") && !(e.key === " " && document.activeElement?.tagName === "BUTTON") && !window.getSelection()?.toString()) {
     // Typing anywhere goes to the one place there is to type.
     $("input").focus();
   }
@@ -2288,9 +2376,15 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// The window's own menu offers reloading the page, which means nothing here.
+// A link is not followed by the middle button either: the window shows narsil and nothing else.
+document.addEventListener("auxclick", (e) => {
+  if (e.target.closest?.("a[href]")) e.preventDefault();
+});
+
+// The window's own menu offers reloading the page, which means nothing here, and
+// on a link offers opening it in the window, which is not what the window is for.
 document.addEventListener("contextmenu", (e) => {
-  if (!window.getSelection()?.toString() && e.target !== $("input")) e.preventDefault();
+  if (e.target.closest?.("a[href]") || (!window.getSelection()?.toString() && e.target !== $("input"))) e.preventDefault();
 });
 
 // ---- starting -----------------------------------------------------------------
@@ -2302,7 +2396,22 @@ listen("narsil:patch", (event) => {
   if (was !== running) refresh();
 });
 
-listen("narsil:lost", (event) => trouble(String(event.payload)));
+// The daemon went away (restarted from a terminal, updated, stopped). The window
+// takes up with the next one where it was: the conversation is opened again, which
+// connects (and starts a daemon if none is up).
+listen("narsil:lost", async (event) => {
+  trouble(`${event.payload}; connecting again…`);
+  await new Promise((done) => setTimeout(done, 1500));
+  try {
+    const talk = current ? await invoke("open_session", { id: current }) : await invoke("resync");
+    patch(talk);
+    refresh();
+    readPanel();
+    trouble("connected to the daemon again", true);
+  } catch (e) {
+    trouble(`the daemon is not answering: ${e}. /daemonrestart starts it again.`);
+  }
+});
 
 (async () => {
   const start = await call("boot");
@@ -2328,11 +2437,18 @@ listen("narsil:lost", (event) => trouble(String(event.payload)));
   const first = start.talk?.session?.id;
   tabs = tabs.filter((id) => known.has(id) || id === first);
   if (first && !tabs.includes(first)) tabs.unshift(first);
+  // Opened on nothing, the new session is a tab of its own after those of last time.
+  if (!first && tabs.length) {
+    tabs.push(null);
+    tabAt = tabs.length - 1;
+  }
   sessions(start.sessions);
   if (start.talk) patch(start.talk);
   else $("empty").hidden = false;
   readPanel();
   readVault();
   grow();
+  // A daemon older than this window is said to be: it does nothing new until it is restarted.
+  invoke("stale").then((word) => word && trouble(word), () => {});
   for (const typed of (start.demo || "").split(";;").map((t) => t.trim()).filter(Boolean)) await run(typed);
 })();

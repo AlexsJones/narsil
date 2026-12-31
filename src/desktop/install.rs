@@ -45,6 +45,7 @@ pub fn install() -> Result<String> {
     #[cfg(not(target_os = "macos"))]
     {
         let data = data_dir();
+        let _ = std::fs::remove_file(unlisted());
         list(&data, &stable(&std::env::current_exe().context("finding this program")?))?;
         refresh(&data);
         Ok(format!("narsil is among the applications: {}", data.join("applications/narsil.desktop").display()))
@@ -55,9 +56,19 @@ pub fn install() -> Result<String> {
 pub fn uninstall() -> Result<String> {
     #[cfg(target_os = "macos")]
     {
+        if home().as_os_str().is_empty() {
+            anyhow::bail!("there is no HOME to look for ~/Applications in");
+        }
         let app = home().join("Applications/narsil.app");
         if !app.exists() {
             return Ok("narsil is not in ~/Applications; one that Homebrew installed is removed with `brew uninstall`".into());
+        }
+        // Only what `install` put there is taken away: narsil's own, and not Homebrew's.
+        if !std::fs::read_to_string(app.join("Contents/Info.plist")).is_ok_and(|plist| plist.contains("io.github.alexsjones.narsil")) {
+            return Ok(format!("{} is not narsil's; it is left as it is", app.display()));
+        }
+        if of_homebrew(&app) {
+            return Ok(format!("{} is Homebrew's: it is removed with `brew uninstall --cask narsil`", app.display()));
         }
         std::fs::remove_dir_all(&app).with_context(|| format!("removing {}", app.display()))?;
         Ok(format!("removed {}", app.display()))
@@ -65,6 +76,8 @@ pub fn uninstall() -> Result<String> {
     #[cfg(not(target_os = "macos"))]
     {
         let data = data_dir();
+        // Remembered, so that opening the window does not put it back.
+        let _ = std::fs::write(unlisted(), "");
         let _ = std::fs::remove_file(data.join("applications/narsil.desktop"));
         for (size, _) in ICONS {
             let _ = std::fs::remove_file(icon_at(&data, *size));
@@ -82,6 +95,10 @@ pub fn keep_listed() {
     #[cfg(target_os = "linux")]
     {
         let Ok(exe) = std::env::current_exe() else { return };
+        // Taken away with `narsil ui --uninstall`, it stays away until it is installed again.
+        if unlisted().exists() {
+            return;
+        }
         let data = data_dir();
         let for_everyone = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
         if std::env::split_paths(&for_everyone).any(|dir| dir.join("applications/narsil.desktop").is_file()) {
@@ -97,6 +114,20 @@ pub fn keep_listed() {
             refresh(&data);
         }
     }
+}
+
+/// The file that says narsil was taken from among the applications on purpose.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn unlisted() -> PathBuf {
+    crate::config::Paths::resolve().state_dir.join("desktop-unlisted")
+}
+
+/// Whether an application is the one Homebrew put there: its folder for narsil holds a link to it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn of_homebrew(app: &Path) -> bool {
+    ["/opt/homebrew/Caskroom/narsil", "/usr/local/Caskroom/narsil"].iter().filter_map(|kept| std::fs::read_dir(kept).ok()).flatten().flatten().any(|version| {
+        std::fs::read_link(version.path().join("narsil.app")).is_ok_and(|to| same_file(&to, app))
+    })
 }
 
 /// Where a user's own applications and icons are kept.
@@ -200,7 +231,15 @@ fn refresh(data: &Path) {
         let _ = std::process::Command::new(program).args(args).arg(dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     };
     quietly("update-desktop-database", &["-q"], data.join("applications"));
-    quietly("gtk-update-icon-cache", &["-q", "-t", "-f"], data.join("icons/hicolor"));
+    // A cache of the icons is brought up to date where there is one, and not made where
+    // there is none: once made it would have to be kept, by everything that adds an icon.
+    // Without one the folder's own time is what says it changed.
+    let icons = data.join("icons/hicolor");
+    if icons.join("icon-theme.cache").is_file() {
+        quietly("gtk-update-icon-cache", &["-q", "-t", "-f"], icons);
+    } else if let Ok(folder) = std::fs::File::open(&icons) {
+        let _ = folder.set_modified(std::time::SystemTime::now());
+    }
 }
 
 /// The `.app` this program is run from inside, if it is.

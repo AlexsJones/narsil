@@ -71,6 +71,28 @@ fn cargo_source(record: &str) -> Option<Source> {
     Some(Source::Git(url.unwrap_or_else(|| env!("CARGO_PKG_REPOSITORY").to_string())))
 }
 
+/// What to say to `cargo install` so that it builds narsil with the features it was
+/// installed with, out of cargo's `.crates2.json`: the desktop build stays one.
+fn cargo_features(record: &str) -> Vec<String> {
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(record) else { return Vec::new() };
+    let Some(install) = record.get("installs").and_then(|i| i.as_object()).and_then(|i| i.iter().find(|(k, _)| k.starts_with("narsil "))).map(|(_, v)| v) else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    if install["all_features"].as_bool() == Some(true) {
+        args.push("--all-features".to_string());
+    } else {
+        let features: Vec<&str> = install["features"].as_array().map(|f| f.iter().filter_map(|f| f.as_str()).collect()).unwrap_or_default();
+        if !features.is_empty() {
+            args.extend(["--features".to_string(), features.join(",")]);
+        }
+    }
+    if install["no_default_features"].as_bool() == Some(true) {
+        args.push("--no-default-features".to_string());
+    }
+    args
+}
+
 /// The numbers of a version: `v0.2.1-dev+abc` is (0, 2, 1), and not a finished release.
 fn numbers(version: &str) -> ((u64, u64, u64), bool) {
     let v = version.trim().trim_start_matches('v');
@@ -126,10 +148,20 @@ fn published_sum(checksums: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Which program of a release's archive replaces `exe`, and which is the other one that
+/// may be kept beside it.
+fn members(exe: &Path) -> (&'static str, &'static str) {
+    if exe.file_name().is_some_and(|name| name == "narsil-desktop") { ("narsil-desktop", "narsil") } else { ("narsil", "narsil-desktop") }
+}
+
 /// Download a release's binary for this machine, check it against the
 /// release's checksums, and put it in place of `exe`.
 async fn replace_from_release(version: &str, exe: &Path) -> Result<()> {
     let name = asset_name(version)?;
+    // An application of a Mac is a folder, signed as a whole: its program is not swapped for another.
+    if exe.to_string_lossy().contains(".app/Contents/MacOS/") {
+        bail!("this is narsil.app, which is updated whole: put the narsil.app of {name} (from the release's page) in its place, or install narsil with Homebrew, which keeps it up to date. Nothing was changed.");
+    }
     let base = format!("https://github.com/{}/releases/download/v{version}", repository());
     let client = http()?;
     let fetch = |what: String| {
@@ -159,22 +191,25 @@ async fn replace_from_release(version: &str, exe: &Path) -> Result<()> {
     let outcome = (|| -> Result<()> {
         let packed = work.join(&name);
         std::fs::write(&packed, &archive)?;
-        let unpacked = Command::new("tar").arg("-xzf").arg(&packed).arg("-C").arg(&work).arg("narsil").status().context("running tar")?;
+        // An archive holds two programs: `narsil`, and `narsil-desktop` with the window in
+        // it. This one is replaced by the one of its own name, never by the other.
+        let (own, other) = members(exe);
+        let unpacked = Command::new("tar").arg("-xzf").arg(&packed).arg("-C").arg(&work).arg(own).status().context("running tar")?;
         if !unpacked.success() {
-            bail!("could not unpack {name}");
+            bail!("could not unpack {own} from {name}; nothing was changed");
         }
-        let fresh = work.join("narsil");
+        let fresh = work.join(own);
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
-        // The desktop application, where it is kept beside the program, is brought up to
-        // date with it: the two are one release. An archive without one leaves it be.
-        let desktop = dir.join("narsil-desktop");
-        if desktop.is_file() && desktop != exe {
-            let theirs = Command::new("tar").arg("-xzf").arg(&packed).arg("-C").arg(&work).arg("narsil-desktop").stderr(std::process::Stdio::null()).status();
-            let newer = work.join("narsil-desktop");
+        // The other of the two, where it is kept beside this one, is brought up to date
+        // with it: the two are one release. An archive without one leaves it be.
+        let beside = dir.join(other);
+        if beside.is_file() && beside != exe {
+            let theirs = Command::new("tar").arg("-xzf").arg(&packed).arg("-C").arg(&work).arg(other).stderr(std::process::Stdio::null()).status();
+            let newer = work.join(other);
             if theirs.is_ok_and(|status| status.success()) && newer.is_file() {
                 std::fs::set_permissions(&newer, std::fs::Permissions::from_mode(0o755))?;
-                std::fs::rename(&newer, &desktop).with_context(|| format!("replacing {}", desktop.display()))?;
+                std::fs::rename(&newer, &beside).with_context(|| format!("replacing {}", beside.display()))?;
             }
         }
         // The running program keeps the file it was started from; the name now leads to the new one.
@@ -203,6 +238,8 @@ pub struct Opts {
 
 pub async fn update(paths: &Paths, opts: Opts) -> Result<()> {
     let exe = std::env::current_exe().context("finding the narsil program")?;
+    // As it is on the disk: a Mac says the name it was run by, which for Homebrew's is a link into its folder.
+    let exe = exe.canonicalize().unwrap_or(exe);
     let install = detect(&exe);
     let current = crate::VERSION;
     // Where the program will be once updated: Homebrew moves it to a folder named for the new version.
@@ -250,12 +287,19 @@ pub async fn update(paths: &Paths, opts: Opts) -> Result<()> {
         Install::Cargo { root, source } => {
             let mut cargo = Command::new("cargo");
             cargo.args(["install", "--locked", "--root"]).arg(root);
+            // Built as it was installed: a desktop build stays a desktop build.
+            cargo.args(std::fs::read_to_string(root.join(".crates2.json")).map(|record| cargo_features(&record)).unwrap_or_default());
             match source {
                 Source::Path(dir) if dir.join("Cargo.toml").is_file() => cargo.arg("--path").arg(dir),
                 Source::Path(dir) => bail!("narsil was installed from {}, which is no longer there. Install it again from a checkout, or with Homebrew.", dir.display()),
                 Source::Git(url) => cargo.args(["--git", url, "narsil"]),
             };
             run(&mut cargo)?;
+            // The application `narsil ui --install` made of the old program is made again of the new.
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("HOME").is_some_and(|home| Path::new(&home).join("Applications/narsil.app").is_dir()) && root.join("bin/narsil-desktop").is_file() {
+                let _ = Command::new(root.join("bin/narsil")).args(["ui", "--install"]).stdout(std::process::Stdio::null()).status();
+            }
         }
         Install::Standalone { exe } => match &latest {
             Some(latest) if newer(latest, current) => replace_from_release(latest, exe).await?,
@@ -331,6 +375,23 @@ mod tests {
         std::fs::write(root.join(".crates2.json"), r#"{"installs":{"ripgrep 14.0.0 (registry+x)":{}}}"#).unwrap();
         assert_eq!(detect(&exe), Install::Standalone { exe: exe.clone() }, "cargo put other things here, but not narsil");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cargo_builds_it_again_as_it_was_installed() {
+        let record = |entry: &str| format!(r#"{{"installs":{{"ripgrep 14.0.0 (registry+x)":{{"features":["pcre2"]}},"narsil 0.26.0 (path+file:///home/me/narsil)":{entry}}}}}"#);
+        assert_eq!(cargo_features(&record(r#"{"bins":["narsil","narsil-desktop"],"features":["desktop","k8s"],"all_features":false,"no_default_features":false}"#)), ["--features", "desktop,k8s"]);
+        // A plain install says nothing more to cargo than it did.
+        assert!(cargo_features(&record(r#"{"bins":["narsil"],"features":[],"all_features":false,"no_default_features":false}"#)).is_empty());
+        assert_eq!(cargo_features(&record(r#"{"features":[],"all_features":true,"no_default_features":true}"#)), ["--all-features", "--no-default-features"]);
+        assert!(cargo_features("not json").is_empty());
+        assert!(cargo_features(r#"{"installs":{}}"#).is_empty());
+    }
+
+    #[test]
+    fn each_program_of_a_release_is_replaced_by_its_own() {
+        assert_eq!(members(Path::new("/opt/narsil/narsil")), ("narsil", "narsil-desktop"));
+        assert_eq!(members(Path::new("/opt/narsil/narsil-desktop")), ("narsil-desktop", "narsil"));
     }
 
     #[test]

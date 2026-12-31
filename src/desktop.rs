@@ -63,6 +63,10 @@ struct Talk {
     context_tokens: i64,
     /// The `!` commands still running.
     shells: Vec<String>,
+    /// The session being opened in this one's place, and whether something it said
+    /// came while it was: that was not taken in, and the session is read again.
+    arriving: Option<String>,
+    missed: bool,
 }
 
 impl Transcript for Talk {
@@ -109,6 +113,12 @@ impl Talk {
 
     /// Take in something the daemon pushed. False if it was not for this conversation.
     fn event(&mut self, env: Envelope) -> bool {
+        // Passing words of a reply are made good by the message they end in; the rest is not.
+        if self.arriving.as_ref().is_some_and(|arriving| *arriving == env.session || matches!(env.event, Event::Approval { .. } | Event::ApprovalDone { .. }))
+            && !matches!(env.event, Event::TextDelta { .. } | Event::ThinkingDelta { .. })
+        {
+            self.missed = true;
+        }
         let Some(session) = &self.session else { return false };
         if env.root != session.root_id {
             return false;
@@ -315,7 +325,9 @@ struct Desk {
     paths: Paths,
     open: Open,
     store: Store,
-    conn: Mutex<Option<Arc<Conn>>>,
+    conn: Arc<Mutex<Option<Arc<Conn>>>>,
+    /// Held while a session is being opened: one is opened at a time.
+    opening: Mutex<()>,
     /// The daemon is being restarted from here: its going is no news.
     restarting: Arc<AtomicBool>,
     /// Counts the `!` commands, to tell them apart.
@@ -342,8 +354,8 @@ impl Desk {
         }
         let mut conn = Conn::connect_or_start(&self.paths).await?;
         let events = conn.take_events();
-        tauri::async_runtime::spawn(follow(app.clone(), self.talk.clone(), events, self.restarting.clone()));
         let conn = Arc::new(conn);
+        tauri::async_runtime::spawn(follow(app.clone(), self.talk.clone(), self.store.clone(), events, self.restarting.clone(), self.conn.clone(), Arc::downgrade(&conn)));
         *held = Some(conn.clone());
         Ok(conn)
     }
@@ -583,25 +595,42 @@ impl Desk {
 
     /// Show a session in the window and follow it.
     async fn show(&self, app: &AppHandle, id: &str) -> Result<Value> {
+        // One at a time: the session the daemon was last told to follow is then the one shown.
+        let _one = self.opening.lock().await;
         let conn = self.conn(app).await?;
         // Subscribe first, then read: an event in between is told apart by its message id.
         conn.call(Command::Attach { id: id.to_string() }).await?;
-        let v = conn.call(Command::SessionGet { id: id.to_string() }).await?;
-        let session: Session = serde_json::from_value(v["session"].clone())?;
-        let messages: Vec<StoredMessage> = serde_json::from_value(v["messages"].clone())?;
-        let mut talk = self.talk.lock().await;
-        *talk = Talk {
-            run_state: if v["running"] == true { "running".into() } else { session.run_state.clone() },
-            approvals: serde_json::from_value(v["approvals"].clone()).unwrap_or_default(),
-            context_tokens: session.context_tokens,
-            session: Some(session),
-            ..Talk::default()
-        };
-        for m in &messages {
-            talk.message(m);
+        let mut tries = 0;
+        loop {
+            {
+                let mut talk = self.talk.lock().await;
+                talk.arriving = Some(id.to_string());
+                talk.missed = false;
+            }
+            let v = conn.call(Command::SessionGet { id: id.to_string() }).await?;
+            let session: Session = serde_json::from_value(v["session"].clone())?;
+            let messages: Vec<StoredMessage> = serde_json::from_value(v["messages"].clone())?;
+            let mut fresh = Talk {
+                run_state: if v["running"] == true { "running".into() } else { session.run_state.clone() },
+                approvals: serde_json::from_value(v["approvals"].clone()).unwrap_or_default(),
+                context_tokens: session.context_tokens,
+                session: Some(session),
+                ..Talk::default()
+            };
+            for m in &messages {
+                fresh.message(m);
+            }
+            let mut talk = self.talk.lock().await;
+            tries += 1;
+            // Something it said came after it was read and before it could be shown (an ask for
+            // leave, a tool's end): the window was not yet following it, so it is read again.
+            if talk.missed && tries < 3 {
+                continue;
+            }
+            *talk = fresh;
+            retitle(app, talk.session.as_ref());
+            return Ok(talk.patch(true));
         }
-        retitle(app, talk.session.as_ref());
-        Ok(talk.patch(true))
     }
 }
 
@@ -609,17 +638,37 @@ impl Desk {
 /// the window. Everything already waiting is taken in before the window is told
 /// once, so a reply that streams fast is drawn as fast as the window can, not
 /// once a word.
-async fn follow(app: AppHandle, talk: Arc<Mutex<Talk>>, mut events: mpsc::UnboundedReceiver<Envelope>, restarting: Arc<AtomicBool>) {
+async fn follow(
+    app: AppHandle,
+    talk: Arc<Mutex<Talk>>,
+    store: Store,
+    mut events: mpsc::UnboundedReceiver<Envelope>,
+    restarting: Arc<AtomicBool>,
+    held: Arc<Mutex<Option<Arc<Conn>>>>,
+    this: std::sync::Weak<Conn>,
+) {
     // What the side panel is made of: news of any of it, and the panel is read again.
     let side = |e: &Envelope| matches!(e.event, Event::Work { .. } | Event::Goal { .. } | Event::Agent { .. } | Event::SessionChanged | Event::RunState { .. });
     while let Some(first) = events.recv().await {
         let mut talk = talk.lock().await;
         let (was_running, asked) = (talk.run_state == "running", talk.approvals.len());
+        // The session's own title, directory, model or mode changed: it is read again.
+        let shown = talk.session.as_ref().map(|s| s.id.clone());
+        let its_own = |e: &Envelope| matches!(e.event, Event::SessionChanged) && shown.as_deref() == Some(e.session.as_str());
         let mut beside = side(&first);
+        let mut renamed = its_own(&first);
         let mut changed = talk.event(first);
         while let Ok(more) = events.try_recv() {
             beside |= side(&more);
+            renamed |= its_own(&more);
             changed |= talk.event(more);
+        }
+        // (A session is given its title by the first thing said in it, of which nothing else tells.)
+        let untitled = talk.session.as_ref().is_some_and(|s| s.title.is_empty());
+        if let Some(now) = shown.filter(|_| renamed || untitled).and_then(|id| store.get_session(&id).ok().flatten()) {
+            changed |= renamed || !now.title.is_empty();
+            talk.session = Some(now);
+            retitle(&app, talk.session.as_ref());
         }
         if beside {
             let _ = app.emit("narsil:panel", ());
@@ -638,6 +687,15 @@ async fn follow(app: AppHandle, talk: Arc<Mutex<Talk>>, mut events: mpsc::Unboun
                 _ => None,
             });
             elsewhere(&app, &title, &last.unwrap_or_else(|| "It has stopped.".to_string()));
+        }
+    }
+    // The connection is over. It is let go of, so that the next thing asked makes
+    // another (starting a daemon if none is up) in place of waiting on this one;
+    // unless another has been made already, which is not this one's to let go of.
+    {
+        let mut held = held.lock().await;
+        if held.as_ref().is_some_and(|now| this.upgrade().is_some_and(|this| Arc::ptr_eq(now, &this))) {
+            *held = None;
         }
     }
     if !restarting.load(Ordering::SeqCst) {
@@ -806,6 +864,21 @@ async fn bar(app: AppHandle, desk: State<'_, Desk>, choices: Option<String>) -> 
     sheets::bar(&desk, &app, choices.as_deref()).await.map_err(said)
 }
 
+/// What there is to say of a daemon that is not this version of narsil: it goes on as
+/// it was until it is restarted. Nothing, when there is nothing to say or no daemon to ask.
+#[tauri::command]
+async fn stale(app: AppHandle, desk: State<'_, Desk>) -> Result<Option<String>, String> {
+    let Ok(conn) = desk.conn(&app).await else { return Ok(None) };
+    let Ok(status) = conn.call(Command::Status).await else { return Ok(None) };
+    Ok(crate::service::outdated(&status).map(|word| word.replace("/daemonrestart in the TUI", "/daemonrestart here")))
+}
+
+/// Say something in a window of the system's own: for what goes wrong before there
+/// is a window of narsil's to say it in.
+pub fn tell(text: &str) {
+    native::tell(text);
+}
+
 /// The whole conversation again: for a window that was told things out of their order.
 #[tauri::command]
 async fn resync(desk: State<'_, Desk>) -> Result<Value, String> {
@@ -871,7 +944,7 @@ pub fn run(open: Open) -> Result<()> {
     let paths = Paths::resolve();
     paths.ensure()?;
     let store = Store::open(&paths.db_file())?;
-    let desk = Desk { paths, open, store, conn: Mutex::new(None), restarting: Arc::new(AtomicBool::new(false)), shells: AtomicU64::new(0), talk: Arc::new(Mutex::new(Talk::default())), pending_model: Mutex::new(None), pending_mode: Mutex::new(None), place: Mutex::new(None), recorder: Mutex::new(None), #[cfg(feature = "k8s")] cluster: Mutex::new(None) };
+    let desk = Desk { paths, open, store, conn: Arc::new(Mutex::new(None)), opening: Mutex::new(()), restarting: Arc::new(AtomicBool::new(false)), shells: AtomicU64::new(0), talk: Arc::new(Mutex::new(Talk::default())), pending_model: Mutex::new(None), pending_mode: Mutex::new(None), place: Mutex::new(None), recorder: Mutex::new(None), #[cfg(feature = "k8s")] cluster: Mutex::new(None) };
     // The cluster is read through the context the TUI was last told to use.
     #[cfg(feature = "k8s")]
     if let Some(choice) = crate::config::Config::load(&desk.paths).ok().and_then(|cfg| crate::k8s::resolve(&cfg.tui.kube_context).ok()) {
@@ -889,13 +962,16 @@ pub fn run(open: Open) -> Result<()> {
     tauri::Builder::default()
         .manage(desk)
         .invoke_handler(tauri::generate_handler![
-            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of
+            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, stale, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of
         ])
         .setup(move |app| {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("narsil")
                 .inner_size(width, height)
-                .min_inner_size(640.0, 420.0);
+                .min_inner_size(640.0, 420.0)
+                // The window shows narsil and nothing else: a link is opened where links are
+                // opened, and no click of any kind takes the window itself to another page.
+                .on_navigation(|url| matches!(url.scheme(), "tauri" | "about") || url.host_str() == Some("tauri.localhost"));
             // On a Mac the window has no title bar of its own: the sidebar runs to the
             // top and the traffic lights sit in it, as in the system's own applications.
             #[cfg(target_os = "macos")]
