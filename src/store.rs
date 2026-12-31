@@ -769,6 +769,55 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The sessions in which every one of `words` was said, by the user or by the
+    /// agent, latest first: each with the message that last said them and its text.
+    /// What tools were given and gave back is not searched.
+    pub fn sessions_saying(&self, words: &[String], limit: usize) -> Result<Vec<(Session, i64, String)>> {
+        let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).collect();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The database narrows it to messages that hold the words somewhere; what was
+        // said is then read out of each, since the words may be in a tool's part of it.
+        let escaped = |w: &String| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let holds = vec!["m.blocks LIKE ? ESCAPE '\\'"; words.len()].join(" AND ");
+        let found: Vec<(String, i64, String)> = {
+            let db = self.db();
+            let mut stmt = db.prepare(&format!(
+                "SELECT m.session_id, m.id, m.blocks FROM messages m JOIN sessions s ON s.id = m.session_id \
+                 WHERE s.parent_id IS NULL AND {holds} ORDER BY m.id DESC LIMIT 4000"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(words.iter().map(escaped)), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut out: Vec<(Session, i64, String)> = Vec::new();
+        for (session, id, blocks) in found {
+            if out.len() >= limit {
+                break;
+            }
+            if out.iter().any(|(s, _, _)| s.id == session) {
+                continue;
+            }
+            let said: Vec<String> = serde_json::from_str::<Vec<Block>>(&blocks)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|b| match b {
+                    Block::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            let said = said.join("\n");
+            let lower = said.to_lowercase();
+            if !words.iter().all(|w| lower.contains(w.as_str())) {
+                continue;
+            }
+            if let Some(s) = self.get_session(&session)? {
+                out.push((s, id, said));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn children(&self, parent_id: &str) -> Result<Vec<Session>> {
         let db = self.db();
         let mut stmt =
@@ -1975,5 +2024,33 @@ mod tests {
         assert_eq!(store.resolve_session(&s.id[..4]).unwrap(), s.id);
         assert!(store.resolve_session("zzzzzzzz9").is_err());
         assert!(store.resolve_session("a%").is_err());
+    }
+
+    #[test]
+    fn sessions_are_found_by_what_was_said_in_them() {
+        let store = Store::open_memory().unwrap();
+        let text = |t: &str| vec![Block::Text { text: t.into() }];
+        let (tides, harbour) = (session(&store), session(&store));
+        store.append_message(&tides.id, Role::User, MsgKind::Message, &text("add retry with backoff to the client")).unwrap();
+        let later = store.append_message(&tides.id, Role::Assistant, MsgKind::Message, &text("The Backoff is in place: 100% of the tests pass")).unwrap();
+        store.append_message(&harbour.id, Role::User, MsgKind::Message, &text("who runs the harbour feed?")).unwrap();
+        // What a tool was given is not what was said, and neither is a subagent's own talk.
+        let call = Block::ToolUse { id: "t1".into(), name: "bash".into(), input: serde_json::json!({ "command": "grep backoff -r ." }), extra: None };
+        store.append_message(&harbour.id, Role::Assistant, MsgKind::Message, &[call]).unwrap();
+        let child = store
+            .create_session(NewSession { parent: Some(harbour.clone()), kind: "subagent".into(), cwd: "/work".into(), model: "mock/m".into(), perm_mode: "auto".into(), ..Default::default() })
+            .unwrap();
+        store.append_message(&child.id, Role::User, MsgKind::Message, &text("write the backoff tests")).unwrap();
+
+        let words = |q: &str| q.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let found = store.sessions_saying(&words("BACKOFF tests"), 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].0.id.as_str(), found[0].1), (tides.id.as_str(), later.id), "the last message to say it");
+        assert_eq!(store.sessions_saying(&words("harbour"), 10).unwrap()[0].0.id, harbour.id);
+        // The signs a search has for anything are only themselves here.
+        assert_eq!(store.sessions_saying(&words("100%"), 10).unwrap().len(), 1);
+        assert!(store.sessions_saying(&words("1_0"), 10).unwrap().is_empty());
+        assert!(store.sessions_saying(&words("type"), 10).unwrap().is_empty());
+        assert!(store.sessions_saying(&[], 10).unwrap().is_empty());
     }
 }

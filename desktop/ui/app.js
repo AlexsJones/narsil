@@ -264,43 +264,238 @@ function asks(list) {
 // ---- the sidebar ------------------------------------------------------------
 
 let listed = [];
+// What is looked for among the sessions: the ones whose conversations say it
+// (`said`) come a moment after the ones named by it, and `pick` is the row the
+// arrows have reached.
+const finding = { said: [], pick: 0, timer: null };
 
 function sessions(list) {
   listed = list;
-  const nav = $("sessions");
-  nav.replaceChildren();
-  let folder = null;
-  // Sessions come latest first; a heading each time the directory changes keeps
-  // the ones for one piece of work together without reordering them.
-  for (const s of list) {
-    if (s.place !== folder) {
-      folder = s.place;
-      nav.appendChild(el("div", "group", s.folder || s.place));
-    }
-    const item = el("button", "session");
-    item.type = "button";
-    item.dataset.id = s.id;
-    item.title = `${s.title}\n${s.place}`;
-    const name = el("div", "name");
-    if (s.running) name.appendChild(el("span", "dot"));
-    name.appendChild(el("span", "", s.title));
-    const sub = el("div", "sub");
-    sub.appendChild(el("span", "", s.model));
-    sub.appendChild(el("span", "", s.age));
-    item.append(name, sub);
-    item.onclick = (e) => (e.ctrlKey || e.metaKey ? openInTab(s.id) : open(s.id));
-    item.onauxclick = (e) => {
-      if (e.button === 1) openInTab(s.id);
-    };
-    nav.appendChild(item);
-  }
-  mark();
+  drawSessions();
   drawTabs();
 }
 
-function mark() {
-  for (const item of document.querySelectorAll(".session")) item.classList.toggle("on", item.dataset.id === current);
+// A session in the sidebar. `said` is where its conversation says what was looked for.
+function sessionItem(s, said) {
+  const item = el("button", "session");
+  item.type = "button";
+  item.dataset.id = s.id;
+  item.title = `${s.title}\n${s.place}`;
+  const name = el("div", "name");
+  if (s.running) name.appendChild(el("span", "dot"));
+  name.appendChild(el("span", "", s.title));
+  const sub = el("div", "sub");
+  sub.appendChild(el("span", "", s.model));
+  sub.appendChild(el("span", "age", s.age));
+  item.append(name, sub);
+  if (said) item.appendChild(el("div", "said", said.said));
+  // Deleting is a click away, and asked about before it is done.
+  const x = el("span", "x", "×");
+  x.title = "Delete this session…";
+  x.setAttribute("role", "button");
+  x.setAttribute("aria-label", `Delete ${s.title}`);
+  x.onclick = (e) => {
+    e.stopPropagation();
+    run(`//delete ${s.id}`);
+  };
+  item.appendChild(x);
+  const go = () => (said ? openAt(s.id, said.message) : open(s.id));
+  item.onclick = (e) => (e.ctrlKey || e.metaKey ? openInTab(s.id) : go());
+  item.onauxclick = (e) => {
+    if (e.button === 1) openInTab(s.id);
+  };
+  item.onkeydown = (e) => {
+    if (e.key === "Delete" || (e.key === "Backspace" && (e.metaKey || e.ctrlKey))) {
+      e.preventDefault();
+      run(`//delete ${s.id}`);
+    }
+  };
+  item.oncontextmenu = (e) => {
+    e.preventDefault();
+    menu(e, [
+      { label: "Open", run: go },
+      { label: "Open in a new tab", run: () => openInTab(s.id) },
+      { label: "Copy its id", run: () => copyText(s.id).then((done) => trouble(done ? `Copied ${s.id}` : "Could not copy", done)) },
+      null,
+      { label: "Delete…", danger: true, run: () => run(`//delete ${s.id}`) },
+    ]);
+  };
+  return item;
 }
+
+function drawSessions() {
+  const nav = $("sessions");
+  const words = $("session-find").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const named = listed.filter((s) => {
+    const has = `${s.title} ${s.place} ${s.model} ${s.id}`.toLowerCase();
+    return words.every((w) => has.includes(w));
+  });
+  const parts = [];
+  let folder = null;
+  // Sessions come latest first; a heading each time the directory changes keeps
+  // the ones for one piece of work together without reordering them.
+  for (const s of named) {
+    if (s.place !== folder) {
+      folder = s.place;
+      parts.push(el("div", "group", s.folder || s.place));
+    }
+    // One that is named by the words may say them too: its row then goes to where.
+    parts.push(sessionItem(s, words.length ? finding.said.find((f) => f.id === s.id) : null));
+  }
+  const said = words.length ? finding.said.filter((s) => !named.some((n) => n.id === s.id)) : [];
+  if (said.length) {
+    parts.push(el("div", "group", "In the conversation"));
+    for (const s of said) parts.push(sessionItem(s, s));
+  }
+  if (!parts.length && words.length) parts.push(el("div", "none", "No session has that."));
+  nav.replaceChildren(...parts);
+  finding.pick = Math.min(finding.pick, Math.max(0, nav.querySelectorAll(".session").length - 1));
+  mark();
+}
+
+// Open a session at the message that said what was looked for.
+async function openAt(id, message) {
+  await open(id);
+  const key = await invoke("row_of", { message }).catch(() => null);
+  if (key != null && rows.has(key)) goRow(key);
+}
+
+$("session-find").addEventListener("input", () => {
+  finding.said = [];
+  finding.pick = 0;
+  drawSessions();
+  clearTimeout(finding.timer);
+  const query = $("session-find").value.trim();
+  if (query.length < 2) return;
+  finding.timer = setTimeout(async () => {
+    const said = await invoke("sessions_find", { query }).catch(() => []);
+    if ($("session-find").value.trim() !== query) return;
+    finding.said = said;
+    drawSessions();
+  }, 220);
+});
+$("session-find").addEventListener("keydown", (e) => {
+  const found = [...$("sessions").querySelectorAll(".session")];
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    finding.pick = Math.max(0, Math.min(found.length - 1, finding.pick + (e.key === "ArrowDown" ? 1 : -1)));
+    mark();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    found[finding.pick]?.click();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    if ($("session-find").value) {
+      $("session-find").value = "";
+      $("session-find").dispatchEvent(new Event("input"));
+    } else $("input").focus();
+  }
+});
+$("session-find").addEventListener("focus", () => mark());
+$("session-find").addEventListener("blur", () => mark());
+
+function mark() {
+  const looking = document.activeElement === $("session-find");
+  [...document.querySelectorAll(".session")].forEach((item, i) => {
+    item.classList.toggle("on", item.dataset.id === current);
+    item.classList.toggle("picked", looking && i === finding.pick);
+    if (looking && i === finding.pick) item.scrollIntoView({ block: "nearest" });
+  });
+}
+
+// ---- asking, and a menu where the pointer is -----------------------------------
+
+let asked = null;
+
+// Ask before what cannot be taken back. The answer is the promise's: true only
+// for the button that says to go on. Esc, or a click outside, is no.
+function ask(a) {
+  if (asked) asked(false);
+  $("ask-title").textContent = a.title;
+  $("ask-text").textContent = a.text || "";
+  $("ask-no").textContent = a.no || "Cancel";
+  $("ask-yes").textContent = a.yes || "OK";
+  $("ask-yes").classList.toggle("danger", !!a.danger);
+  const was = document.activeElement;
+  $("ask").hidden = false;
+  // What does harm is not what Enter does without being reached for.
+  (a.danger ? $("ask-no") : $("ask-yes")).focus();
+  return new Promise((answer) => {
+    asked = (yes) => {
+      asked = null;
+      $("ask").hidden = true;
+      if (was?.isConnected) was.focus();
+      else $("input").focus();
+      answer(yes);
+    };
+  });
+}
+
+$("ask-yes").onclick = () => asked?.(true);
+$("ask-no").onclick = () => asked?.(false);
+$("ask").addEventListener("mousedown", (e) => {
+  if (e.target === $("ask")) asked?.(false);
+});
+// The keys are the question's while it is asked.
+document.addEventListener(
+  "keydown",
+  (e) => {
+    if (!asked) return;
+    if (e.key === "Escape") asked(false);
+    else if (e.key === "Tab" || e.key === "ArrowLeft" || e.key === "ArrowRight") (document.activeElement === $("ask-yes") ? $("ask-no") : $("ask-yes")).focus();
+    else if (e.key === "Enter" || e.key === " ") (document.activeElement === $("ask-yes") ? $("ask-yes") : $("ask-no")).click();
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true,
+);
+
+// A menu of things to do to what was right-clicked. An item that is null is a line between.
+function menu(e, items) {
+  const box = $("menu");
+  box.replaceChildren(
+    ...items.map((it) => {
+      if (!it) return el("hr");
+      const item = el("button", it.danger ? "danger" : "", it.label);
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      item.onclick = () => {
+        unmenu();
+        it.run();
+      };
+      return item;
+    }),
+  );
+  box.hidden = false;
+  // Where the pointer is, and wholly in the window.
+  box.style.left = `${Math.max(4, Math.min(e.clientX, window.innerWidth - box.offsetWidth - 6))}px`;
+  box.style.top = `${Math.max(4, Math.min(e.clientY, window.innerHeight - box.offsetHeight - 6))}px`;
+  box.querySelector("button")?.focus();
+}
+
+function unmenu() {
+  if ($("menu").hidden) return false;
+  $("menu").hidden = true;
+  return true;
+}
+
+document.addEventListener("mousedown", (e) => !e.target.closest?.("#menu") && unmenu(), true);
+window.addEventListener("blur", unmenu);
+$("menu").addEventListener("keydown", (e) => {
+  const items = [...$("menu").querySelectorAll("button")];
+  const at = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    unmenu();
+    $("input").focus();
+  }
+  // The keys are the menu's while it is open: Enter and the space bar press the item.
+  e.stopPropagation();
+});
 
 // ---- tabs ------------------------------------------------------------------------
 //
@@ -562,7 +757,13 @@ function drawPanel(p) {
     const acts = el("div", "acts");
     if (p.goal.status === "active") acts.appendChild(plainButton("Pause", () => run(`//goal pause ${p.goal.id}`)));
     if (["paused", "blocked", "limited"].includes(p.goal.status)) acts.appendChild(plainButton("Resume", () => run(`//goal resume ${p.goal.id}`)));
-    if (!["completed", "cancelled"].includes(p.goal.status)) acts.appendChild(plainButton("Budget", () => run("/budget")));
+    if (!["completed", "cancelled"].includes(p.goal.status)) {
+      acts.appendChild(plainButton("Budget", () => run("/budget")));
+      const cancel = plainButton("Cancel", () => run(`//goal cancel ${p.goal.id}`, true));
+      cancel.classList.add("danger");
+      cancel.title = "Stop working on this goal for good";
+      acts.appendChild(cancel);
+    }
     card.appendChild(acts);
     section.appendChild(card);
     parts.push(section);
@@ -867,9 +1068,34 @@ listen("tauri://drag-drop", async (event) => {
 let commands = [];
 let sections = [];
 
-// What a command, or a click in a sheet, came to.
-function took(r, cmd) {
+// A session that was deleted is in no tab any more. The tab in front, if it was
+// that one's, gives way to the one beside it; `true` says the window has gone there.
+function gone(id) {
+  const at = tabs.indexOf(id);
+  if (at < 0 || tabs.length < 2) return false;
+  const front = at === tabAt;
+  tabs.splice(at, 1);
+  if (at < tabAt) tabAt -= 1;
+  else if (front) tabAt = Math.min(tabAt, tabs.length - 1);
+  kept.set("tabs", tabs);
+  drawTabs();
+  if (!front) return false;
+  if (tabs[tabAt]) open(tabs[tabAt]);
+  else fresh();
+  return true;
+}
+
+// What a command, or a click in a sheet, came to. `quiet`: it was asked for
+// from beside the conversation, and no sheet is wanted for an answer.
+function took(r, cmd, quiet) {
   if (!r) return;
+  // Something that cannot be taken back: done only once it is said to be meant.
+  if (r.ask) {
+    ask(r.ask).then((yes) => yes && run(r.ask.run, quiet));
+    return;
+  }
+  if (quiet && r.sheet) r = { ...r, sheet: null };
+  if (r.gone && gone(r.gone)) r = { ...r, talk: null };
   if (r.talk) patch(r.talk);
   if (r.theme) keepTheme(r.theme);
   if (r.panel) togglePanel();
@@ -889,15 +1115,17 @@ function took(r, cmd) {
   if (r.voice !== undefined) document.body.classList.toggle("recording", r.voice);
   if (r.step) traceStep(r.step);
   if (r.sessions || r.talk) refresh();
-  if (r.talk) readPanel();
+  if (r.talk || quiet) readPanel();
+  // The list a session was deleted from is read again, less that one.
+  if (r.gone && sheetId === "sessions" && !$("veil").hidden) call("command", { text: "/sessions" }).then((again) => took(again, "/sessions"));
 }
 
-async function run(text) {
+async function run(text, quiet) {
   const name = text.split(/\s/)[0];
   if (commands.some((c) => c.name === name)) {
     kept.set("recent", [name, ...kept.get("recent", []).filter((n) => n !== name)].slice(0, 6));
   }
-  took(await call("command", { text }), text);
+  took(await call("command", { text }), text, quiet);
 }
 
 // One setting, changed where it stands: a switch for what is on or off, a
@@ -1896,7 +2124,7 @@ document.addEventListener("keydown", (e) => {
   if (mod && key === "k") {
     e.preventDefault();
     summon();
-  } else if (e.key === "Escape" && shut()) {
+  } else if (e.key === "Escape" && (unmenu() || shut())) {
     e.preventDefault();
   } else if (!$("veil").hidden) {
     // A sheet is open: keys are its own. Back is back to the sheet it was opened from.
@@ -1904,6 +2132,10 @@ document.addEventListener("keydown", (e) => {
     if ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !typing)) {
       if (sheetBack()) e.preventDefault();
     }
+  } else if (mod && key === "f") {
+    e.preventDefault();
+    $("session-find").focus();
+    $("session-find").select();
   } else if (mod && key === "o" && !$("vault").hidden) {
     e.preventDefault();
     vaultOpen(true);

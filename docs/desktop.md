@@ -57,8 +57,19 @@ output, sending and interrupting, and approvals; and around those:
   `/config`, `/keys`, `/help`, `/theme`, `/files`, `/ssh`, `/vault`, `/kubeconfig`, `/kubenodes`.
 - **Themes.** The TUI's twelve and the system's own light and dark. A theme is tried on as the light
   moves over it and kept with Enter or a click; it is kept in `config.toml`, so the TUI wears it too.
+- **The sessions**, down the left, with a search over them (Ctrl+F, ⌘F): a few letters keep the
+  sessions named by them, and a moment later the ones whose conversations say the words are
+  listed too, each with where; Enter or a click opens it at that place (`narsil sessions find
+  <words>` looks the same way from a terminal). A right-click on a
+  session offers opening it in a tab, copying its id, and deleting it. Deleting is also the × a
+  session shows under the pointer, Delete on one that has the keys, and a button on each row of
+  `/sessions`. It is asked about first, saying what goes with it (its messages, its subagents,
+  a goal it was still working on, which is cancelled), and a session at work is not deleted
+  until it is stopped.
 - **The side panel** (Ctrl+. or `/panel`): the goal this session works on, the work of its
-  directory, and its subagents, each a click from its own conversation. A click on an item of the
+  directory, and its subagents, each a click from its own conversation. The goal is paused,
+  resumed, budgeted and cancelled from its card; cancelling, which cannot be taken back, is
+  asked about first. A click on an item of the
   plan goes to where the conversation last touched it and lights that row; an item only another
   session worked on opens that session in a tab. Hovering shows what the item says and what came
   of it.

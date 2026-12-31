@@ -528,6 +528,22 @@ impl Desk {
         Ok(self.store.list_sessions(false, 200)?.iter().map(session_row).collect())
     }
 
+    /// The sessions in which the words of `query` were said, each with the words
+    /// round where they were last said and the message that said them.
+    fn sessions_find(&self, query: &str) -> Result<Vec<Value>> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let found = self.store.sessions_saying(&words, 30)?;
+        Ok(found
+            .iter()
+            .map(|(session, message, text)| {
+                let mut row = session_row(session);
+                row["said"] = json!(crate::secrets::kept(&crate::util::round_the_word(text, words.first().map(String::as_str).unwrap_or(""), 90)));
+                row["message"] = json!(message);
+                row
+            })
+            .collect())
+    }
+
     /// Show a session in the window and follow it.
     async fn show(&self, app: &AppHandle, id: &str) -> Result<Value> {
         let conn = self.conn(app).await?;
@@ -651,6 +667,17 @@ async fn boot(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
 #[tauri::command]
 async fn sessions(desk: State<'_, Desk>) -> Result<Vec<Value>, String> {
     desk.sessions().map_err(said)
+}
+
+#[tauri::command]
+async fn sessions_find(desk: State<'_, Desk>, query: String) -> Result<Vec<Value>, String> {
+    desk.sessions_find(&query).map_err(said)
+}
+
+/// The row of the conversation shown that a message was made into.
+#[tauri::command]
+async fn row_of(desk: State<'_, Desk>, message: i64) -> Result<Option<u64>, String> {
+    Ok(desk.talk.lock().await.row_of(message))
 }
 
 #[tauri::command]
@@ -825,7 +852,7 @@ pub fn run(open: Open) -> Result<()> {
     tauri::Builder::default()
         .manage(desk)
         .invoke_handler(tauri::generate_handler![
-            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find
+            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of
         ])
         .setup(move |app| {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

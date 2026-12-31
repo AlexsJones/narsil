@@ -626,10 +626,82 @@ fn sessions(desk: &Desk) -> Result<Value> {
         .iter()
         .map(|s| {
             let row = session_row(s);
-            json!({ "title": row["title"], "sub": row["place"], "badge": row["age"], "run": format!("//open {}", s.id) })
+            json!({
+                "title": row["title"],
+                "sub": row["place"],
+                "badge": row["age"],
+                "run": format!("//open {}", s.id),
+                "actions": [{ "label": "Delete", "run": format!("//delete {}", s.id), "danger": true }],
+            })
         })
         .collect();
     Ok(sheet("sessions", "Sessions", vec![list("", items)]))
+}
+
+/// What a command was asked to do, and whether it was said to be meant: the
+/// window asks first about what cannot be taken back, and says `yes` after.
+fn agreed(arg: &str) -> (&str, bool) {
+    match arg.trim().rsplit_once(' ') {
+        Some((rest, "yes")) => (rest.trim(), true),
+        _ => (arg.trim(), false),
+    }
+}
+
+/// Delete a session, with its subagents and all that is theirs. Asked for, it is
+/// asked about; said to be meant (`<id> yes`), it is done.
+async fn delete(app: &AppHandle, desk: &Desk, arg: &str) -> Result<Value> {
+    let (id, sure) = agreed(arg);
+    if id.is_empty() {
+        bail!("which session?");
+    }
+    let id = desk.store.resolve_session(id)?;
+    let session = desk.store.get_session(&id)?.ok_or_else(|| anyhow!("that session is no longer there"))?;
+    let title = if session.title.trim().is_empty() { "New session".to_string() } else { first_line(&session.title, 60) };
+    // Its subagents, and theirs, go with it.
+    let mut family = vec![id.clone()];
+    let mut at = 0;
+    while at < family.len() {
+        family.extend(desk.store.children(&family[at])?.into_iter().map(|c| c.id));
+        at += 1;
+    }
+    let conn = desk.conn(app).await?;
+    let status = conn.call(Command::Status).await?;
+    let at_work = |id: &String| status["running"].as_array().is_some_and(|running| running.iter().any(|r| r.as_str() == Some(id.as_str())));
+    if session.run_state == "running" || family.iter().any(at_work) {
+        bail!("“{title}” is at work: stop it first, then delete it");
+    }
+    // A goal that is still to be worked on would only begin again in a new session.
+    let goal = match &session.goal_id {
+        Some(goal) => desk.store.goal_get(goal)?.filter(|g| !matches!(g.status.as_str(), "completed" | "cancelled")),
+        None => None,
+    };
+    if !sure {
+        let messages = desk.store.message_count(&id)?;
+        let mut text = format!("{messages} message{} and the trace of what was done", if messages == 1 { "" } else { "s" });
+        match family.len() - 1 {
+            0 => text.push(' '),
+            1 => text.push_str(", with its subagent's, "),
+            n => text.push_str(&format!(", with those of its {n} subagents, ")),
+        }
+        text.push_str("are deleted for good. The files it changed stay as they are.");
+        if goal.is_some() {
+            text.push_str("\n\nThe goal it was working on is cancelled.");
+        }
+        return Ok(json!({ "ask": { "title": format!("Delete “{title}”?"), "text": text, "yes": "Delete", "no": "Keep it", "danger": true, "run": format!("//delete {id} yes") } }));
+    }
+    if let Some(goal) = goal {
+        conn.call(Command::GoalAction { id: goal.id, action: "cancel".into() }).await?;
+    }
+    desk.store.delete_session(&id)?;
+    let mut done = json!({ "flash": format!("deleted “{title}”"), "sessions": true, "gone": id });
+    // The conversation in the window, if it was that one or one of its subagents', is no more.
+    let mut talk = desk.talk.lock().await;
+    if talk.session.as_ref().is_some_and(|shown| family.contains(&shown.id)) {
+        *talk = Talk::default();
+        super::retitle(app, None);
+        done["talk"] = talk.patch(true);
+    }
+    Ok(done)
 }
 
 fn goals(desk: &Desk) -> Result<Value> {
@@ -921,6 +993,8 @@ fn keys() -> Value {
         key(format!("Ctrl+Tab  {cmd}1…9"), "From tab to tab; Ctrl+click a session to open it in a tab of its own"),
         key("Alt+←".into(), "In a sheet opened from another: back to that one"),
         key(format!("{cmd}."), "Show or hide the side panel: goal, work and subagents"),
+        key(format!("{cmd}F"), "Search the sessions: by name as you type, then by what was said in them"),
+        key("Delete".into(), "On a session in the sidebar: delete it, once you have said you mean it (or right-click it)"),
         key(format!("{cmd}O"), "The vault's notes, under the sessions: type to find one, Enter opens it"),
         key("↑ ↓  ← →  Enter".into(), "In /trace: from step to step, fold and unfold a run, and show the step in the conversation"),
         key("!".into(), "At the start of a message: run it as a shell command, where the session is"),
@@ -1680,9 +1754,27 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
         }
         "//goal" => {
             let (action, id) = arg.split_once(' ').ok_or_else(|| anyhow!("which goal?"))?;
+            let (id, sure) = agreed(id);
+            // Cancelling is not taken back, so it is asked about first.
+            if action == "cancel" && !sure {
+                let goal = desk.store.goal_get(&desk.store.resolve_goal(id)?)?.ok_or_else(|| anyhow!("that goal is no longer there"))?;
+                return Ok(json!({ "ask": {
+                    "title": "Cancel this goal?",
+                    "text": format!("“{}”\n\nnarsil stops working on it, and it cannot be set going again. What has been done so far stays, and so does the conversation.", first_line(&goal.objective, 200)),
+                    "yes": "Cancel the goal",
+                    "no": "Keep it",
+                    "danger": true,
+                    "run": format!("//goal cancel {} yes", goal.id),
+                } }));
+            }
             desk.conn(app).await?.call(Command::GoalAction { id: id.to_string(), action: action.to_string() }).await?;
-            goals(desk)
+            let mut shown = goals(desk)?;
+            if action == "cancel" {
+                shown["flash"] = json!("goal cancelled");
+            }
+            Ok(shown)
         }
+        "//delete" => delete(app, desk, arg).await,
         "/memory" | "/mem" => memory(desk, arg).await,
         "/remember" => {
             if arg.is_empty() {
