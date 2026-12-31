@@ -56,30 +56,7 @@ fn touches_vault(name: &str, input: &Value, cwd: &str) -> bool {
 
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub enum Item {
-    User { text: String },
-    Assistant { text: String },
-    Thinking { text: String },
-    Tool {
-        id: String,
-        name: String,
-        input: Value,
-        output: Option<String>,
-        is_error: bool,
-        running: bool,
-        /// For `spawn_agents`: the subagents this call created, as they stand now.
-        agents: Vec<AgentInfo>,
-    },
-    Note { text: String },
-    /// A shell command the user ran themselves, with `!`: where (the host, when
-    /// it was on another machine), what it printed once it has ended, and
-    /// whether the agent has been shown it.
-    Shell { id: String, command: String, host: Option<String>, output: Option<String>, is_error: bool, seen: bool },
-    /// What a request used, once it is done: `request` is the message that asked.
-    Receipt { request: i64, text: String },
-    Error { text: String },
-    Divider { text: String },
-}
+pub use crate::view::Item;
 
 /// An entry as last laid out: the width, whether tools were expanded, and what came of it.
 type Cached = (usize, bool, Vec<Line<'static>>, Vec<CopyBox>, Vec<Mark>);

@@ -485,7 +485,77 @@ pub fn apply(cfg: &Config, changes: &[(Vec<String>, Value)]) -> Result<Config, S
     for (path, new) in changes {
         set(&mut value, path, new.clone());
     }
-    value.try_into::<Config>().map_err(|e| first_line(e.message()))
+    let mut made = value.try_into::<Config>().map_err(|e| first_line(e.message()))?;
+    // Which pack a server came from is not among the settings, so it does not survive being
+    // read back from them. Without it the server would be written to config.toml as the
+    // user's own, and the pack, finding its name taken, would go out of use.
+    for (name, server) in &mut made.mcp.servers {
+        if let Some(was) = cfg.mcp.servers.get(name) {
+            server.pack = was.pack.clone();
+        }
+    }
+    Ok(made)
+}
+
+/// One setting as a window that is not this one shows it: the desktop's.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub struct Setting {
+    pub path: Vec<String>,
+    /// The path as it is written in TOML.
+    pub name: String,
+    pub help: Vec<String>,
+    /// "switch", "number", "list", "table" or "text".
+    pub kind: &'static str,
+    /// The value as it is offered for typing.
+    pub value: String,
+    /// The value narsil has out of the box, the same way; None for a table of the user's own.
+    pub default: Option<String>,
+    /// Read when narsil starts, not when the config is read again.
+    pub at_start: bool,
+}
+
+/// Every setting of `cfg`, in the order config.toml writes them.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub fn listing(cfg: &Config) -> Vec<Setting> {
+    let now = Value::try_from(cfg).unwrap_or_else(|_| Value::Table(Default::default()));
+    let defaults = Value::try_from(Config::default()).unwrap_or_else(|_| Value::Table(Default::default()));
+    rows_of(&render_config(cfg))
+        .into_iter()
+        .filter_map(|row| {
+            let value = get(&now, &row.path)?;
+            let kind = match value {
+                Value::Boolean(_) => "switch",
+                Value::Integer(_) | Value::Float(_) => "number",
+                Value::Array(_) => "list",
+                Value::Table(_) => "table",
+                _ => "text",
+            };
+            Some(Setting {
+                name: shown_path(&row.path),
+                kind,
+                value: as_typed(value),
+                default: get(&defaults, &row.path).map(as_typed),
+                at_start: at_start(&row.path),
+                help: row.help,
+                path: row.path,
+            })
+        })
+        .collect()
+}
+
+/// `cfg` with the setting at `path` made what was typed, read as the kind of value it
+/// holds; or, with nothing typed (None), put back to what narsil has out of the box.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub fn changed(cfg: &Config, path: &[String], text: Option<&str>) -> Result<Config, String> {
+    let now = Value::try_from(cfg).map_err(|e| e.to_string())?;
+    let new = match text {
+        Some(text) => typed(get(&now, path).ok_or("there is no such setting")?, text)?,
+        None => {
+            let defaults = Value::try_from(Config::default()).map_err(|e| e.to_string())?;
+            get(&defaults, path).cloned().ok_or("it has no default: it is a table of your own")?
+        }
+    };
+    apply(cfg, &[(path.to_vec(), new)])
 }
 
 /// A path as it is written in TOML: plain names bare, others quoted.
@@ -596,6 +666,17 @@ mod tests {
         let theme = v.rows.iter().find(|r| shown_path(&r.path) == "tui.theme").unwrap();
         assert!(theme.help[0].starts_with("The colour theme"));
         assert_eq!(v.lines().len(), v.rows.len());
+    }
+
+    #[test]
+    fn a_packs_server_is_still_the_packs_after_a_setting_is_changed() {
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert("acme-inv".into(), crate::config::McpServerConfig { pack: "acme".into(), command: "python3".into(), ..Default::default() });
+        let made = apply(&cfg, &[(vec!["tui".into(), "mouse".into()], Value::Boolean(false))]).unwrap();
+        assert_eq!(made.mcp.servers["acme-inv"].pack, "acme");
+        assert!(!render_config(&made).contains("acme-inv"), "a pack's server is not written to config.toml");
+        let back = changed(&cfg, &["tui".to_string(), "mouse".to_string()], None).unwrap();
+        assert_eq!(back.mcp.servers["acme-inv"].pack, "acme");
     }
 
     #[test]

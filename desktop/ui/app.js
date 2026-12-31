@@ -1,0 +1,1572 @@
+// The window. Everything it shows was decided by narsil itself (src/desktop.rs):
+// rows arrive ready to draw, and this file draws them and reports what the
+// user did. It keeps no conversation of its own.
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+
+// What is kept from one opening of the window to the next. A window that may
+// keep nothing still works: it only forgets.
+const kept = {
+  get(key, otherwise) {
+    try {
+      const v = localStorage.getItem(`narsil.${key}`);
+      return v === null ? otherwise : JSON.parse(v);
+    } catch {
+      return otherwise;
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(`narsil.${key}`, JSON.stringify(value));
+    } catch {
+      // Nothing to do about it.
+    }
+  },
+};
+
+const rows = new Map();
+let current = null;
+let running = false;
+let cwd = "";
+let mac = false;
+
+// ---- themes -------------------------------------------------------------------
+
+const PAINTS = ["bg", "text", "soft", "accent", "good", "bad", "busy", "on-accent"];
+let themes = [];
+// The theme that is kept, as against one only being tried on.
+let themeKept = "system";
+
+// Put a theme on. The system's own sets nothing, and the stylesheet's light and dark show.
+function wear(theme) {
+  const root = document.documentElement;
+  for (const p of PAINTS) root.style.removeProperty(`--${p}`);
+  if (!theme || !theme.colors || !theme.colors.bg) {
+    delete root.dataset.theme;
+    root.style.colorScheme = "";
+    return;
+  }
+  root.dataset.theme = theme.name;
+  root.style.colorScheme = theme.light ? "light" : "dark";
+  for (const [p, colour] of Object.entries(theme.colors)) root.style.setProperty(`--${p}`, colour);
+}
+
+const themeNamed = (name) => themes.find((t) => t.name === name);
+const tryOn = (name) => wear(themeNamed(name));
+
+function keepTheme(name) {
+  themeKept = name;
+  tryOn(name);
+  // Remembered whole, so the next opening wears it before narsil has said a word.
+  kept.set("theme", themeNamed(name) || null);
+}
+
+wear(kept.get("theme", null));
+
+// ---- copying --------------------------------------------------------------------
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Where the page may not write to the clipboard itself, a selection can be copied.
+    const box = el("textarea");
+    box.value = text;
+    box.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+    document.body.appendChild(box);
+    box.select();
+    let done = false;
+    try {
+      done = document.execCommand("copy");
+    } catch {
+      done = false;
+    }
+    box.remove();
+    return done;
+  }
+}
+
+// Copy, and let the button that was pressed say so.
+async function copyFrom(button, text) {
+  const was = button.dataset.label || button.textContent;
+  button.dataset.label = was;
+  const done = await copyText(text);
+  button.textContent = done ? "Copied" : "Could not copy";
+  button.classList.toggle("did", done);
+  setTimeout(() => {
+    button.textContent = was;
+    button.classList.remove("did");
+  }, 1300);
+}
+
+function copier(label, text, cls) {
+  const button = el("button", cls || "", label);
+  button.type = "button";
+  button.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    copyFrom(button, typeof text === "function" ? text() : text);
+  };
+  return button;
+}
+
+// ---- the conversation ------------------------------------------------------
+
+const MARK = /\[image: [^\]\n]+\]/g;
+
+function draw(row) {
+  const { key, kind, body } = row;
+  let node = rows.get(key);
+  const fresh = !node;
+  if (fresh) {
+    node = el("div");
+    rows.set(key, node);
+    $("rows").appendChild(node);
+  }
+  node.dataset.text = body.text || "";
+  if (kind === "assistant") {
+    node.className = "row prose";
+    node.innerHTML = body.html;
+    for (const pre of node.querySelectorAll("pre")) {
+      const code = pre.querySelector("code");
+      pre.appendChild(copier("Copy", () => (code || pre).textContent.replace(/\n$/, ""), "copy"));
+    }
+    const acts = el("div", "say-acts");
+    acts.appendChild(copier("Copy", body.text));
+    node.appendChild(acts);
+  } else if (kind === "tool") {
+    const open = !fresh && node.querySelector("details")?.open;
+    const state = body.running ? "running" : body.is_error ? "failed" : body.output != null ? "done" : "";
+    node.className = `row tool ${state}`;
+    const details = el("details");
+    details.open = !!open;
+    const summary = el("summary");
+    summary.appendChild(el("span", "mark"));
+    const what = el("span", "what");
+    what.appendChild(el("b", "", body.name));
+    what.appendChild(document.createTextNode(body.summary || ""));
+    summary.appendChild(what);
+    details.appendChild(summary);
+    if (body.agents?.length) {
+      const agents = el("div", "agents");
+      for (const a of body.agents) agents.appendChild(el("div", "", `${a.name} · ${a.state} · ${a.task}`));
+      details.appendChild(agents);
+    }
+    if (body.output) {
+      details.appendChild(copier("Copy", body.output, "copy-out"));
+      details.appendChild(el("pre", "", body.output));
+    }
+    node.replaceChildren(details);
+  } else if (kind === "user") {
+    node.className = "row user";
+    const images = body.images || [];
+    // The marks are how the images travel; what is shown is the images.
+    const text = images.length ? body.text.replace(MARK, "").trim() : body.text;
+    node.replaceChildren(document.createTextNode(text));
+    if (images.length) {
+      const thumbs = el("div", "thumbs");
+      node.appendChild(thumbs);
+      for (const path of images) {
+        invoke("thumb", { path }).then(
+          (image) => {
+            const img = el("img");
+            img.src = image.url;
+            img.title = image.shown;
+            thumbs.appendChild(img);
+          },
+          () => thumbs.appendChild(el("span", "", `[image: ${path}]`)),
+        );
+      }
+    }
+    const acts = el("div", "say-acts");
+    acts.appendChild(copier("Copy", body.text));
+    node.appendChild(acts);
+  } else {
+    node.className = `row ${kind}`;
+    node.textContent = body.text;
+  }
+}
+
+// The number of the last patch drawn.
+let drawn = 0;
+
+function patch(p) {
+  // An older patch arriving after a newer one would put the page back: what was
+  // said by two roads is asked for again, whole, instead.
+  if (p.seq < drawn) {
+    invoke("resync").then(patch, () => {});
+    return;
+  }
+  drawn = p.seq;
+  const talk = $("talk");
+  // Stay at the foot of the page only if the reader was already there.
+  const pinned = p.whole || talk.scrollHeight - talk.scrollTop - talk.clientHeight < 60;
+  if (p.whole) {
+    rows.clear();
+    $("rows").replaceChildren();
+  }
+  for (const row of p.rows) draw(row);
+
+  $("stream").innerHTML = p.stream || "";
+  $("thinking").textContent = p.thinking || "";
+  $("thinking").hidden = !p.thinking || !!p.stream;
+  $("live").hidden = !p.stream && !p.thinking;
+
+  running = p.run_state === "running";
+  document.body.classList.toggle("running", running);
+  current = p.session?.id || null;
+  $("title").textContent = p.session?.title || "New session";
+  $("place").textContent = p.session?.place || "";
+  const meta = [];
+  if (running) meta.push(`<span class="state"><span class="dot"></span>working</span>`);
+  $("meta").innerHTML = meta.join("");
+  for (const text of [p.context && `${p.context} context`, p.session?.model]) {
+    if (text) $("meta").appendChild(el("span", "", text));
+  }
+  $("empty").hidden = rows.size > 0 || !!p.stream || !!current;
+  asks(p.approvals || []);
+  mark();
+  tabSeen();
+  go();
+  if (pinned) talk.scrollTop = talk.scrollHeight;
+}
+
+function asks(list) {
+  const box = $("asks");
+  box.replaceChildren();
+  for (const a of list) {
+    const ask = el("div", "ask");
+    const what = el("div", "what");
+    const who = a.asked_by ? `${a.asked_by} asks` : a.agent ? `${a.agent} wants to run ${a.tool}` : `Allow ${a.tool}?`;
+    what.appendChild(el("b", "", who));
+    what.appendChild(el("span", "", a.summary));
+    ask.appendChild(what);
+    for (const [label, decision, cls] of [["Deny", "deny", ""], ["Always", "always", ""], ["Allow", "allow", "yes"]]) {
+      const button = el("button", cls, label);
+      button.type = "button";
+      button.onclick = () => call("approve", { id: a.id, decision });
+      ask.appendChild(button);
+    }
+    box.appendChild(ask);
+  }
+}
+
+// ---- the sidebar ------------------------------------------------------------
+
+let listed = [];
+
+function sessions(list) {
+  listed = list;
+  const nav = $("sessions");
+  nav.replaceChildren();
+  let folder = null;
+  // Sessions come latest first; a heading each time the directory changes keeps
+  // the ones for one piece of work together without reordering them.
+  for (const s of list) {
+    if (s.place !== folder) {
+      folder = s.place;
+      nav.appendChild(el("div", "group", s.folder || s.place));
+    }
+    const item = el("button", "session");
+    item.type = "button";
+    item.dataset.id = s.id;
+    item.title = `${s.title}\n${s.place}`;
+    const name = el("div", "name");
+    if (s.running) name.appendChild(el("span", "dot"));
+    name.appendChild(el("span", "", s.title));
+    const sub = el("div", "sub");
+    sub.appendChild(el("span", "", s.model));
+    sub.appendChild(el("span", "", s.age));
+    item.append(name, sub);
+    item.onclick = (e) => (e.ctrlKey || e.metaKey ? openInTab(s.id) : open(s.id));
+    item.onauxclick = (e) => {
+      if (e.button === 1) openInTab(s.id);
+    };
+    nav.appendChild(item);
+  }
+  mark();
+  drawTabs();
+}
+
+function mark() {
+  for (const item of document.querySelectorAll(".session")) item.classList.toggle("on", item.dataset.id === current);
+}
+
+// ---- tabs ------------------------------------------------------------------------
+//
+// The sessions this window has open side by side. One is in front and is the
+// conversation shown; the others go on working where they are, and their tabs
+// say so. A tab that holds null is a session not begun yet.
+
+let tabs = kept.get("tabs", []).filter((id) => typeof id === "string");
+let tabAt = 0;
+// While the window has asked for another session and not yet been given it,
+// news of the one it is leaving is not news of the tab in front.
+let switching = false;
+
+function drawTabs() {
+  const strip = $("tabs");
+  strip.hidden = tabs.length < 2;
+  strip.replaceChildren();
+  if (strip.hidden) return;
+  tabs.forEach((id, i) => {
+    const s = listed.find((s) => s.id === id);
+    const tab = el("div", `tab${i === tabAt ? " on" : ""}`);
+    tab.dataset.id = id || "";
+    if (s?.running) tab.appendChild(el("span", "dot"));
+    const name = !id ? "New session" : s ? s.title : id === current ? $("title").textContent : "…";
+    tab.appendChild(el("span", "name", name));
+    tab.title = `${name}${i < 9 ? `  ·  ${mac ? "⌘" : "Ctrl+"}${i + 1}` : ""}`;
+    const x = el("button", "x", "×");
+    x.type = "button";
+    x.title = "Close the tab; the session stays";
+    x.onclick = (e) => {
+      e.stopPropagation();
+      closeTab(i);
+    };
+    tab.appendChild(x);
+    tab.onclick = () => goTab(i);
+    tab.onauxclick = (e) => {
+      if (e.button === 1) closeTab(i);
+    };
+    strip.appendChild(tab);
+  });
+  const plus = el("button", "plus", "+");
+  plus.type = "button";
+  plus.title = `A new tab (${mac ? "⌘" : "Ctrl+"}T)`;
+  plus.onclick = newTab;
+  strip.appendChild(plus);
+}
+
+// The conversation shown is the tab in front: one of the tabs if it is among
+// them, and otherwise where the tab in front has now gone.
+function tabSeen() {
+  if (switching) return;
+  const at = current ? tabs.indexOf(current) : -1;
+  if (tabs.length === 0) {
+    tabs = [current];
+    tabAt = 0;
+  } else if (at >= 0) {
+    tabAt = at;
+  } else {
+    tabAt = Math.min(tabAt, tabs.length - 1);
+    tabs[tabAt] = current;
+  }
+  kept.set("tabs", tabs);
+  drawTabs();
+}
+
+function goTab(i) {
+  if (i < 0 || i >= tabs.length || i === tabAt) return;
+  tabAt = i;
+  drawTabs();
+  if (tabs[i]) open(tabs[i]);
+  else fresh();
+}
+
+function newTab() {
+  tabs.push(null);
+  tabAt = tabs.length - 1;
+  fresh();
+}
+
+function openInTab(id) {
+  if (!tabs.includes(id)) {
+    tabs.push(id);
+    tabAt = tabs.length - 1;
+  }
+  open(id);
+}
+
+function closeTab(i) {
+  if (tabs.length < 2) return;
+  tabs.splice(i, 1);
+  if (i < tabAt) {
+    tabAt -= 1;
+  } else if (i === tabAt) {
+    tabAt = Math.min(tabAt, tabs.length - 1);
+    if (tabs[tabAt]) open(tabs[tabAt]);
+    else fresh();
+  }
+  kept.set("tabs", tabs);
+  drawTabs();
+}
+
+async function refresh() {
+  const list = await call("sessions");
+  if (list) sessions(list);
+}
+
+// ---- the side panel ------------------------------------------------------------
+
+// Shown when there is something in it, unless the user has said otherwise.
+let panelWanted = kept.get("panel", "auto");
+let panelTimer;
+
+const WORK_MARKS = { done: "✓", dropped: "–", in_progress: "●", blocked: "⊘" };
+
+function plainButton(label, does) {
+  const button = el("button", "plain", label);
+  button.type = "button";
+  button.onclick = does;
+  return button;
+}
+
+function drawPanel(p) {
+  const has = !!p.goal || p.work.length > 0 || p.agents.length > 0 || !!p.parent;
+  const shown = panelWanted === "shown" || (panelWanted === "auto" && has);
+  $("panel").hidden = !shown;
+  document.body.classList.toggle("paneled", shown);
+  const body = $("panel-body");
+  const parts = [];
+  if (p.parent) {
+    const back = el("section");
+    back.appendChild(plainButton("← Back to the session that spawned this", () => run("/back")));
+    parts.push(back);
+  }
+  if (p.goal) {
+    const section = el("section");
+    section.appendChild(el("h3", "", "Goal"));
+    const card = el("div", "goal-card");
+    card.append(el("span", `pill ${p.goal.status}`, `${p.goal.status} · ${p.goal.turns} turns`), el("p", "", p.goal.objective));
+    if (p.goal.note) card.appendChild(el("p", "note", p.goal.note));
+    const acts = el("div", "acts");
+    if (p.goal.status === "active") acts.appendChild(plainButton("Pause", () => run(`//goal pause ${p.goal.id}`)));
+    if (["paused", "blocked", "limited"].includes(p.goal.status)) acts.appendChild(plainButton("Resume", () => run(`//goal resume ${p.goal.id}`)));
+    if (!["completed", "cancelled"].includes(p.goal.status)) acts.appendChild(plainButton("Budget", () => run("/budget")));
+    card.appendChild(acts);
+    section.appendChild(card);
+    parts.push(section);
+  }
+  const work = el("section");
+  const head = el("h3", "", "Work");
+  if (p.work.length) head.appendChild(el("span", "", `${p.work.filter((i) => i.closed).length} of ${p.work.length} done`));
+  work.appendChild(head);
+  const ids = new Set(p.work.map((i) => i.id));
+  const under = (parent, depth) => {
+    for (const i of p.work.filter((w) => (parent ? w.parent === parent : !w.parent || !ids.has(w.parent)))) {
+      const row = el("div", `wi ${i.status} ${i.kind}`);
+      row.style.paddingLeft = `${4 + depth * 14}px`;
+      row.dataset.id = i.id;
+      const words = el("span", "", i.title);
+      if (i.agent && !i.closed) words.appendChild(el("span", "who", `  ${i.agent}`));
+      row.append(el("span", "st", i.kind === "question" && !i.closed ? "?" : WORK_MARKS[i.status] || "○"), words);
+      work.appendChild(row);
+      if (depth < 6) under(i.id, depth + 1);
+    }
+  };
+  under(null, 0);
+  if (!p.work.length) work.appendChild(el("div", "none", "Nothing planned in this directory yet."));
+  parts.push(work);
+  if (p.agents.length) {
+    const section = el("section");
+    section.appendChild(el("h3", "", "Subagents"));
+    for (const a of p.agents) {
+      const agent = el("button", `ag ${a.state}`);
+      agent.type = "button";
+      const name = el("b");
+      name.append(el("i"), document.createTextNode(`${a.name} · ${a.state}`));
+      agent.append(name, el("span", "", a.activity || a.task));
+      agent.title = "Open its conversation";
+      agent.onclick = () => run(`//open ${a.id}`);
+      section.appendChild(agent);
+    }
+    parts.push(section);
+  }
+  body.replaceChildren(...parts);
+}
+
+// Read the panel again, once whatever is changing has settled.
+function readPanel() {
+  clearTimeout(panelTimer);
+  panelTimer = setTimeout(() => invoke("panel").then(drawPanel, () => {}), 120);
+}
+
+function togglePanel() {
+  panelWanted = $("panel").hidden ? "shown" : "hidden";
+  kept.set("panel", panelWanted);
+  readPanel();
+}
+
+$("panel-toggle").onclick = togglePanel;
+listen("narsil:panel", readPanel);
+
+// ---- what the user does ------------------------------------------------------
+
+let troubleTimer;
+
+// A line said over the foot of the window: something that went wrong, or
+// (`said`) something that was done.
+function trouble(text, said) {
+  const box = $("trouble");
+  box.textContent = text;
+  box.classList.toggle("said", !!said);
+  // Over the message box, however tall what is in it has made it.
+  box.style.bottom = `${$("composer").parentElement.clientHeight - $("composer").offsetTop + 8}px`;
+  box.hidden = false;
+  clearTimeout(troubleTimer);
+  troubleTimer = setTimeout(() => (box.hidden = true), said ? 3200 : 7000);
+}
+
+async function call(name, args) {
+  try {
+    return await invoke(name, args);
+  } catch (e) {
+    trouble(String(e));
+    return null;
+  }
+}
+
+async function open(id) {
+  switching = true;
+  const talk = await call("open_session", { id });
+  switching = false;
+  if (talk) patch(talk);
+  else tabSeen();
+  readPanel();
+  $("input").focus();
+}
+
+async function fresh() {
+  switching = true;
+  const talk = await call("new_session");
+  switching = false;
+  if (talk) patch(talk);
+  readPanel();
+  $("where").textContent = cwd;
+  $("input").focus();
+}
+
+function go() {
+  const nothing = !$("input").value.trim() && chips.length === 0;
+  $("go").disabled = !running && nothing;
+  $("go").title = running && nothing ? "Stop (Esc)" : "Send (Enter)";
+}
+
+function grow() {
+  const input = $("input");
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight}px`;
+  go();
+  superBar();
+}
+
+function setInput(text) {
+  const input = $("input");
+  input.value = text;
+  input.focus();
+  input.setSelectionRange(text.length, text.length);
+  grow();
+}
+
+// ---- what is brought to the message: pastes, images, files ------------------------
+
+// What waits above the message to go with it.
+let chips = [];
+
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+// A paste as it should be read: no colour codes, no carriage returns, no trailing
+// blanks, and none of the indent every line of it shares.
+function tidy(text) {
+  let lines = text.replace(ANSI, "").replace(/\r\n?/g, "\n").split("\n").map((l) => l.replace(/\s+$/, ""));
+  while (lines.length && !lines[0]) lines.shift();
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  const indents = lines.filter(Boolean).map((l) => l.match(/^[ \t]*/)[0].length);
+  const shared = indents.length ? Math.min(...indents) : 0;
+  if (shared) lines = lines.map((l) => l.slice(shared));
+  return lines.join("\n");
+}
+
+const PROMPT = /^(?:\$|❯|➜|%|#|>|\[[^\]]+\][$#]|[\w.-]+@[\w.-]+[: ][^$#%]*[$#%])\s+\S/;
+
+// Whether a paste came out of a terminal: it carried colour codes, or it has
+// prompts in it, or it is drawn with the lines boxes are made of.
+function fromTerminal(raw, clean) {
+  ANSI.lastIndex = 0;
+  if (ANSI.test(raw)) return true;
+  const lines = clean.split("\n");
+  if (lines.some((l) => PROMPT.test(l))) return true;
+  return /[│┃─━┌┐└┘├┤╭╮╰╯]/.test(clean);
+}
+
+const isBig = (text) => text.split("\n").length >= 5 || text.length > 600;
+
+function addChip(chip) {
+  chips.push(chip);
+  drawChips();
+  $("input").focus();
+}
+
+function chipText(c) {
+  if (c.kind !== "text") return "";
+  return c.terminal ? `\`\`\`\n${c.text}\n\`\`\`` : c.text;
+}
+
+function drawChips() {
+  const tray = $("chips");
+  tray.hidden = chips.length === 0;
+  tray.replaceChildren(
+    ...chips.map((c) => {
+      const chip = el("div", `chip ${c.kind}${c.terminal ? " terminal" : ""}`);
+      if (c.kind === "image") {
+        const img = el("img");
+        img.src = c.url;
+        chip.appendChild(img);
+        const words = el("div", "words");
+        words.append(el("b", "", "Image"), el("span", "", c.shown.split("/").pop()));
+        chip.appendChild(words);
+        chip.title = c.shown;
+      } else if (c.kind === "file") {
+        chip.appendChild(el("span", "icon", c.dir ? "dir" : "file"));
+        const words = el("div", "words");
+        words.append(el("b", "", c.shown.split("/").pop() || c.shown), el("span", "", c.shown));
+        chip.appendChild(words);
+        chip.title = c.shown;
+      } else {
+        const lines = c.text.split("\n");
+        chip.appendChild(el("span", "icon", c.terminal ? ">_" : "¶"));
+        const words = el("div", "words");
+        const size = lines.length > 1 ? `${lines.length} lines` : `${c.text.length} characters`;
+        words.append(el("b", "", `${c.terminal ? "Terminal" : "Pasted"} · ${size}`), el("span", "", lines.find((l) => l.trim()) || ""));
+        chip.appendChild(words);
+        chip.title = `${lines.slice(0, 14).join("\n")}${lines.length > 14 ? "\n…" : ""}\n\nClick to put it in the message as text.`;
+        // A click unfolds it into the message, to be edited there.
+        chip.onclick = () => {
+          chips = chips.filter((other) => other !== c);
+          drawChips();
+          const input = $("input");
+          setInput(`${input.value}${input.value && !input.value.endsWith("\n") ? "\n" : ""}${chipText(c)}\n`);
+        };
+      }
+      const x = el("button", "x", "×");
+      x.type = "button";
+      x.title = "Leave it out";
+      x.onclick = (e) => {
+        e.stopPropagation();
+        chips = chips.filter((other) => other !== c);
+        drawChips();
+        $("input").focus();
+      };
+      chip.appendChild(x);
+      return chip;
+    }),
+  );
+  grow();
+}
+
+async function bring(found) {
+  for (const f of found || []) {
+    if (f.error) trouble(f.error);
+    else if (f.image) addChip({ kind: "image", path: f.path, shown: f.shown, url: f.url });
+    else addChip({ kind: "file", path: f.path, shown: f.shown, dir: f.dir });
+  }
+}
+
+$("input").addEventListener("paste", async (e) => {
+  const data = e.clipboardData;
+  if (!data) return;
+  const pictures = [...data.files].filter((f) => f.type.startsWith("image/"));
+  if (pictures.length) {
+    e.preventDefault();
+    for (const picture of pictures) {
+      const image = await call("keep_image", new Uint8Array(await picture.arrayBuffer()));
+      if (image) addChip({ kind: "image", path: image.path, shown: image.shown, url: image.url });
+    }
+    return;
+  }
+  const raw = data.getData("text/plain");
+  if (!raw) {
+    // Nothing the page was given: the clipboard may hold an image all the same.
+    e.preventDefault();
+    try {
+      const image = await invoke("clipboard_image");
+      addChip({ kind: "image", path: image.path, shown: image.shown, url: image.url });
+    } catch (err) {
+      trouble(String(err));
+    }
+    return;
+  }
+  const clean = tidy(raw);
+  const terminal = fromTerminal(raw, clean);
+  if (isBig(clean) || (terminal && clean.includes("\n"))) {
+    e.preventDefault();
+    addChip({ kind: "text", text: clean, terminal });
+  } else if (clean !== raw) {
+    e.preventDefault();
+    document.execCommand("insertText", false, clean);
+  }
+});
+
+listen("tauri://drag-enter", () => ($("drop").hidden = false));
+listen("tauri://drag-leave", () => ($("drop").hidden = true));
+listen("tauri://drag-drop", async (event) => {
+  $("drop").hidden = true;
+  bring(await call("adopt", { paths: event.payload.paths || [] }));
+});
+
+// ---- commands, and the sheets they open ----------------------------------------
+
+let commands = [];
+let sections = [];
+
+// What a command, or a click in a sheet, came to.
+function took(r, cmd) {
+  if (!r) return;
+  if (r.talk) patch(r.talk);
+  if (r.theme) keepTheme(r.theme);
+  if (r.panel) togglePanel();
+  if (r.close) shut();
+  if (r.sheet) show(r.sheet, cmd);
+  if (r.flash) trouble(r.flash, true);
+  if (r.insert !== undefined) {
+    shut();
+    setInput(r.insert);
+  }
+  // Something for the message as it stands: put after what is there.
+  if (r.add !== undefined) {
+    const was = $("input").value;
+    setInput(`${was}${was && !/\s$/.test(was) ? " " : ""}${r.add}`);
+    if (!$("veil").hidden) trouble(`In the message: ${r.add.trim()}`, true);
+  }
+  if (r.voice !== undefined) document.body.classList.toggle("recording", r.voice);
+  if (r.sessions || r.talk) refresh();
+  if (r.talk) readPanel();
+}
+
+async function run(text) {
+  const name = text.split(/\s/)[0];
+  if (commands.some((c) => c.name === name)) {
+    kept.set("recent", [name, ...kept.get("recent", []).filter((n) => n !== name)].slice(0, 6));
+  }
+  took(await call("command", { text }), text);
+}
+
+// One setting, changed where it stands: a switch for what is on or off, a
+// field for the rest. What is typed is kept when the field is left or Enter is
+// pressed, and what narsil will not have is said and the field put back.
+function setting(s) {
+  const row = el("div", "setting filtered");
+  const words = el("div", "words");
+  const name = el("div", "name");
+  name.append(el("i", "dot"), el("b", "", s.name));
+  words.appendChild(name);
+  const help = [s.help, s.at_start ? "Read when narsil starts." : ""].filter(Boolean).join(" ");
+  if (help) words.appendChild(el("div", "sub", help));
+  const field = s.kind === "switch" ? el("button", "switch") : el("input");
+  field.dataset.name = s.name;
+  const reset = el("button", "reset", "Default");
+  reset.type = "button";
+  const paint = () => {
+    row.classList.toggle("changed", !!s.changed);
+    reset.hidden = !s.changed || s.default == null;
+    reset.title = `As narsil comes: ${s.default === "" ? "empty" : s.default}`;
+    if (s.kind === "switch") field.setAttribute("aria-checked", s.value);
+    else field.value = s.value;
+  };
+  const keep = async (text) => {
+    const asked = text === null ? { path: s.path } : { path: s.path, text };
+    const r = await call("command", { text: `//set ${JSON.stringify(asked)}` });
+    if (r?.setting) Object.assign(s, r.setting);
+    paint();
+    if (r) took({ flash: r.flash, theme: r.theme });
+  };
+  if (s.kind === "switch") {
+    field.type = "button";
+    field.setAttribute("role", "switch");
+    field.onclick = () => keep(s.value === "true" ? "false" : "true");
+  } else {
+    field.type = "text";
+    field.spellcheck = false;
+    if (s.kind === "number") field.inputMode = "decimal";
+    field.placeholder = s.kind === "list" ? "one, two" : s.kind === "table" ? "{ NAME = \"value\" }" : "";
+    field.onchange = () => field.value !== s.value && keep(field.value);
+    field.onkeydown = (e) => {
+      if (e.key === "Enter") field.blur();
+      else if (e.key === "Escape") {
+        // Leave it as it was; the sheet stays.
+        e.stopPropagation();
+        field.value = s.value;
+        field.blur();
+      }
+    };
+  }
+  reset.onclick = () => keep(null);
+  row.append(words, reset, field);
+  paint();
+  return row;
+}
+
+function block(b) {
+  const box = el("div", `block ${b.type}${b.mono ? " mono" : ""}`);
+  if (b.title) box.appendChild(el("h3", "", b.title));
+  if (b.type === "figures") {
+    const grid = el("div", "figures");
+    for (const f of b.items) {
+      const figure = el("div", "figure");
+      figure.append(el("b", "", f.value), el("span", "", f.label));
+      grid.appendChild(figure);
+    }
+    box.appendChild(grid);
+  } else if (b.type === "bars") {
+    for (const r of b.rows) {
+      const row = el("div", "bar-row");
+      const track = el("div", "track");
+      const fill = el("div", "fill");
+      fill.style.width = `${Math.round(r.part * 100)}%`;
+      track.appendChild(fill);
+      row.append(el("span", "label", r.label), track, el("span", "value", r.value));
+      box.appendChild(row);
+    }
+  } else if (b.type === "table") {
+    const table = el("table");
+    const head = el("tr");
+    for (const c of b.columns) head.appendChild(el("th", "", c));
+    table.appendChild(head);
+    for (const r of b.rows) {
+      // A row is its cells, or its cells with how it stands and what it opens.
+      const cells = Array.isArray(r) ? r : r.cells;
+      const tr = el("tr", `filtered${r.run ? " can" : ""}`);
+      cells.forEach((cell, i) => {
+        const td = el("td", "", cell);
+        if (i === 0 && r.status) td.prepend(el("span", `stat ${r.status}`));
+        tr.appendChild(td);
+      });
+      if (r.run) {
+        tr.tabIndex = 0;
+        const go = () => !window.getSelection()?.toString() && run(r.run);
+        tr.onclick = go;
+        tr.onkeydown = (e) => e.key === "Enter" && go();
+      }
+      table.appendChild(tr);
+    }
+    box.appendChild(table);
+  } else if (b.type === "settings") {
+    for (const s of b.items) box.appendChild(setting(s));
+  } else if (b.type === "swatches") {
+    const grid = el("div", "swatch-grid");
+    for (const it of b.items) {
+      const c = it.colors || {};
+      const card = el("button", `swatch filtered${it.on ? " on" : ""}`);
+      card.type = "button";
+      const paint = el("div", "paint");
+      if (c.bg) {
+        paint.style.background = c.bg;
+        paint.style.color = c.text;
+        paint.appendChild(el("span", "", "Aa"));
+        for (const p of ["accent", "good", "busy", "bad"]) {
+          const dot = el("i");
+          dot.style.background = c[p];
+          paint.appendChild(dot);
+        }
+      } else {
+        // The system's own: half its light, half its dark.
+        paint.style.background = "linear-gradient(105deg, #ffffff 50%, #1c1c1e 50%)";
+        paint.style.color = "#8a8a8e";
+        paint.appendChild(el("span", "", "Aa"));
+      }
+      card.append(paint, el("div", "name", it.title), el("div", "about", it.sub));
+      card.onmouseenter = () => tryOn(it.theme);
+      card.onfocus = () => tryOn(it.theme);
+      card.onclick = () => run(it.run);
+      grid.appendChild(card);
+    }
+    grid.onmouseleave = () => tryOn(themeKept);
+    box.appendChild(grid);
+  } else if (b.type === "list") {
+    const items = el("div", "items");
+    for (const it of b.items) {
+      const can = it.run || it.insert || it.add;
+      const item = el("div", `item filtered${can ? " can" : ""}${it.bad ? " bad" : ""}`);
+      item.appendChild(el("span", "tick", it.bad ? "!" : it.on ? "✓" : ""));
+      const words = el("div", "words");
+      const name = el("div", "name");
+      name.appendChild(el("b", "", it.title));
+      if (it.badge) name.appendChild(el("span", "badge", it.badge));
+      words.appendChild(name);
+      if (it.sub) words.appendChild(el("div", "sub", it.sub));
+      item.appendChild(words);
+      if (it.actions?.length) {
+        const acts = el("div", "acts");
+        for (const a of it.actions) {
+          const button = el("button", a.danger ? "danger" : "", a.label);
+          button.type = "button";
+          button.onclick = (e) => {
+            e.stopPropagation();
+            if (a.add !== undefined) took({ add: a.add });
+            else run(a.run);
+          };
+          acts.appendChild(button);
+        }
+        item.appendChild(acts);
+      }
+      if (can) {
+        item.onclick = () => {
+          // Text being selected in a row is not a click on it.
+          if (window.getSelection()?.toString()) return;
+          if (it.run) run(it.run);
+          else if (it.add !== undefined) took({ add: it.add });
+          else took({ insert: it.insert });
+        };
+      }
+      items.appendChild(item);
+    }
+    box.appendChild(items);
+  } else if (b.type === "image") {
+    const img = el("img", "shown");
+    img.src = b.url;
+    box.appendChild(img);
+  } else {
+    if (b.mono && b.text) box.appendChild(copier("Copy", b.text, "copy"));
+    box.appendChild(el("p", "", b.text));
+  }
+  return box;
+}
+
+let sheetId = null;
+// The command that made the sheet shown, and those that made the sheets it was
+// reached through, each with where it was scrolled to and what it was filtered by.
+let sheetCmd = null;
+let sheetAgain = null;
+let trail = [];
+let returning = null;
+
+function show(sheet, cmd) {
+  const body = $("sheet-body");
+  const open = !$("veil").hidden;
+  const same = sheetId === sheet.id && open;
+  const back = returning;
+  returning = null;
+  if (!same && !back) {
+    if (open && sheet.deeper && sheetCmd) trail.push({ cmd: sheetCmd, at: body.scrollTop, filter: $("sheet-filter").value });
+    else if (!sheet.deeper) trail = [];
+  }
+  if (cmd) sheetCmd = cmd;
+  sheetAgain = sheet.again || null;
+  $("sheet-back").hidden = trail.length === 0;
+  $("sheet-again").hidden = !sheetAgain;
+  const at = same ? body.scrollTop : back ? back.at : 0;
+  sheetId = sheet.id;
+  $("sheet-title").textContent = sheet.title;
+  $("sheet-hint").textContent = sheet.hint || "";
+  $("sheet-hint").hidden = !sheet.hint;
+  const filter = $("sheet-filter");
+  filter.hidden = sheet.filter === undefined;
+  if (!same) filter.value = back ? back.filter : sheet.filter || "";
+  body.replaceChildren(...sheet.blocks.map(block));
+  $("veil").hidden = false;
+  sift();
+  // A log is read from its end.
+  body.scrollTop = same || back ? at : sheet.end ? body.scrollHeight : 0;
+  if (!same) (filter.hidden ? $("sheet-close") : filter).focus();
+}
+
+// Back to the sheet this one was opened from.
+function sheetBack() {
+  const was = trail.pop();
+  if (!was) return false;
+  returning = was;
+  run(was.cmd);
+  return true;
+}
+
+function shut() {
+  if ($("veil").hidden) return false;
+  $("veil").hidden = true;
+  sheetId = null;
+  sheetCmd = null;
+  trail = [];
+  // A theme that was only being tried on comes off.
+  tryOn(themeKept);
+  $("input").focus();
+  return true;
+}
+
+// Keep the rows that have every word typed in the filter, and the headings that still have rows.
+function sift() {
+  const words = $("sheet-filter").hidden ? [] : $("sheet-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const box of $("sheet-body").children) {
+    const rows = box.querySelectorAll(".filtered");
+    let left = 0;
+    for (const row of rows) {
+      const has = row.textContent.toLowerCase();
+      row.hidden = !words.every((w) => has.includes(w));
+      if (!row.hidden) left += 1;
+    }
+    box.hidden = rows.length > 0 && left === 0;
+  }
+}
+
+$("sheet-filter").addEventListener("input", sift);
+$("sheet-close").onclick = shut;
+$("sheet-back").onclick = sheetBack;
+$("sheet-again").onclick = () => sheetAgain && run(sheetAgain);
+$("veil").addEventListener("mousedown", (e) => {
+  if (e.target !== $("veil")) return;
+  // The click is not let through: it would take the focus from the message box again.
+  e.preventDefault();
+  shut();
+});
+
+// ---- the super bar ------------------------------------------------------------------
+//
+// The drawer over the message box while a command is being typed: every command
+// in its section, what each would do and how things stand with it now, the
+// sessions and themes a few letters find, and, for the commands that take one
+// of a few things, those things to choose among. It reads what is in the message
+// box and nothing else: typing is how it is searched.
+
+// The commands whose choices the bar offers itself.
+const CHOOSERS = { "/theme": null, "/model": "All models…", "/provider": "All providers…", "/logs": "Everything" };
+// What a chooser offers after its choices: the same, laid out in a sheet.
+const AFTER = { "/theme": "Side by side…" };
+const GLYPHS = { Recent: "↺", Goal: "◎", Session: "❏", Model: "✦", Memory: "❖", View: "◐", Inspect: "⌕", System: "⚙" };
+
+const bar = {
+  open: false,
+  // What the list was last built for: when it changes, the list comes in afresh.
+  shape: "",
+  section: 0,
+  picks: [],
+  pick: 0,
+  // How things stand, as narsil last said: what does not apply, and what is so now.
+  info: { off: {}, state: {} },
+  // The choices of each chooser, once asked for.
+  choices: {},
+  // What was in the message box before the bar was called up over it.
+  draft: null,
+};
+
+// What the message box says the bar should show: nothing; the commands, searched
+// by `query`; or the choices of `cmd`, searched by `query`.
+function reading() {
+  const m = $("input").value.match(/^(\/\S*)(?:(\s+)(\S*))?$/);
+  if (!m) return null;
+  if (m[2] === undefined) return { level: "commands", query: m[1].slice(1).toLowerCase() };
+  if (m[1] in CHOOSERS) return { level: "choices", cmd: m[1], query: m[3].toLowerCase() };
+  return null;
+}
+
+// How well `text` answers `query`, and which of its letters did: the letters of
+// the query in order, the sooner and the closer together the better. Null: not at all.
+function fuzzy(query, text) {
+  if (!query) return { score: 0, at: [] };
+  const lower = text.toLowerCase();
+  const at = [];
+  let from = 0;
+  let score = 0;
+  for (const ch of query) {
+    const found = lower.indexOf(ch, from);
+    if (found < 0) return null;
+    score += found === from ? 3 : 1;
+    if (found === 0 || /[\s/_-]/.test(lower[found - 1])) score += 4;
+    at.push(found);
+    from = found + 1;
+  }
+  if (lower.startsWith(query)) score += 20;
+  return { score: score - at[0] - text.length / 50, at };
+}
+
+// `text` with the letters at `at` marked.
+function lit(text, at) {
+  const out = document.createDocumentFragment();
+  let last = 0;
+  for (const i of at || []) {
+    if (i > last) out.appendChild(document.createTextNode(text.slice(last, i)));
+    out.appendChild(el("mark", "", text[i]));
+    last = i + 1;
+  }
+  out.appendChild(document.createTextNode(text.slice(last)));
+  return out;
+}
+
+function barTabs() {
+  const recent = kept.get("recent", []).filter((n) => commands.some((c) => c.name === n));
+  return [...(recent.length ? [{ name: "Recent", commands: recent }] : []), ...sections];
+}
+
+function commandPick(c, section, match) {
+  return {
+    kind: "command",
+    name: c.name,
+    args: c.args,
+    does: c.does,
+    glyph: GLYPHS[section] || "/",
+    at: match?.at,
+    off: bar.info.off[c.name] || (c.here ? null : "in the TUI only, for now"),
+    hard: !!bar.info.off[c.name],
+    now: bar.info.state[c.name],
+    command: c,
+  };
+}
+
+function barPicks(want) {
+  if (want.level === "choices") {
+    const found = bar.choices[want.cmd];
+    const picks = [];
+    if (CHOOSERS[want.cmd] && !want.query) picks.push({ kind: "choice", name: CHOOSERS[want.cmd], glyph: "…", run: want.cmd });
+    // Still being listed: what does not wait on the list is there already.
+    if (!found) return [...picks, { kind: "nothing", name: "Listing…" }];
+    for (const it of found.items) {
+      const match = fuzzy(want.query, it.name);
+      if (!match) continue;
+      picks.push({
+        kind: "choice",
+        name: it.name,
+        does: it.about,
+        at: match.at,
+        score: match.score,
+        glyph: "·",
+        theme: want.cmd === "/theme" ? it.name : null,
+        now: it.name === found.current ? "now" : null,
+        run: `${want.cmd} ${it.name}`,
+      });
+    }
+    if (want.query) picks.sort((a, b) => (b.score || 0) - (a.score || 0));
+    else if (AFTER[want.cmd] && found.items.length) picks.push({ kind: "choice", name: AFTER[want.cmd], glyph: "…", run: want.cmd });
+    return picks.length ? picks : [{ kind: "nothing", name: `Nothing called ${want.query}` }];
+  }
+  const tabs = barTabs();
+  if (!want.query) {
+    const tab = tabs[Math.min(bar.section, tabs.length - 1)];
+    return tab.commands.map((n) => commands.find((c) => c.name === n)).filter(Boolean).map((c) => commandPick(c, tab.name));
+  }
+  const sectionOf = (name) => sections.find((s) => s.commands.includes(name))?.name;
+  const picks = [];
+  for (const c of commands) {
+    const match = fuzzy(want.query, c.name.slice(1));
+    if (match) picks.push({ ...commandPick(c, sectionOf(c.name), { at: match.at.map((i) => i + 1) }), score: match.score + 30 });
+  }
+  for (const s of listed) {
+    const match = fuzzy(want.query, s.title);
+    if (match && match.score > 0) picks.push({ kind: "session", name: s.title, does: `${s.folder} · ${s.age}`, at: match.at, glyph: "→", score: match.score, id: s.id });
+  }
+  for (const t of themes) {
+    const match = fuzzy(want.query, t.name);
+    if (match && match.score > 8) picks.push({ kind: "choice", name: t.name, does: "theme", at: match.at, glyph: "·", theme: t.name, score: match.score, run: `/theme ${t.name}` });
+  }
+  picks.sort((a, b) => b.score - a.score);
+  return picks.length ? picks.slice(0, 40) : [{ kind: "nothing", name: `No command, session or theme answers to ${want.query}` }];
+}
+
+function pickRow(p, i) {
+  if (p.kind === "nothing") return el("div", "pick nothing", p.name);
+  const row = el("div", `pick ${p.kind}${p.off ? " off" : ""}`);
+  row.dataset.name = p.name;
+  row.style.setProperty("--i", Math.min(i, 12));
+  const theme = p.theme && themeNamed(p.theme);
+  if (theme && theme.colors.bg) {
+    const glyph = el("span", "glyph dots");
+    glyph.style.setProperty("--sw-bg", theme.colors.bg);
+    for (const paint of ["accent", "good", "bad"]) {
+      const dot = el("i");
+      dot.style.background = theme.colors[paint];
+      glyph.appendChild(dot);
+    }
+    row.appendChild(glyph);
+  } else {
+    row.appendChild(el("span", "glyph", p.glyph));
+  }
+  const name = el("b");
+  name.appendChild(lit(p.name, p.at));
+  if (p.args) name.appendChild(el("span", "args", p.args));
+  row.append(name, el("span", "does", p.does || ""), el("span", "now", p.off || p.now || ""));
+  row.onmousemove = () => {
+    if (bar.pick !== i) light(i);
+  };
+  row.onmousedown = (e) => {
+    e.preventDefault();
+    light(i);
+    takePick();
+  };
+  return row;
+}
+
+// Put the light on pick `i`.
+function light(i) {
+  bar.pick = i;
+  const list = $("super-list");
+  [...list.children].forEach((row, at) => row.classList.toggle("on", at === i));
+  list.children[i]?.scrollIntoView({ block: "nearest" });
+  const p = bar.picks[i];
+  // A theme with the light on it is tried on.
+  tryOn(p?.theme || themeKept);
+  const say = $("super-foot").querySelector(".say");
+  if (say) say.textContent = p?.off ? p.off : "";
+}
+
+function foot(want) {
+  const keys =
+    want.level === "choices"
+      ? [["↑↓", "choose"], ["↵", "use it"], ["esc", "back"]]
+      : want.query
+        ? [["↑↓", "move"], ["↵", "run"], ["tab", "complete"], ["esc", "close"]]
+        : [["↑↓", "move"], ["←→", "sections"], ["↵", "run"], ["tab", "complete"], ["esc", "close"]];
+  const box = $("super-foot");
+  box.replaceChildren(
+    ...keys.map(([key, does]) => {
+      const hint = el("span");
+      hint.append(el("kbd", "", key), document.createTextNode(does));
+      return hint;
+    }),
+    el("span", "say"),
+  );
+}
+
+// Draw the bar for what the message box now says, or put it away.
+function superBar() {
+  const want = reading();
+  const box = $("super");
+  if (!want) {
+    if (bar.open) {
+      bar.open = false;
+      bar.shape = "";
+      box.hidden = true;
+      tryOn(themeKept);
+    }
+    return;
+  }
+  if (!bar.open) {
+    bar.open = true;
+    bar.section = 0;
+    bar.choices = {};
+    // How things stand is asked each time the bar comes up, and drawn when it is known.
+    invoke("bar", {}).then((info) => {
+      bar.info = info;
+      if (bar.open) superBar();
+    }, () => {});
+  }
+  if (want.level === "choices" && !(want.cmd in bar.choices)) {
+    bar.choices[want.cmd] = null;
+    invoke("bar", { choices: want.cmd }).then(
+      (found) => {
+        bar.choices[want.cmd] = found;
+        if (bar.open) superBar();
+      },
+      (e) => {
+        bar.choices[want.cmd] = { items: [], current: null };
+        trouble(String(e));
+      },
+    );
+  }
+
+  const tabs = $("super-tabs");
+  if (want.level === "choices") {
+    const crumb = el("button", "tab crumb", want.cmd);
+    crumb.type = "button";
+    crumb.onmousedown = (e) => {
+      e.preventDefault();
+      setInput("/");
+    };
+    tabs.replaceChildren(crumb);
+  } else {
+    bar.section = Math.min(bar.section, barTabs().length - 1);
+    tabs.replaceChildren(
+      ...barTabs().map((t, i) => {
+        const tab = el("button", `tab${!want.query && i === bar.section ? " on" : ""}`, t.name);
+        tab.type = "button";
+        tab.onmousedown = (e) => {
+          e.preventDefault();
+          bar.section = i;
+          setInput("/");
+        };
+        return tab;
+      }),
+    );
+    tabs.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  bar.picks = barPicks(want);
+  const shape = `${want.level}:${want.cmd || ""}:${want.query ? "search" : bar.section}:${bar.choices[want.cmd] ? "known" : ""}`;
+  const list = $("super-list");
+  const changed = shape !== bar.shape;
+  list.classList.toggle("fresh", changed);
+  list.replaceChildren(...bar.picks.map(pickRow));
+  foot(want);
+  box.hidden = false;
+  box.style.bottom = `${$("composer").parentElement.clientHeight - $("composer").offsetTop + 6}px`;
+  let at = changed || want.query ? 0 : Math.min(bar.pick, bar.picks.length - 1);
+  if (changed && want.level === "choices" && !want.query) {
+    // The choices open with the light on the one in force.
+    const now = bar.picks.findIndex((p) => p.now === "now");
+    if (now >= 0 && !CHOOSERS[want.cmd]) at = now;
+  }
+  bar.shape = shape;
+  light(at);
+}
+
+function shake() {
+  const row = $("super-list").children[bar.pick];
+  if (!row) return;
+  row.classList.remove("no");
+  void row.offsetWidth;
+  row.classList.add("no");
+}
+
+// Take what the light is on.
+function takePick() {
+  const p = bar.picks[bar.pick];
+  if (!p || p.kind === "nothing") return shake();
+  if (p.kind === "session") {
+    closeBar();
+    open(p.id);
+    return;
+  }
+  if (p.kind === "choice") {
+    // The theme chosen stays on while narsil is told to keep it.
+    if (p.theme) themeKept = p.theme;
+    closeBar();
+    run(p.run);
+    return;
+  }
+  // A command that does not apply now says why, and is not run.
+  if (p.hard) {
+    shake();
+    trouble(`${p.name}: ${p.off}`, true);
+    return;
+  }
+  if (p.name in CHOOSERS || (p.args && !p.args.startsWith("["))) {
+    setInput(`${p.name} `);
+    return;
+  }
+  closeBar();
+  run(p.name);
+}
+
+// Put the bar away. What was being written before it was called up comes back.
+function closeBar() {
+  const draft = bar.draft;
+  bar.draft = null;
+  setInput(draft || "");
+}
+
+// The key that calls the bar up over whatever is being written, and puts it away again.
+function summon() {
+  if (bar.open) return closeBar();
+  if (!$("veil").hidden) shut();
+  const was = $("input").value;
+  bar.draft = was.trim() ? was : null;
+  setInput("/");
+}
+
+function barKey(e) {
+  const want = reading();
+  if (!bar.open || !want) return false;
+  const n = bar.picks.length;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    light((bar.pick + (e.key === "ArrowDown" ? 1 : n - 1)) % n);
+  } else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && want.level === "commands" && !want.query) {
+    const tabs = barTabs().length;
+    bar.section = (bar.section + (e.key === "ArrowRight" ? 1 : tabs - 1)) % tabs;
+    superBar();
+  } else if (e.key === "Tab") {
+    const p = bar.picks[bar.pick];
+    if (p?.kind === "command") setInput(`${p.name} `);
+    else if (p?.kind === "choice" && p.run.includes(" ")) setInput(p.run);
+    else shake();
+  } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    takePick();
+  } else if (e.key === "Escape") {
+    if (want.level === "choices") setInput("/");
+    else closeBar();
+  } else {
+    return false;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  return true;
+}
+
+// ---- sending -----------------------------------------------------------------------
+
+async function send() {
+  const input = $("input");
+  const typed = input.value.trim();
+  if (!typed && chips.length === 0) {
+    if (running) call("interrupt");
+    return;
+  }
+  if (typed.startsWith("/") && chips.length === 0) {
+    setInput("");
+    run(typed);
+    return;
+  }
+  const waiting = chips;
+  const parts = [typed, ...waiting.map(chipText)].filter(Boolean);
+  const files = waiting.filter((c) => c.kind === "file").map((c) => c.shown);
+  if (files.length) parts.push(files.join(" "));
+  const text = parts.join("\n\n");
+  const images = waiting.filter((c) => c.kind === "image").map((c) => c.path);
+  chips = [];
+  drawChips();
+  setInput("");
+  const sent = await call("send", { text, images });
+  if (!sent) {
+    // Nothing was sent: what was typed is given back.
+    chips = waiting;
+    drawChips();
+    setInput(typed);
+    return;
+  }
+  if (sent.talk) patch(sent.talk);
+  refresh();
+}
+
+$("composer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  send();
+});
+
+$("input").addEventListener("input", () => {
+  // Written over the bar's own slash: there is no draft to come back to.
+  if (!reading()) bar.draft = null;
+  grow();
+});
+
+$("input").addEventListener("keydown", (e) => {
+  if (barKey(e)) return;
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    send();
+  } else if (e.key === "Backspace" && !$("input").value && chips.length) {
+    // Backspace in an empty message takes the last thing brought to it.
+    chips.pop();
+    drawChips();
+  }
+});
+
+$("new").onclick = fresh;
+
+// How large everything is drawn.
+function zoom(to) {
+  const level = Math.min(2, Math.max(0.6, Math.round(to * 10) / 10));
+  kept.set("zoom", level);
+  call("zoom", { level });
+  trouble(`${Math.round(level * 100)}%`, true);
+}
+
+document.addEventListener("keydown", (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  const key = e.key.toLowerCase();
+  if (mod && key === "k") {
+    e.preventDefault();
+    summon();
+  } else if (e.key === "Escape" && shut()) {
+    e.preventDefault();
+  } else if (!$("veil").hidden) {
+    // A sheet is open: keys are its own. Back is back to the sheet it was opened from.
+    const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
+    if ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !typing)) {
+      if (sheetBack()) e.preventDefault();
+    }
+  } else if (mod && key === "t") {
+    e.preventDefault();
+    newTab();
+  } else if (mod && key === "w" && tabs.length > 1) {
+    e.preventDefault();
+    closeTab(tabAt);
+  } else if (e.ctrlKey && (e.key === "Tab" || e.key === "PageDown" || e.key === "PageUp") && tabs.length > 1) {
+    e.preventDefault();
+    const step = e.key === "PageUp" || (e.key === "Tab" && e.shiftKey) ? -1 : 1;
+    goTab((tabAt + step + tabs.length) % tabs.length);
+  } else if (mod && /^[1-9]$/.test(e.key) && tabs.length > 1) {
+    e.preventDefault();
+    goTab(Number(e.key) - 1);
+  } else if (e.key === "Escape" && running) {
+    e.preventDefault();
+    call("interrupt");
+  } else if (mod && e.key === ".") {
+    e.preventDefault();
+    togglePanel();
+  } else if (mod && key === "n") {
+    e.preventDefault();
+    fresh();
+  } else if (mod && e.shiftKey && key === "c") {
+    e.preventDefault();
+    const last = [...document.querySelectorAll("#rows .row.prose")].pop();
+    if (last) copyText(last.dataset.text).then((done) => trouble(done ? "Copied the last reply as it was written" : "Could not copy", done));
+  } else if (mod && (e.key === "=" || e.key === "+")) {
+    e.preventDefault();
+    zoom(kept.get("zoom", 1) + 0.1);
+  } else if (mod && e.key === "-") {
+    e.preventDefault();
+    zoom(kept.get("zoom", 1) - 0.1);
+  } else if (mod && e.key === "0") {
+    e.preventDefault();
+    zoom(1);
+  } else if (!mod && !e.altKey && e.key.length === 1 && document.activeElement !== $("input") && !window.getSelection()?.toString()) {
+    // Typing anywhere goes to the one place there is to type.
+    $("input").focus();
+  }
+});
+
+// A link in a reply is opened where links are opened, not in the window.
+document.addEventListener("click", (e) => {
+  const link = e.target.closest?.("a[href]");
+  if (!link) return;
+  e.preventDefault();
+  const url = link.getAttribute("href");
+  if (/^(https?:|mailto:)/i.test(url)) {
+    invoke("open_link", { url }).then(
+      () => trouble(`Opened ${url}`, true),
+      () => copyText(url).then(() => trouble(`Copied ${url}`, true)),
+    );
+  } else {
+    copyText(url).then(() => trouble(`Copied ${url}`, true));
+  }
+});
+
+// The window's own menu offers reloading the page, which means nothing here.
+document.addEventListener("contextmenu", (e) => {
+  if (!window.getSelection()?.toString() && e.target !== $("input")) e.preventDefault();
+});
+
+// ---- starting -----------------------------------------------------------------
+
+listen("narsil:patch", (event) => {
+  const was = running;
+  patch(event.payload);
+  // A run that began or ended changes how the sidebar shows its session.
+  if (was !== running) refresh();
+});
+
+listen("narsil:lost", (event) => trouble(String(event.payload)));
+
+(async () => {
+  const start = await call("boot");
+  if (!start) return;
+  cwd = start.cwd;
+  mac = start.mac;
+  document.body.classList.toggle("mac", mac);
+  $("about").textContent = `narsil ${start.version}`;
+  $("where").textContent = cwd;
+  const hint = $("hint");
+  hint.append(el("kbd", "", "/"), document.createTextNode(" or "), el("kbd", "", mac ? "⌘K" : "Ctrl+K"), document.createTextNode(" for everything narsil can do"));
+  commands = start.commands;
+  sections = start.sections;
+  themes = start.themes;
+  keepTheme(start.theme);
+  const level = kept.get("zoom", 1);
+  if (level !== 1) call("zoom", { level });
+  // The tabs of last time, less the sessions that are no more; the one opened now is among them.
+  const known = new Set(start.sessions.map((s) => s.id));
+  const first = start.talk?.session?.id;
+  tabs = tabs.filter((id) => known.has(id) || id === first);
+  if (first && !tabs.includes(first)) tabs.unshift(first);
+  sessions(start.sessions);
+  if (start.talk) patch(start.talk);
+  else $("empty").hidden = false;
+  readPanel();
+  grow();
+  for (const typed of (start.demo || "").split(";;").map((t) => t.trim()).filter(Boolean)) await run(typed);
+})();
