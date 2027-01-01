@@ -1,0 +1,96 @@
+# The Android app (android/): built, tested, and used in an emulator against the narsil of the
+# same commit. What a push builds, with pictures of it, is put on the branch `android-preview`:
+# one commit, replaced each time, so that it can be installed from a phone with no account.
+name: android
+
+on:
+  push:
+    branches: [main, android-app]
+    paths: ["android/**", "src/phone.rs", "src/proto.rs", "src/daemon.rs", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["android/**", "src/phone.rs", "src/proto.rs", "src/daemon.rs", ".github/workflows/android.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: narsil
+        run: cargo build --locked
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build and test
+        working-directory: android
+        env:
+          NARSIL_BIN: ${{ github.workspace }}/target/debug/narsil
+          VERSION_CODE: ${{ github.run_number }}
+        run: ./gradlew --no-daemon :core:test :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Use it in an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          NARSIL_BIN: ${{ github.workspace }}/target/debug/narsil
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          disable-animations: true
+          script: android/ci/emulator.sh
+      - name: Gather
+        if: always()
+        run: |
+          mkdir -p preview/shots
+          cp android/app/build/outputs/apk/debug/app-debug.apk preview/narsil.apk || true
+          cp android/shots/*.png preview/shots/ || true
+          cp -r android/core/build/reports/tests/test preview/core-tests || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: android
+          path: preview
+
+  # Apart from the build, so that nothing the build runs is given leave to write.
+  preview:
+    needs: app
+    if: always() && github.event_name == 'push' && needs.app.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: android
+          path: /tmp/preview
+      - name: Put it on its branch
+        run: |
+          rm -rf /tmp/preview/core-tests
+          cd /tmp/preview
+          echo "The latest build of the Android app, from ${GITHUB_SHA::12} ($RESULT). Made by .github/workflows/android.yml and replaced each time." > README.md
+          git init -q -b android-preview
+          git add -A
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Android preview of ${GITHUB_SHA::12}"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" android-preview
+        env:
+          TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.app.result }}
