@@ -18,6 +18,9 @@ link=$("$NARSIL_BIN" phone pair --host 10.0.2.2 | grep -o 'narsil://pair[^ ]*')
 cd - > /dev/null
 
 adb shell cmd uimode night no
+# A slow emulator says that its own launcher is not responding, over whatever is being looked at.
+adb shell settings put global hide_error_dialogs 1
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null || true
 # The keyboard on the screen, as on a phone, though the emulator has one of its own.
 adb shell settings put secure show_ime_with_hard_keyboard 1
 adb install -r -t app/build/outputs/apk/debug/app-debug.apk
