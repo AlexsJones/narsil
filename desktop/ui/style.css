@@ -884,6 +884,13 @@ body, #side, main > header, #composer, #sheet { transition: background-color 0.1
 .text-tools { position: sticky; top: -14px; z-index: 1; display: flex; justify-content: flex-end; gap: 6px; margin-bottom: 6px; padding: 4px 0; background: var(--bg); }
 .text-tools button, .toggle { padding: 2px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); color: var(--soft); font-size: 12px; white-space: nowrap; }
 .text-tools button:hover, .toggle:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+/* A command to run somewhere else: it is what the eye lands on, and all of it is the button. */
+.torun { display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 14px; border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); border-left-width: 3px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 9%, var(--field)); cursor: copy; }
+.torun:hover { background: color-mix(in srgb, var(--accent) 15%, var(--field)); }
+.torun .prompt { flex: none; color: var(--accent); font: 600 13.5px/1.5 var(--mono); user-select: none; }
+.torun code { flex: 1; min-width: 0; color: var(--text); font: 600 13.5px/1.5 var(--mono); overflow-wrap: anywhere; user-select: all; }
+.torun button { flex: none; padding: 4px 14px; border: 1px solid transparent; border-radius: 6px; background: var(--accent); color: var(--on-accent, #fff); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.torun button:hover { filter: brightness(1.08); }
 .toggle[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); }
 .toggle:disabled { opacity: 0.45; }
 

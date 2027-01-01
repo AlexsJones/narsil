@@ -39,6 +39,10 @@ It is off until you turn it on. A machine that is asleep cannot be reached.
 | `/phone pair` | The QR code, in a window of the TUI or a sheet of the application, with the link under it to paste |
 | `/phone forget <phone>` | Forget one, by its name or id |
 
+When tailscale will not serve without `sudo`, the commands it asks for are shown each on a line of
+its own, to be copied whole: `c` (or its number, where there are two) in the TUI, a click in the
+window.
+
 In the window the sheet has a button for each, and *Forget* beside each phone. The gateway has to be
 on before a phone is paired: `/phone pair` says so, and does not turn it on by itself.
 

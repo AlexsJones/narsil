@@ -190,6 +190,12 @@ fn fold(title: &str, open: bool, blocks: Vec<Value>) -> Value {
     json!({ "type": "fold", "title": title, "open": open, "blocks": blocks })
 }
 
+/// A command for the reader to run somewhere else. It is never left inside a sentence: it
+/// stands alone, whole, with a button that copies it.
+fn command_block(what: &str, command: &str) -> Value {
+    json!({ "type": "command", "title": what, "command": command })
+}
+
 fn caption(body: impl Into<String>) -> Value {
     json!({ "type": "text", "title": "", "text": body.into(), "mono": false, "quiet": true })
 }
@@ -594,6 +600,9 @@ fn phone_shown(answer: &crate::phone::Answer) -> Value {
     }
     if !answer.said.is_empty() {
         blocks.push(text("", answer.said.clone(), false));
+    }
+    for (what, command) in &answer.commands {
+        blocks.push(command_block(what, command));
     }
     if let Some(link) = &answer.link {
         blocks.push(text("Or paste this in the app", link.clone(), true));
