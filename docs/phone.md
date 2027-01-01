@@ -27,6 +27,20 @@ narsil phone pair     # a QR code for the app to scan
 
 It is off until you turn it on. A machine that is asleep cannot be reached.
 
+### From inside narsil
+
+`/phone` does the same in the TUI and in the desktop window, without a terminal beside it:
+
+| | |
+|---|---|
+| `/phone` | Whether phones can connect, and which are paired |
+| `/phone on`, `/phone off` | As `narsil phone on` and `off`, tailscale included |
+| `/phone pair` | The QR code, in a window of the TUI or a sheet of the application, with the link under it to paste |
+| `/phone forget <phone>` | Forget one, by its name or id |
+
+In the window the sheet has a button for each, and *Forget* beside each phone. The gateway has to be
+on before a phone is paired: `/phone pair` says so, and does not turn it on by itself.
+
 ## What keeps others out
 
 - narsil listens on `127.0.0.1` only. `tailscale serve` puts that on your tailnet, encrypted.

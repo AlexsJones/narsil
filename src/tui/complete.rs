@@ -53,6 +53,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/mcp", "", "MCP servers: add, sign in, switch on and off"),
     cmd("/ssh", "[host [directory] | off]", "work on another machine over SSH, with nothing installed there"),
     cmd("/packs", "", "packs: add, update, switch on and off, remove"),
+    cmd("/phone", "[on | off | pair | forget <phone>]", "the narsil app on a phone: let it in, pair one, see who is paired"),
     cmd("/doctor", "", "narsil's health on this machine: config, backends, daemon, memory, vault"),
     cmd("/kubenodes", "", "the cluster behind kubeconfig: its nodes and their GPUs"),
     cmd("/kubeconfig", "[context]", "choose the kubeconfig context the cluster is read through"),

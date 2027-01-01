@@ -24,6 +24,7 @@ use crate::util::{first_line, fmt_age, fmt_tokens};
 /// The commands the window answers itself, by every name they go by.
 #[cfg(test)]
 pub(super) const ANSWERED: &[&str] = &[
+    "/phone",
     "/help", "/?", "/model", "/models", "/provider", "/providers", "/usage", "/stats", "/trace", "/packs", "/sessions", "/resume", "/goals",
     "/goal", "/memory", "/mem", "/remember", "/forget", "/mcp", "/agents", "/doctor", "/continue", "/c", "/compact", "/pause", "/auto", "/ask",
     "/title", "/reload", "/new", "/clearsession", "/clear", "/cd", "/quit", "/exit", "/q", "/theme", "/logs", "/config", "/keys", "/budget",
@@ -563,6 +564,59 @@ fn sessions(desk: &Desk) -> Result<Value> {
     // Clearing them all out is one button, asked about before it is done.
     let all = json!({ "type": "acts", "title": "", "items": [{ "label": "Delete all…", "run": "//deleteall", "danger": true }] });
     Ok(sheet("sessions", "Sessions", vec![all, list("", items)]))
+}
+
+/// /phone: the narsil app on a phone. Whatever was asked, the sheet says how things stand
+/// after it, with buttons for what can be done next; asked to pair, it shows the code to scan.
+async fn phone(desk: &Desk, app: &AppHandle, arg: &str) -> Result<Value> {
+    // Forgetting a phone cannot be taken back short of pairing it again: asked about first.
+    if let Some(who) = arg.strip_prefix("forget ") {
+        let (who, yes) = agreed(who);
+        if !yes {
+            return Ok(json!({ "ask": { "title": format!("Forget {who}?"), "text": "It is cut off at once, and cannot connect again until it is paired again.", "yes": "Forget it", "run": format!("/phone forget {who} yes") } }));
+        }
+        let answer = crate::phone::asked(&*desk.conn(app).await?, &format!("forget {who}")).await?;
+        return Ok(phone_shown(&answer));
+    }
+    Ok(phone_shown(&crate::phone::asked(&*desk.conn(app).await?, arg).await?))
+}
+
+fn phone_shown(answer: &crate::phone::Answer) -> Value {
+    let on = answer.status["on"] == true;
+    let mut blocks = Vec::new();
+    if let Some(link) = &answer.link {
+        match crate::phone::qr_svg(link) {
+            // (The code is black and white and nothing else: the two characters a URL would take amiss.)
+            Ok(svg) => blocks.push(json!({ "type": "image", "url": format!("data:image/svg+xml,{}", svg.replace('%', "%25").replace('#', "%23")) })),
+            Err(e) => blocks.push(caption(format!("{e:#}"))),
+        }
+    }
+    if !answer.said.is_empty() {
+        blocks.push(text("", answer.said.clone(), false));
+    }
+    if let Some(link) = &answer.link {
+        blocks.push(text("Or paste this in the app", link.clone(), true));
+    }
+    blocks.push(text("", crate::phone::standing(&answer.status), false));
+    let mut acts = Vec::new();
+    if on {
+        acts.push(json!({ "label": if answer.link.is_some() { "Another code" } else { "Pair a phone" }, "run": "/phone pair" }));
+        acts.push(json!({ "label": "Turn off", "run": "/phone off" }));
+    } else {
+        acts.push(json!({ "label": "Let phones connect", "run": "/phone on" }));
+    }
+    blocks.push(json!({ "type": "acts", "title": "", "items": acts }));
+    let phones = crate::phone::paired(&answer.status);
+    if phones.is_empty() {
+        blocks.push(caption("No phones are paired."));
+    } else {
+        let items = phones
+            .iter()
+            .map(|(id, name, seen)| json!({ "title": name, "sub": format!("{seen} · {id}"), "actions": [{ "label": "Forget", "run": format!("/phone forget {id}") }] }))
+            .collect();
+        blocks.push(list("Paired", items));
+    }
+    sheet("phone", "Phone", blocks)
 }
 
 /// What a command was asked to do, and whether it was said to be meant: the
@@ -1981,6 +2035,7 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
         "//packcall" => pack_deeper(desk, app, arg).await,
         "/ssh" => ssh(desk, app, arg).await,
         "/vault" => vault(desk, arg).await,
+        "/phone" => phone(desk, app, arg).await,
         #[cfg(feature = "k8s")]
         "/kubeconfig" => {
             if arg.is_empty() {

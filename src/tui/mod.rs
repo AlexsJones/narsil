@@ -103,6 +103,10 @@ enum Overlay {
     Config(settings::ConfigView),
 }
 
+/// Before a line of a text window that is a row of a QR code: drawn black on white, whatever
+/// the terminal's colours, since a camera may not read one that is inside out.
+const QR_ROW: char = '\u{e000}';
+
 /// What can be given to a goal with no finish line: what is shown, and the action that gives it.
 const BUDGETS: [(&str, &str); 7] = [
     ("30 minutes", "limit 30m"),
@@ -1703,6 +1707,47 @@ impl App {
             let _ = written;
             self.flash(crate::k8s::disabled::NOT_BUILT);
         }
+    }
+
+    /// /phone: the narsil app on a phone, as `narsil phone` looks after it. Whatever was asked,
+    /// the window says how things stand after it; asked to pair, it shows the code to scan first.
+    async fn phone(&mut self, arg: &str) {
+        let answer = match crate::phone::asked(&self.conn, arg).await {
+            Ok(answer) => answer,
+            Err(e) => return self.error(format!("{e:#}")),
+        };
+        let mut lines = Vec::new();
+        if let Some(link) = &answer.link {
+            match crate::phone::qr_rows(link) {
+                Ok(rows) => lines.extend(rows.into_iter().map(|row| format!("{QR_ROW}{row}"))),
+                Err(e) => lines.push(format!("{e:#}")),
+            }
+            lines.push(String::new());
+        }
+        if !answer.said.is_empty() {
+            lines.extend(wrap(&answer.said, 76));
+            lines.push(String::new());
+        }
+        if let Some(link) = &answer.link {
+            // Whole, so that it can be copied: the window cuts a line off at its edge.
+            let link: Vec<char> = link.chars().collect();
+            lines.push("~ Or paste this in the app:".into());
+            lines.extend(link.chunks(76).map(|part| part.iter().collect::<String>()));
+            lines.push(String::new());
+        }
+        lines.push(crate::phone::standing(&answer.status));
+        let on = answer.status["on"] == true;
+        let phones = crate::phone::paired(&answer.status);
+        lines.push(String::new());
+        lines.push("# Paired".into());
+        if phones.is_empty() {
+            lines.push("~ None yet.".into());
+        }
+        lines.extend(phones.iter().map(|(id, name, seen)| format!("{id}  {name}  {seen}")));
+        lines.push(String::new());
+        lines.push(format!("~ {}", if on { "/phone pair shows a code to scan · /phone forget <phone> · /phone off" } else { "/phone on lets phones connect, over your tailnet · then /phone pair" }));
+        self.file_view = None;
+        self.overlay = Overlay::Text { title: "phone".into(), lines, scroll: 0 };
     }
 
     /// Open the /doctor window and look narsil over, off the thread that draws: each check
@@ -4090,6 +4135,7 @@ impl App {
                 _ => self.flash("/ssh <host> [directory] works on a host, /ssh off comes back, /ssh alone lists them"),
             },
             "/packs" => self.overlay = Overlay::Packs(packs::PacksView::new(self.paths.clone())),
+            "/phone" => self.phone(arg).await,
             "/doctor" => self.open_doctor(),
             // By the name it had before, too.
             "/kubenodes" | "/k8snodes" => self.open_k8s(),
@@ -7289,6 +7335,8 @@ impl App {
                         _ => Style::new(),
                     };
                     Line::styled(format!(" {text}"), style)
+                } else if let Some(row) = text.strip_prefix(QR_ROW) {
+                    Line::from(vec![Span::raw(" "), Span::styled(row.to_string(), Style::new().fg(Color::Rgb(0, 0, 0)).bg(Color::Rgb(255, 255, 255)))])
                 } else if let Some(heading) = text.strip_prefix("# ") {
                     // A heading: what the lines under it are about.
                     Line::styled(format!(" {}", heading.to_uppercase()), Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD))
