@@ -1093,6 +1093,25 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The last `limit` messages (0: all) with an id over `after` and under `before` (0: no
+    /// bound), in order, and whether there are earlier ones in those bounds.
+    pub fn messages_between(&self, session_id: &str, after: i64, before: i64, limit: i64) -> Result<(Vec<StoredMessage>, bool)> {
+        let limit = if limit > 0 { limit } else { i64::MAX - 1 };
+        let before = if before > 0 { before } else { i64::MAX };
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id, role, kind, blocks, created_at FROM messages WHERE session_id = ?1 AND id > ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4",
+        )?;
+        // One more than was asked for says whether there is one more.
+        let mut rows = stmt.query_map(params![session_id, after, before, limit + 1], message_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = rows.len() as i64 > limit;
+        if more {
+            rows.pop();
+        }
+        rows.reverse();
+        Ok((rows, more))
+    }
+
     /// What the user last asked of a session, in their words: the first line of it.
     pub fn last_request(&self, session_id: &str) -> Option<String> {
         let db = self.db();

@@ -147,6 +147,33 @@ pub fn fmt_tokens(n: i64) -> String {
 }
 
 /// Standard base64, padded: how an image is carried to a model.
+/// The bytes of a base64 text, padded or not. None if it is not one.
+pub fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    for chunk in text.chunks(4) {
+        let mut n = 0u32;
+        for c in chunk {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            n = n << 6 | u32::from(v);
+        }
+        match chunk.len() {
+            4 => out.extend_from_slice(&n.to_be_bytes()[1..]),
+            3 => out.extend_from_slice(&(n << 6).to_be_bytes()[1..3]),
+            2 => out.push((n >> 4) as u8),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 pub fn base64(bytes: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

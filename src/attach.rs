@@ -93,6 +93,25 @@ pub fn load_all(paths: &[String]) -> Result<Vec<Block>> {
     paths.iter().map(|p| load(&expand_tilde(p))).collect()
 }
 
+/// Images that were sent themselves and not by path, held to what one on disk is.
+pub fn sent(pictures: &[crate::proto::Picture]) -> Result<Vec<Block>> {
+    if pictures.len() > MAX_IMAGES {
+        bail!("{} images in one message; the most is {MAX_IMAGES}", pictures.len());
+    }
+    pictures
+        .iter()
+        .map(|p| {
+            let name = p.name.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("image").to_string();
+            let bytes = crate::util::unbase64(&p.data).with_context(|| format!("the image {name} did not arrive whole"))?;
+            if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                bail!("the image {name} is {:.1} MB; the largest that can be sent is {:.1} MB", bytes.len() as f64 / 1e6, MAX_IMAGE_BYTES as f64 / 1e6);
+            }
+            let Some(media_type) = image_type(&bytes) else { bail!("{name} is not a PNG, JPEG, GIF or WebP image") };
+            Ok(Block::Image { media_type: media_type.to_string(), name, bytes: bytes.len() as u64, data: crate::util::base64(&bytes) })
+        })
+        .collect()
+}
+
 /// A path as the input shows it: under the home directory, from `~`.
 pub fn show(path: &Path) -> String {
     match path.strip_prefix(home()) {

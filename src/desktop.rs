@@ -829,7 +829,7 @@ async fn send(app: AppHandle, desk: State<'_, Desk>, text: String, images: Vec<S
             (id, Some(shown))
         }
     };
-    conn.call(Command::Send { session: id, text, images }).await.map_err(said)?;
+    conn.call(Command::Send { session: id, text, images, pictures: Vec::new() }).await.map_err(said)?;
     Ok(json!({ "talk": started }))
 }
 

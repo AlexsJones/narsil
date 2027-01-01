@@ -17,7 +17,7 @@ use crate::config::{Config, Paths};
 use crate::engine::{Decision, Engine};
 use crate::goals;
 use crate::logln;
-use crate::proto::{Command, Envelope, Event, Request, ServerMsg};
+use crate::proto::{Asked, Command, Envelope, Event, Request, ServerMsg, SessionRow};
 use crate::store::Store;
 use crate::util::first_line;
 
@@ -111,6 +111,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         }
     });
     let started = Instant::now();
+    let phone = tokio::spawn(crate::phone::run(engine.clone(), shutdown.clone(), started));
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -133,6 +134,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     shutdown.cancel();
     engine.shutdown().await;
     let _ = supervisor.await;
+    let _ = phone.await;
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(paths.pid_file());
     logln!("stopped");
@@ -188,11 +190,16 @@ async fn watch_memory(engine: Arc<Engine>, shutdown: CancellationToken) {
     }
 }
 
+/// Where a client is: with a file on this machine that only its user can open, or on a phone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Here,
+    Phone,
+}
+
 async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: CancellationToken, started: Instant) {
     let (read, mut write) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let attached: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
     let writer = tokio::spawn(async move {
         while let Some(line) = out_rx.recv().await {
             if write.write_all(line.as_bytes()).await.is_err() || write.write_all(b"\n").await.is_err() {
@@ -200,12 +207,36 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
             }
         }
     });
+    let lines = futures_util::stream::unfold(BufReader::new(read).lines(), |mut lines| async move {
+        match lines.next_line().await {
+            Ok(Some(line)) => Some((line, lines)),
+            _ => None,
+        }
+    });
+    converse(engine, Box::pin(lines), out_tx, Reach::Here, shutdown, started).await;
+    let _ = writer.await;
+}
+
+/// The conversation with a client, whatever it comes over: `lines` are what it says, and
+/// what it is told goes to `out_tx`. Over when `lines` are.
+pub async fn converse(
+    engine: Arc<Engine>,
+    mut lines: impl futures_util::Stream<Item = String> + Unpin,
+    out_tx: mpsc::UnboundedSender<String>,
+    reach: Reach,
+    shutdown: CancellationToken,
+    started: Instant,
+) {
+    let attached: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // What leaves this machine has what is shaped like a secret taken out first.
+    let hide = { let engine = engine.clone(); move || reach == Reach::Phone && engine.cfg().permissions.mask_secrets };
 
     // Forward events for the attached session tree, plus global ones.
     let pusher = {
         let mut events = engine.events.subscribe();
         let attached = attached.clone();
         let out_tx = out_tx.clone();
+        let hide = hide.clone();
         tokio::spawn(async move {
             loop {
                 let envelope = match events.recv().await {
@@ -222,7 +253,9 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
                 let wanted = envelope.root.is_empty()
-                    || attached.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(envelope.root.as_str());
+                    || attached.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(envelope.root.as_str())
+                    // A phone shows what is at work and what waits for an answer, wherever that is.
+                    || reach == Reach::Phone && matches!(envelope.event, Event::Approval { .. } | Event::ApprovalDone { .. } | Event::RunState { .. });
                 if !wanted {
                     continue;
                 }
@@ -233,7 +266,7 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
                     }
                     other => other,
                 };
-                let Ok(line) = serde_json::to_string(&ServerMsg::Push(envelope)) else { continue };
+                let Ok(line) = written(&ServerMsg::Push(envelope), hide()) else { continue };
                 if out_tx.send(line).is_err() {
                     break;
                 }
@@ -243,12 +276,22 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
 
     // The tool call this client is waiting on, to stop it once nobody wants its answer.
     let mut calling: Option<CancellationToken> = None;
-    let mut lines = BufReader::new(read).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    while let Some(line) = futures_util::StreamExt::next(&mut lines).await {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Request>(&line) {
+        let asked = serde_json::from_str::<Request>(&line);
+        if let Ok(Request { id, cmd }) = &asked
+            && reach == Reach::Phone
+            && let Err(e) = crate::phone::admit(cmd)
+        {
+            let no = ServerMsg::Reply { id: *id, ok: false, data: Value::Null, error: format!("{e:#}") };
+            if let Ok(text) = serde_json::to_string(&no) {
+                let _ = out_tx.send(text);
+            }
+            continue;
+        }
+        let reply = match asked {
             // A tool may take minutes; the client's other requests are not held up behind it.
             Ok(Request { id, cmd: Command::McpCall { server, tool, input } }) => {
                 // One at a time: a window shows one answer, so a call made after another
@@ -293,7 +336,7 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
             }
             Err(e) => ServerMsg::Reply { id: 0, ok: false, data: Value::Null, error: format!("bad request: {e}") },
         };
-        let Ok(text) = serde_json::to_string(&reply) else { continue };
+        let Ok(text) = written(&reply, hide()) else { continue };
         if out_tx.send(text).is_err() {
             break;
         }
@@ -302,8 +345,41 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
         call.cancel();
     }
     pusher.abort();
-    drop(out_tx);
-    let _ = writer.await;
+}
+
+fn written(msg: &ServerMsg, hide: bool) -> serde_json::Result<String> {
+    if !hide {
+        return serde_json::to_string(msg);
+    }
+    let mut v = serde_json::to_value(msg)?;
+    crate::phone::masked(&mut v);
+    serde_json::to_string(&v)
+}
+
+/// A session with everything a client shows beside it, and these of its messages.
+fn session_shown(engine: &Engine, id: &str, messages: Vec<crate::types::StoredMessage>) -> Result<Value> {
+    let store = &engine.store;
+    let session = store.require_session(id)?;
+    let goal = match &session.goal_id {
+        Some(g) => store.goal_get(g)?,
+        None => None,
+    };
+    Ok(json!({
+        "messages": messages.into_iter().map(|m| m.for_client()).collect::<Vec<_>>(),
+        "approvals": engine.pending_approvals(&session.root_id),
+        "running": engine.is_running(id),
+        "queued": store.pending_count(id)?,
+        "work": crate::work::load(store, Some(&crate::context::project_dir(&session.cwd)))?,
+        "work_anchors": crate::work::anchors(store, id)?,
+        "agents": engine.agents(&session.root_id),
+        "goal": goal,
+        "session": session,
+    }))
+}
+
+async fn phone_status(engine: &Engine) -> Result<Value> {
+    let cfg = engine.cfg();
+    engine.phone.status(&engine.paths, cfg.phone.enabled, cfg.phone.port)
 }
 
 /// Run a shell command for the user (`Command::Shell`): where the session is,
@@ -460,36 +536,84 @@ async fn handle(
         }
         Command::SessionGet { id } => {
             let id = store.resolve_session(&id)?;
-            let session = store.require_session(&id)?;
-            let goal = match &session.goal_id {
-                Some(g) => store.goal_get(g)?,
-                None => None,
-            };
-            Ok(json!({
-                "messages": store.messages_from(&id, 0)?.into_iter().map(|m| m.for_client()).collect::<Vec<_>>(),
-                "approvals": engine.pending_approvals(&session.root_id),
-                "running": engine.is_running(&id),
-                "queued": store.pending_count(&id)?,
-                "work": crate::work::load(store, Some(&crate::context::project_dir(&session.cwd)))?,
-                "work_anchors": crate::work::anchors(store, &id)?,
-                "agents": engine.agents(&session.root_id),
-                "goal": goal,
-                "session": session,
-            }))
+            session_shown(engine, &id, store.messages_from(&id, 0)?)
         }
+        Command::SessionRead { id, after, before, limit } => {
+            let id = store.resolve_session(&id)?;
+            let (messages, more) = store.messages_between(&id, after, before, limit)?;
+            let mut shown = session_shown(engine, &id, messages)?;
+            shown["more"] = json!(more);
+            Ok(shown)
+        }
+        Command::SessionList { limit } => {
+            let limit = if limit > 0 { limit.min(1000) } else { 200 };
+            let asked = engine.all_approvals();
+            let rows = store.list_sessions(false, limit)?.into_iter().map(|s| SessionRow {
+                // By the engine and not the record: a session is at work when something is working on it.
+                running: engine.is_running(&s.id),
+                asking: asked.iter().filter(|(root, _)| *root == s.id).count(),
+                id: s.id,
+                title: s.title,
+                cwd: s.cwd,
+                kind: s.kind,
+                goal_id: s.goal_id,
+                model: s.model,
+                mode: s.perm_mode,
+                updated_at: s.updated_at,
+            });
+            Ok(json!(rows.collect::<Vec<_>>()))
+        }
+        Command::SessionSearch { query } => {
+            let words: Vec<String> = query.split_whitespace().map(String::from).collect();
+            let found = store.sessions_saying(&words, 30)?;
+            Ok(json!(found.into_iter().map(|(s, message, said)| json!({ "session": s, "message": message, "said": said })).collect::<Vec<_>>()))
+        }
+        Command::Approvals => {
+            let asked = engine.all_approvals().into_iter().map(|(root, approval)| {
+                let s = store.require_session(&root)?;
+                Ok(Asked { root, title: s.title, cwd: s.cwd, approval })
+            });
+            Ok(json!(asked.collect::<Result<Vec<_>>>()?))
+        }
+        Command::PhoneStatus => phone_status(engine).await,
+        Command::PhoneTurn { on } => {
+            engine.update_config(|cfg| {
+                cfg.phone.enabled = on;
+                Ok(())
+            })?;
+            engine.phone.poke();
+            // Answered once it is so, or once it is known that it cannot be.
+            for _ in 0..40 {
+                let now = phone_status(engine).await?;
+                if now["listening"] == json!(on) || now["trouble"] != json!("") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            phone_status(engine).await
+        }
+        Command::PhonePair => {
+            let now = phone_status(engine).await?;
+            if now["listening"] != json!(true) {
+                bail!("the phone gateway is not on: `narsil phone on`");
+            }
+            Ok(json!({ "code": engine.phone.code()?, "port": now["port"] }))
+        }
+        Command::PhoneForget { phone } => Ok(json!({ "name": engine.phone.forget(&engine.paths, &phone)?.name })),
         Command::Attach { id } => {
             let id = store.resolve_session(&id)?;
             let session = store.require_session(&id)?;
             *attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.root_id.clone());
             Ok(json!({ "root": session.root_id }))
         }
-        Command::Send { session, text, images } => {
-            if text.trim().is_empty() && images.is_empty() {
+        Command::Send { session, text, images, pictures } => {
+            if text.trim().is_empty() && images.is_empty() && pictures.is_empty() {
                 bail!("empty message");
             }
             let id = store.resolve_session(&session)?;
             // Read before anything is queued: a message is not sent with an image missing.
-            let images = crate::attach::load_all(&images)?;
+            let mut images = crate::attach::load_all(&images)?;
+            images.extend(crate::attach::sent(&pictures)?);
             engine.send_user_message(&id, &text, &images)?;
             Ok(Value::Null)
         }

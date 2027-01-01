@@ -184,6 +184,7 @@ narsil goal add "get the test suite passing"   # unattended work
 | [Goals and work: recipes](docs/goals.md#recipes) | See what is in flight, pause or cancel a goal, clear or change a plan, pick up in another session |
 | [MCP servers](docs/mcp.md) | Notion, Gmail and any other MCP server's tools, signing in, `narsil mcp` and `/mcp` |
 | [Another machine over SSH](docs/ssh.md) | Work on a host with nothing installed on it: `/ssh`, `narsil --ssh`, hosts, signing in |
+| [From a phone](docs/phone.md) | Let the narsil app reach this machine over your tailnet: `narsil phone`, and the protocol it speaks |
 | [Packs](docs/packs.md) | Your organisation's own tools, slash commands and context, from a private git repository |
 | [Obsidian](docs/obsidian.md) | Your vault as the first place to look; closing parts of it |
 | [Local models](docs/local-models.md) | Which open models your machine can run an agent on, asked of llmfit |

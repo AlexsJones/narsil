@@ -3720,7 +3720,7 @@ impl App {
         let queued = self.run_state == "running";
         // The images still marked in the text go with it.
         let images = crate::attach::marked(&text);
-        match self.conn.call(Command::Send { session: sid, text: text.clone(), images }).await {
+        match self.conn.call(Command::Send { session: sid, text: text.clone(), images, pictures: Vec::new() }).await {
             Ok(_) => {
                 self.scroll = 0;
                 if queued {

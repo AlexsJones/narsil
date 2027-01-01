@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 
 use crate::VERSION;
-use crate::{attach, client, config, context, daemon, doctor, mcp, memory, pack, proto, remote, runview, secrets, service, setup, store, telemetry, tools, tui, types, update, usage, util, work};
+use crate::{attach, client, config, context, daemon, doctor, mcp, memory, pack, phone, proto, remote, runview, secrets, service, setup, store, telemetry, tools, tui, types, update, usage, util, work};
 use crate::client::Conn;
 use crate::config::{Config, Paths};
 use crate::proto::{Command, Event};
@@ -107,6 +107,11 @@ enum Cmd {
     Ssh {
         #[command(subcommand)]
         cmd: Option<SshCmd>,
+    },
+    /// The narsil app on a phone: let it in over your tailnet, pair one, see who is paired
+    Phone {
+        #[command(subcommand)]
+        cmd: Option<PhoneCmd>,
     },
     /// Packs: your organisation's own tools, slash commands and context, from a git repository
     Pack {
@@ -354,6 +359,28 @@ enum PackCmd {
     Enable { name: String },
     /// Stop using a pack, keeping it
     Disable { name: String },
+}
+
+#[derive(Subcommand)]
+enum PhoneCmd {
+    /// Whether phones can connect, and which are paired
+    Status,
+    /// Let paired phones connect, and have tailscale put narsil on your tailnet
+    On {
+        /// Do not touch tailscale: print the command that would be run
+        #[arg(long)]
+        no_serve: bool,
+    },
+    /// Let none connect. Those that are paired stay so
+    Off,
+    /// Show a QR code for the app to pair with. It works once, for five minutes
+    Pair {
+        /// This machine's address, in place of its name on the tailnet
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Forget a phone, by its name or id: it is cut off at once and cannot come back
+    Forget { phone: String },
 }
 
 #[derive(Subcommand)]
@@ -646,6 +673,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Memory { cmd }) => cmd_memory(&paths, cmd),
         Some(Cmd::Mcp { cmd }) => cmd_mcp(&paths, cmd.unwrap_or(McpCmd::List)).await,
         Some(Cmd::Ssh { cmd }) => cmd_ssh(&paths, cmd.unwrap_or(SshCmd::List)).await,
+        Some(Cmd::Phone { cmd }) => cmd_phone(&paths, cmd.unwrap_or(PhoneCmd::Status)).await,
         Some(Cmd::Pack { cmd }) => match cmd.unwrap_or(PackCmd::List) {
             PackCmd::List => pack::list(&paths),
             PackCmd::Add { source, rev, yes } => pack::add(&paths, &source, rev.as_deref(), &pack::Terminal { yes }).await,
@@ -700,6 +728,73 @@ async fn ssh_place(conn: &Conn, given: &str) -> Result<String> {
         .call(Command::SshOpen { host: host.to_string(), dir: dir.to_string(), auth_sock: std::env::var("SSH_AUTH_SOCK").unwrap_or_default() })
         .await?;
     found["place"].as_str().map(str::to_string).ok_or_else(|| anyhow!("the daemon did not say where on {host} that is"))
+}
+
+async fn cmd_phone(paths: &Paths, cmd: PhoneCmd) -> Result<()> {
+    let conn = Conn::connect_or_start(paths).await?;
+    let by_hand = |port: u16, on: bool| format!("tailscale {}", phone::serve_args(port, on).join(" "));
+    match cmd {
+        PhoneCmd::Status => {
+            let now = conn.call(Command::PhoneStatus).await?;
+            let trouble = now["trouble"].as_str().unwrap_or_default();
+            match (now["on"].as_bool(), trouble) {
+                (Some(true), "") => println!("on, at 127.0.0.1:{}", now["port"]),
+                (Some(true), why) => println!("on, but {why}"),
+                _ => println!("off; `narsil phone on` lets paired phones connect"),
+            }
+            let phones = now["phones"].as_array().cloned().unwrap_or_default();
+            if phones.is_empty() {
+                println!("no phones are paired; `narsil phone pair` pairs one");
+            }
+            for p in &phones {
+                let seen = if p["connected"] == true { "connected".to_string() } else { format!("seen {} ago", util::fmt_age(p["last_seen"].as_i64().unwrap_or(0))) };
+                println!("  {}  {}  {seen}", p["id"].as_str().unwrap_or_default(), p["name"].as_str().unwrap_or_default());
+            }
+        }
+        PhoneCmd::On { no_serve } => {
+            let now = conn.call(Command::PhoneTurn { on: true }).await?;
+            if let Some(why) = now["trouble"].as_str().filter(|t| !t.is_empty()) {
+                bail!("{why}. Another port can be given in config.toml, under [phone]");
+            }
+            let port = now["port"].as_u64().unwrap_or_default() as u16;
+            println!("narsil is listening at 127.0.0.1:{port}, for paired phones only");
+            if no_serve {
+                println!("to put it on your tailnet: {}", by_hand(port, true));
+                return Ok(());
+            }
+            println!("putting it on your tailnet: {}", by_hand(port, true));
+            if let Err(e) = phone::on_tailnet(port, true).await {
+                bail!("{e:#}\nnarsil is ready, and tailscale is not. Once it is, run: {}", by_hand(port, true));
+            }
+            println!("done; `narsil phone pair` pairs a phone");
+        }
+        PhoneCmd::Off => {
+            let now = conn.call(Command::PhoneTurn { on: false }).await?;
+            let port = now["port"].as_u64().unwrap_or_default() as u16;
+            println!("off: no phone can connect");
+            if phone::on_tailnet(port, false).await.is_err() {
+                println!("if tailscale was serving it, this takes that away: {}", by_hand(port, false));
+            }
+        }
+        PhoneCmd::Pair { host } => {
+            // Before a code is made: one that cannot be shown would only replace one that was.
+            let host = match host {
+                Some(h) => h,
+                None => phone::tailnet_name().await.context("finding this machine's name on the tailnet (`--host` gives another)")?,
+            };
+            let got = conn.call(Command::PhonePair).await?;
+            let (code, port) = (got["code"].as_str().unwrap_or_default(), got["port"].as_u64().unwrap_or_default() as u16);
+            let link = phone::link(&host, port, code);
+            println!("{}", phone::qr(&link)?);
+            println!("Scan this in the narsil app. It works once, for five minutes, and lets that phone");
+            println!("have the agent do anything it can do here. Or paste:\n\n  {link}\n");
+        }
+        PhoneCmd::Forget { phone } => {
+            let gone = conn.call(Command::PhoneForget { phone }).await?;
+            println!("forgot {}", gone["name"].as_str().unwrap_or_default());
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_ssh(paths: &Paths, cmd: SshCmd) -> Result<()> {
@@ -808,7 +903,7 @@ async fn cmd_run(paths: &Paths, a: RunArgs) -> Result<()> {
         conn.call(Command::Resume { session: sid.clone() }).await?;
     } else {
         let images = attach::marked(&prompt);
-        conn.call(Command::Send { session: sid.clone(), text: prompt, images }).await?;
+        conn.call(Command::Send { session: sid.clone(), text: prompt, images, pictures: Vec::new() }).await?;
     }
 
     let mut started = false;

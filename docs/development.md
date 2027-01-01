@@ -55,7 +55,7 @@ and see the scenario fail: a test that cannot fail is not checking anything.
 Source layout: `engine.rs` (the loop), `store.rs` (the database), `memory.rs` (the memory notes),
 `work.rs` (the work graph),
 `obsidian.rs` (vaults, notes and links), `telemetry.rs` (logs, recorded spans, traces),
-`context.rs` (prompt assembly), `goals.rs` (the supervisor), `daemon.rs` and `client.rs` (the socket), `provider/` (backends),
+`context.rs` (prompt assembly), `goals.rs` (the supervisor), `daemon.rs` and `client.rs` (the socket), `phone.rs` (the same for a phone, over the tailnet), `provider/` (backends),
 `tools/` (what the model can call), `tui/` (the interface), `setup.rs`, `service.rs`, `voice.rs`.
 `tests/` holds the scenarios and the live tests.
 
