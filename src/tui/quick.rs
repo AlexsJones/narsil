@@ -88,7 +88,7 @@ pub const SECTIONS: &[Section] = &[
     section("Session", &["/new", "/clear", "/clearsession", "/sessions", "/resume", "/title", "/cd", "/ssh", "/compact", "/quit"]),
     section("Model", &["/model", "/provider", "/auto", "/ask", "/voice"]),
     section("Memory", &["/memory", "/remember", "/forget", "/vault"]),
-    section("View", &["/panel", "/files", "/theme"]),
+    section("View", &["/panel", "/files", "/theme", "/phone"]),
     section("Inspect", &["/trace", "/stats", "/usage", "/logs", "/kubenodes", "/kubeconfig"]),
     section("System", &["/doctor", "/config", "/reload", "/keys", "/mcp", "/packs", "/daemonrestart", "/help"]),
 ];
@@ -939,7 +939,7 @@ mod tests {
         let now = Instant::now();
         assert!(bar.jump(width, '5', now));
         assert_eq!((bar.section(), name(&bar)), ("View", "/panel"));
-        assert_eq!(shown(&bar, width), " /panel  /files  /theme▾ ", "a command with choices of its own is marked");
+        assert_eq!(shown(&bar, width), " /panel  /files  /theme▾  /phone ", "a command with choices of its own is marked");
         assert!(bar.jump(width, '2', now));
         assert_eq!(name(&bar), "/clear");
         assert!(!bar.jump(width, '9', now) && !bar.jump(width, '0', now), "no such section: the digit was not for the bar");

@@ -399,7 +399,7 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/new` `/clear` `/clearsession` `/sessions` `/resume <id>` `/continue` `/compact` `/goal [objective]`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/ssh [host [dir] | off]` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
-`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/packs` `/doctor`
+`/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/packs` `/phone [on | off | pair | forget <phone>]` `/doctor`
 `/kubenodes`
 `/kubeconfig [context]` `/auto` `/ask`
 `/reload` `/daemonrestart` `/title <text>` `/help`.
