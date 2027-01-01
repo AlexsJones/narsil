@@ -203,6 +203,9 @@ struct SetupArgs {
     /// Obsidian vault to integrate with (a folder path), or `none` to turn it off
     #[arg(long)]
     obsidian: Option<String>,
+    /// Leave a running daemon on its old settings (`narsil restart` puts it on the new ones)
+    #[arg(long)]
+    no_restart: bool,
 }
 
 #[derive(Args)]
@@ -623,6 +626,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     yes: a.yes,
                     no_test: a.no_test,
                     obsidian: a.obsidian,
+                    no_restart: a.no_restart,
                 },
             )
             .await

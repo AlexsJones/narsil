@@ -28,6 +28,7 @@ pub(super) const ANSWERED: &[&str] = &[
     "/goal", "/memory", "/mem", "/remember", "/forget", "/mcp", "/agents", "/doctor", "/continue", "/c", "/compact", "/pause", "/auto", "/ask",
     "/title", "/reload", "/new", "/clearsession", "/clear", "/cd", "/quit", "/exit", "/q", "/theme", "/logs", "/config", "/keys", "/budget",
     "/cleargoal", "/back", "/daemonrestart", "/panel", "/files", "/ssh", "/vault", "/kubeconfig", "/kubenodes", "/k8snodes", "/voice",
+    "/setup", "/wizard",
 ];
 
 /// The commands of the TUI that the window does not have yet. The list is here
@@ -2014,6 +2015,8 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
             let version = desk.restart(app).await?;
             Ok(json!({ "flash": format!("the daemon was restarted: it is narsil {version}"), "sessions": true }))
         }
+        // The page of the first opening, with what was answered then as what it offers.
+        "/setup" | "/wizard" => Ok(json!({ "setup": super::welcome::questions(desk, true).await? })),
         // The panel is the window's own to show or hide: it is only told to.
         "/panel" => Ok(json!({ "panel": "toggle" })),
         "/quit" | "/exit" | "/q" => {

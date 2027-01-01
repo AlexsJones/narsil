@@ -69,12 +69,18 @@ fn in_env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-/// What there is to ask, and what is known already. Null when narsil is set up.
-pub(super) async fn questions(desk: &Desk) -> Result<Value> {
+/// What there is to ask, and what is known already. Null when narsil is set up, unless it
+/// is asked `again` (/setup): then what was answered before is what is offered.
+pub(super) async fn questions(desk: &Desk, again: bool) -> Result<Value> {
     let cfg = Config::load(&desk.paths)?;
-    if cfg.is_configured() {
+    let again = again && cfg.is_configured();
+    if cfg.is_configured() && !again {
         return Ok(Value::Null);
     }
+    let kept = Credentials::load(&desk.paths);
+    // The backend in use, if it is one the page can show, and the model of it.
+    let (provider, model) = crate::config::split_model_ref(&cfg.model.default);
+    let provider = if again && PRESETS.iter().any(|p| p.key == provider && p.key != "mock") { provider } else { "" };
     let current = cfg.obsidian.vault.trim().to_string();
     // A vault on a drive that does not answer is waited for off the thread that draws.
     let vaults = tauri::async_runtime::spawn_blocking(move || {
@@ -97,8 +103,14 @@ pub(super) async fn questions(desk: &Desk) -> Result<Value> {
                 "needs_key": p.needs_key(),
                 "env": p.env,
                 "in_env": in_env(p.env).is_some(),
+                // A key saved for it before: it need not be typed again. Never the key itself.
+                "kept": kept.keys.get(p.key).is_some_and(|k| !k.is_empty()),
             })
         }).collect::<Vec<_>>(),
+        "again": again,
+        "provider": provider,
+        "base_url": cfg.providers.get(provider).map(|p| p.base_url.as_str()).unwrap_or(""),
+        "model": if provider.is_empty() { "" } else { model },
         "mode": cfg.permissions.mode,
         "sudo": cfg.privilege.sudo,
         "vaults": vaults,
@@ -134,13 +146,15 @@ fn address(typed: &str, local: bool) -> Result<String> {
 }
 
 /// The backend as answered: its entry for config.toml, and the key to use with it.
-fn backend(cfg: &Config, a: &Answers) -> Result<(&'static Preset, ProviderConfig, String)> {
+fn backend(paths: &Paths, cfg: &Config, a: &Answers) -> Result<(&'static Preset, ProviderConfig, String)> {
     let preset = setup::preset(&a.provider)?;
-    backend_given(cfg, a, preset, in_env(preset.env))
+    let kept = Credentials::load(paths).keys.get(preset.key).cloned().filter(|k| !k.is_empty());
+    backend_given(cfg, a, preset, in_env(preset.env), kept)
 }
 
-/// The same, with the key that was `found` in the environment.
-fn backend_given(cfg: &Config, a: &Answers, preset: &'static Preset, found: Option<String>) -> Result<(&'static Preset, ProviderConfig, String)> {
+/// The same, with the key that was `found` in the environment and the one `kept` in
+/// credentials.toml from a setup before.
+fn backend_given(cfg: &Config, a: &Answers, preset: &'static Preset, found: Option<String>, kept: Option<String>) -> Result<(&'static Preset, ProviderConfig, String)> {
     let mut p = cfg.providers.get(preset.key).cloned().unwrap_or_default();
     p.kind = preset.kind.into();
     p.base_url = if matches!(preset.key, "local" | "custom") { address(&a.base_url, preset.key == "local")? } else { preset.base_url.into() };
@@ -148,7 +162,8 @@ fn backend_given(cfg: &Config, a: &Answers, preset: &'static Preset, found: Opti
     // The environment comes before credentials.toml when a key is looked up. One typed in
     // place of the one there would never be used while the variable is still named.
     p.api_key_env = if !typed.is_empty() && found.is_some() { String::new() } else { preset.env.into() };
-    let key = if typed.is_empty() { found.unwrap_or_default() } else { typed.to_string() };
+    // None typed: the one narsil would use as things are, the environment's before the one kept.
+    let key = if typed.is_empty() { found.or(kept).unwrap_or_default() } else { typed.to_string() };
     if key.is_empty() && preset.needs_key() {
         bail!("{} needs an API key", shown(preset).0);
     }
@@ -158,8 +173,8 @@ fn backend_given(cfg: &Config, a: &Answers, preset: &'static Preset, found: Opti
     Ok((preset, p, key))
 }
 
-fn client(cfg: &Config, a: &Answers) -> Result<(&'static Preset, ProviderConfig, Provider)> {
-    let (preset, p, key) = backend(cfg, a)?;
+fn client(paths: &Paths, cfg: &Config, a: &Answers) -> Result<(&'static Preset, ProviderConfig, Provider)> {
+    let (preset, p, key) = backend(paths, cfg, a)?;
     let client = provider::build_with(preset.key, &p, key)?;
     Ok((preset, p, client))
 }
@@ -168,7 +183,7 @@ fn client(cfg: &Config, a: &Answers) -> Result<(&'static Preset, ProviderConfig,
 /// that whatever else is in config.toml by now (servers, packs, settings) stays.
 fn keep(paths: &Paths, a: &Answers) -> Result<String> {
     let mut cfg = Config::load(paths)?;
-    let (preset, mut p, key) = backend(&cfg, a)?;
+    let (preset, mut p, key) = backend(paths, &cfg, a)?;
     let model = a.model.trim();
     if model.is_empty() {
         bail!("no model is chosen");
@@ -195,7 +210,7 @@ fn keep(paths: &Paths, a: &Answers) -> Result<String> {
 /// What there is to ask, asked again: null once `narsil setup` has been run in a terminal.
 #[tauri::command]
 pub(super) async fn setup_questions(desk: State<'_, Desk>) -> Result<Value, String> {
-    questions(&desk).await.map_err(said)
+    questions(&desk, false).await.map_err(said)
 }
 
 /// The model servers answering on this machine.
@@ -220,7 +235,7 @@ pub(super) async fn setup_local() -> Result<Value, String> {
 #[tauri::command]
 pub(super) async fn setup_models(desk: State<'_, Desk>, answers: Answers) -> Result<Value, String> {
     let reach = async {
-        let (preset, p, client) = client(&Config::load(&desk.paths)?, &answers)?;
+        let (preset, p, client) = client(&desk.paths, &Config::load(&desk.paths)?, &answers)?;
         let models = setup::models_of(&client).await?;
         let suggested = match models.as_slice() {
             [only] => only.as_str(),
@@ -237,7 +252,7 @@ pub(super) async fn setup_models(desk: State<'_, Desk>, answers: Answers) -> Res
 #[tauri::command]
 pub(super) async fn setup_try(desk: State<'_, Desk>, answers: Answers) -> Result<Value, String> {
     let ask = async {
-        let (_, _, client) = client(&Config::load(&desk.paths)?, &answers)?;
+        let (_, _, client) = client(&desk.paths, &Config::load(&desk.paths)?, &answers)?;
         setup::try_out(&client, answers.model.trim()).await
     };
     ask.await.map(|said| json!(said)).map_err(said)
@@ -322,7 +337,7 @@ mod tests {
     fn a_key_that_is_typed_is_used_over_one_in_the_environment() {
         let groq = setup::preset("groq").unwrap();
         let cfg = Config::default();
-        let with = |key: &str, found: Option<&str>| backend_given(&cfg, &Answers { provider: "groq".into(), key: key.into(), ..Default::default() }, groq, found.map(String::from));
+        let with = |key: &str, found: Option<&str>| backend_given(&cfg, &Answers { provider: "groq".into(), key: key.into(), ..Default::default() }, groq, found.map(String::from), None);
         let (_, p, key) = with("", Some("from-env")).unwrap();
         assert_eq!((p.api_key_env.as_str(), key.as_str()), ("GROQ_API_KEY", "from-env"));
         // The variable is looked at before credentials.toml, so it is no longer named.
@@ -331,6 +346,20 @@ mod tests {
         let (_, p, key) = with("typed", None).unwrap();
         assert_eq!((p.api_key_env.as_str(), key.as_str()), ("GROQ_API_KEY", "typed"));
         assert!(with("", None).is_err());
+    }
+
+    #[test]
+    fn a_key_kept_from_before_need_not_be_typed_again() {
+        let groq = setup::preset("groq").unwrap();
+        let cfg = Config::default();
+        let with = |key: &str, found: Option<&str>| {
+            backend_given(&cfg, &Answers { provider: "groq".into(), key: key.into(), ..Default::default() }, groq, found.map(String::from), Some("kept".into()))
+        };
+        let (_, p, key) = with("", None).unwrap();
+        assert_eq!((p.api_key_env.as_str(), key.as_str()), ("GROQ_API_KEY", "kept"));
+        // As narsil looks a key up: the environment's first, and one typed now over both.
+        assert_eq!(with("", Some("from-env")).unwrap().2, "from-env");
+        assert_eq!(with("typed", None).unwrap().2, "typed");
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub struct SetupOpts {
     pub no_test: bool,
     /// A vault folder, or `none`.
     pub obsidian: Option<String>,
+    /// Leave a running daemon as it is: whoever asked for the setup restarts it.
+    pub no_restart: bool,
 }
 
 pub struct Preset {
@@ -305,6 +307,9 @@ pub async fn run(paths: &Paths, opts: SetupOpts) -> Result<()> {
     println!("  narsil service install     restart after crashes, start at login");
     if cfg.voice.transcribe_command.is_empty() {
         println!("  voice input: set [voice] transcribe_command in config.toml (e.g. whisper.cpp), then F2 in the TUI");
+    }
+    if opts.no_restart {
+        return Ok(());
     }
     apply_to_daemon(paths, interactive).await
 }

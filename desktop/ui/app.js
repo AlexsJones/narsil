@@ -1235,6 +1235,8 @@ function took(r, cmd, quiet) {
   if (r.talk) patch(r.talk);
   if (r.theme) keepTheme(r.theme);
   if (r.panel) togglePanel();
+  // /setup: the page of the first opening, over everything.
+  if (r.setup) welcome(r.setup);
   if (r.close) shut();
   if (r.sheet) show(r.sheet, cmd);
   if (r.offered) offer(r.offered);

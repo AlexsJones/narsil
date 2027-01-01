@@ -90,7 +90,7 @@ pub const SECTIONS: &[Section] = &[
     section("Memory", &["/memory", "/remember", "/forget", "/vault"]),
     section("View", &["/panel", "/files", "/theme"]),
     section("Inspect", &["/trace", "/stats", "/usage", "/logs", "/kubenodes", "/kubeconfig"]),
-    section("System", &["/doctor", "/config", "/reload", "/keys", "/mcp", "/packs", "/daemonrestart", "/help"]),
+    section("System", &["/doctor", "/config", "/reload", "/keys", "/mcp", "/packs", "/daemonrestart", "/setup", "/help"]),
 ];
 
 #[cfg(not(test))]
