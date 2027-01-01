@@ -1572,6 +1572,16 @@ function block(b) {
       button.onclick = () => run(a.run);
       box.appendChild(button);
     }
+  } else if (b.type === "command") {
+    // A command to run somewhere else: whole, in sight, and copied at a click anywhere on it.
+    const line = el("div", "torun");
+    const words = el("code", "", b.command);
+    const copy = copier("Copy", b.command);
+    copy.classList.add("yes");
+    line.append(el("span", "prompt", "$"), words, copy);
+    line.title = "Click to copy";
+    line.onclick = (e) => e.target !== copy && copy.click();
+    box.appendChild(line);
   } else if (b.type === "working") {
     box.append(el("i", "dot"), el("p", "", b.text));
   } else if (b.type === "trace") {

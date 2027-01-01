@@ -107,6 +107,10 @@ enum Overlay {
 /// the terminal's colours, since a camera may not read one that is inside out.
 const QR_ROW: char = '\u{e000}';
 
+/// Before a line of a text window that is a command for the reader to run: it stands on its
+/// own line, drawn to be seen, and a key copies it whole. Never left inside a sentence.
+const COMMAND_ROW: char = '\u{e001}';
+
 /// What can be given to a goal with no finish line: what is shown, and the action that gives it.
 const BUDGETS: [(&str, &str); 7] = [
     ("30 minutes", "limit 30m"),
@@ -1783,6 +1787,11 @@ impl App {
         }
         if !answer.said.is_empty() {
             lines.extend(wrap(&answer.said, 76));
+            lines.push(String::new());
+        }
+        for (what, command) in &answer.commands {
+            lines.push(format!("~ {what}:"));
+            lines.push(format!("{COMMAND_ROW}{command}"));
             lines.push(String::new());
         }
         if let Some(link) = &answer.link {
@@ -5468,6 +5477,22 @@ impl App {
                 return;
             }
         }
+        // A command a window shows to be run is copied whole by its key: c, or its number among several.
+        if let Overlay::Text { lines, .. } = &self.overlay {
+            let commands: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix(COMMAND_ROW)).collect();
+            let which = match code {
+                KeyCode::Char('c') if !ctrl && commands.len() == 1 => Some(0),
+                KeyCode::Char(n @ '1'..='9') if !ctrl && commands.len() > 1 => Some(n as usize - '1' as usize),
+                _ => None,
+            };
+            if let Some(command) = which.and_then(|i| commands.get(i)).map(|c| c.to_string()) {
+                match clipboard::write_clipboard(&command) {
+                    Ok(()) => self.flash(format!("copied: {command}")),
+                    Err(e) => self.flash(format!("copy failed: {e}")),
+                }
+                return;
+            }
+        }
         let page = self.view_h.saturating_sub(4).max(1);
         let mut open: Option<String> = None;
         let mut goal_action: Option<(String, &'static str)> = None;
@@ -7315,6 +7340,8 @@ impl App {
             Overlay::Text { title, .. } if self.file_view.is_some_and(|v| v.anchor.is_some()) => {
                 (title.clone(), Vec::new(), None, "↑↓/jk · gg/G · ctrl+d/u · enter go to it · esc close")
             }
+            Overlay::Text { title, lines, .. } if lines.iter().filter(|l| l.starts_with(COMMAND_ROW)).count() > 1 => (title.clone(), Vec::new(), None, "1, 2 copy a command · ↑↓/jk · esc close"),
+            Overlay::Text { title, lines, .. } if lines.iter().any(|l| l.starts_with(COMMAND_ROW)) => (title.clone(), Vec::new(), None, "c copies the command · ↑↓/jk · esc close"),
             Overlay::Text { title, .. } => (title.clone(), Vec::new(), None, "↑↓/jk · gg/G · ctrl+d/u · esc close"),
         };
         let lines: &[String] = match &self.overlay {
@@ -7394,6 +7421,17 @@ impl App {
                         _ => Style::new(),
                     };
                     Line::styled(format!(" {text}"), style)
+                } else if l.starts_with(COMMAND_ROW) {
+                    // The key that copies it, then the command, whole where there is room for it.
+                    let several = lines.iter().filter(|l| l.starts_with(COMMAND_ROW)).count() > 1;
+                    let key = if several { (lines[..i].iter().filter(|l| l.starts_with(COMMAND_ROW)).count() + 1).to_string() } else { "c".to_string() };
+                    let loud = Style::new().fg(Color::Black).bg(Color::LightYellow).add_modifier(Modifier::BOLD);
+                    Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled(format!(" {key} copy "), loud),
+                        Span::raw(" "),
+                        Span::styled(text.trim_start_matches(COMMAND_ROW).to_string(), Style::new().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
+                    ])
                 } else if let Some(row) = text.strip_prefix(QR_ROW) {
                     Line::from(vec![Span::raw(" "), Span::styled(row.to_string(), Style::new().fg(Color::Rgb(0, 0, 0)).bg(Color::Rgb(255, 255, 255)))])
                 } else if let Some(heading) = text.strip_prefix("# ") {

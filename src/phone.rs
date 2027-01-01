@@ -628,6 +628,32 @@ pub struct Answer {
     pub said: String,
     pub status: Value,
     pub link: Option<String>,
+    /// Commands left for whoever is at the machine to run, each with what it is for. They are
+    /// shown apart from the words, whole, and to be copied at a touch: never inside a sentence.
+    pub commands: Vec<(String, String)>,
+}
+
+/// The commands tailscale names when it refuses: it puts each in quotes, as in
+/// `Use 'sudo tailscale serve ...'`. Failing any, the one narsil would have run.
+fn to_run(refusal: &str, ours: String) -> Vec<(String, String)> {
+    let mut named: Vec<String> = refusal.split('\'').skip(1).step_by(2).map(str::trim).filter(|q| q.contains("tailscale ")).map(str::to_string).collect();
+    named.dedup();
+    if named.is_empty() {
+        named.push(ours);
+    }
+    named
+        .into_iter()
+        .map(|cmd| {
+            let what = if cmd.contains("--operator") { "Or this once, and tailscale needs no sudo from then on" } else { "Run this in a terminal" };
+            (what.to_string(), cmd)
+        })
+        .collect()
+}
+
+/// What tailscale said, short of the commands in it: those are shown on their own.
+fn refusal_said(refusal: &str) -> String {
+    let first = refusal.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it did not say why");
+    first.trim_end_matches(['.', ':']).to_string()
 }
 
 /// `/phone [on | off | pair | forget <phone>]`, as `narsil phone` does each: alone, how things stand.
@@ -635,7 +661,7 @@ pub async fn asked(conn: &crate::client::Conn, arg: &str) -> Result<Answer> {
     let by_hand = |port: u16, on: bool| format!("tailscale {}", serve_args(port, on).join(" "));
     let port_of = |v: &Value| v["port"].as_u64().unwrap_or_default() as u16;
     let (word, rest) = arg.trim().split_once(' ').map(|(w, r)| (w, r.trim())).unwrap_or((arg.trim(), ""));
-    let (mut said, mut link) = (String::new(), None);
+    let (mut said, mut link, mut commands) = (String::new(), None, Vec::new());
     match (word, rest) {
         ("" | "status", "") => {}
         ("on", "") => {
@@ -646,7 +672,11 @@ pub async fn asked(conn: &crate::client::Conn, arg: &str) -> Result<Answer> {
             let port = port_of(&now);
             said = match on_tailnet(port, true).await {
                 Ok(()) => "Paired phones can connect now, over your tailnet.".into(),
-                Err(e) => format!("narsil is listening, and tailscale did not put it on your tailnet: {e:#}. Once tailscale is ready, run: {}", by_hand(port, true)),
+                Err(e) => {
+                    let refusal = format!("{e:#}");
+                    commands = to_run(&refusal, by_hand(port, true));
+                    format!("One step is left. narsil is listening, but tailscale did not put it on your tailnet ({}).", refusal_said(&refusal))
+                }
             };
         }
         ("off", "") => {
@@ -654,7 +684,10 @@ pub async fn asked(conn: &crate::client::Conn, arg: &str) -> Result<Answer> {
             let port = port_of(&now);
             said = match on_tailnet(port, false).await {
                 Ok(()) => "Off: no phone can connect. Those that are paired stay so.".into(),
-                Err(_) => format!("Off: no phone can connect. If tailscale was serving it, this takes that away: {}", by_hand(port, false)),
+                Err(e) => {
+                    commands = to_run(&format!("{e:#}"), by_hand(port, false));
+                    "Off: no phone can connect. If tailscale was serving it, it still is, to nobody.".into()
+                }
             };
         }
         ("pair", "") => {
@@ -673,13 +706,13 @@ pub async fn asked(conn: &crate::client::Conn, arg: &str) -> Result<Answer> {
         }
         _ => bail!("/phone shows how things stand; /phone on, /phone off, /phone pair and /phone forget <phone> change them"),
     }
-    Ok(Answer { said, status: conn.call(Command::PhoneStatus).await?, link })
+    Ok(Answer { said, status: conn.call(Command::PhoneStatus).await?, link, commands })
 }
 
 /// How things stand, in a line: whether phones can connect.
 pub fn standing(status: &Value) -> String {
     match (status["on"].as_bool(), status["trouble"].as_str().unwrap_or_default()) {
-        (Some(true), "") => format!("On: paired phones can connect (127.0.0.1:{}, over your tailnet)", status["port"]),
+        (Some(true), "") => format!("On: narsil is listening for paired phones, at 127.0.0.1:{}", status["port"]),
         (Some(true), why) => format!("On, but {why}"),
         _ => "Off: no phone can connect".into(),
     }
@@ -721,9 +754,24 @@ mod tests {
     }
 
     #[test]
+    fn the_commands_tailscale_names_are_taken_out_of_what_it_said() {
+        let refusal = "Access denied: serve config denied\n\nUse 'sudo tailscale serve --bg --https=4517 http://127.0.0.1:4517'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.";
+        let found = to_run(refusal, "tailscale serve --bg --https=4517 http://127.0.0.1:4517".into());
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], ("Run this in a terminal".to_string(), "sudo tailscale serve --bg --https=4517 http://127.0.0.1:4517".to_string()));
+        assert_eq!(found[1].1, "sudo tailscale set --operator=$USER");
+        assert!(found[1].0.contains("no sudo"));
+        assert_eq!(refusal_said(refusal), "Access denied: serve config denied");
+        // It named none: the one narsil would have run.
+        let ours = to_run("tailscale is not installed here", "tailscale serve --https=4517 off".into());
+        assert_eq!(ours, vec![("Run this in a terminal".to_string(), "tailscale serve --https=4517 off".to_string())]);
+        assert_eq!(refusal_said("\n"), "it did not say why");
+    }
+
+    #[test]
     fn how_things_stand_is_said_in_a_line_and_a_row_a_phone() {
         assert_eq!(standing(&json!({ "on": false, "port": 4517, "trouble": "" })), "Off: no phone can connect");
-        assert!(standing(&json!({ "on": true, "port": 4517, "trouble": "" })).starts_with("On: paired phones can connect (127.0.0.1:4517"));
+        assert_eq!(standing(&json!({ "on": true, "port": 4517, "trouble": "" })), "On: narsil is listening for paired phones, at 127.0.0.1:4517");
         assert_eq!(standing(&json!({ "on": true, "port": 4517, "trouble": "the port is taken" })), "On, but the port is taken");
         let phones = paired(&json!({ "phones": [{ "id": "p1", "name": "Alex's phone", "last_seen": now(), "connected": true }] }));
         assert_eq!(phones, vec![("p1".to_string(), "Alex's phone".to_string(), "connected".to_string())]);
