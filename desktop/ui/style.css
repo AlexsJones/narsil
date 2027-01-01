@@ -189,6 +189,13 @@ button { font: inherit; color: inherit; cursor: default; }
 #daemon.stale .light { background: var(--busy); --lit: var(--busy); }
 #daemon.stale .light::after { animation: lit 1.8s ease-in-out infinite; }
 #daemon.down .light { background: var(--bad); --lit: var(--bad); }
+/* A phone is connected: beside the daemon's light, and on the session it is in. */
+#phone { display: inline-flex; align-items: center; gap: 5px; min-width: 0; padding: 3px 8px; border: 0; border-radius: 6px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-size: 11px; outline: 0; }
+#phone[hidden] { display: none; }
+#phone:hover, #phone:focus-visible { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+#phone svg { flex: none; }
+#phone-word { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 110px; }
+.phone-here { display: inline-flex; flex: none; align-items: center; margin-left: 6px; color: var(--accent); vertical-align: -1px; }
 #daemon.down .light::after { opacity: 0.9; }
 #daemon.busy .light { background: var(--accent); --lit: var(--accent); }
 #daemon.busy .light::after { animation: lit 0.7s ease-in-out infinite; }

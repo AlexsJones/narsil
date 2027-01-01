@@ -59,6 +59,18 @@ on before a phone is paired: `/phone pair` says so, and does not turn it on by i
 
 The app is connected while it is open. It does not notify you of anything when it is not.
 
+### Seeing that a phone is there
+
+While a phone is connected, narsil says so where you are working, within a few seconds of it coming,
+going or moving:
+
+- **In the window**, its name is beside the daemon's light at the foot of the sidebar (click it for
+  `/phone`), and a small phone marks the session it is in, in the sidebar and among the tabs.
+- **In the TUI**, the status line says `▯ <name>`, or `▯ <name> is here` when it is in the session on
+  screen, and the tab of that session carries the `▯`.
+
+The session a phone is in is the one it last opened or spoke in.
+
 ## What keeps others out
 
 - narsil listens on `127.0.0.1` only. `tailscale serve` puts that on your tailnet, encrypted.

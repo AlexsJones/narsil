@@ -124,6 +124,8 @@ struct Inner {
     code: Option<(String, Instant)>,
     /// What each open connection is ended by, under its phone.
     open: HashMap<u64, (String, CancellationToken)>,
+    /// The session each open connection last opened or spoke in, as the phone named it.
+    at: HashMap<u64, String>,
     next: u64,
 }
 
@@ -233,7 +235,49 @@ impl Gateway {
     }
 
     fn closed(&self, n: u64) {
-        self.inner().open.remove(&n);
+        let mut inner = self.inner();
+        inner.open.remove(&n);
+        inner.at.remove(&n);
+    }
+
+    /// Note what a connection asked, where that says which session its phone is in: the one
+    /// it opened last, or spoke in.
+    fn asked(&self, n: u64, line: &str) {
+        let Ok(asked) = serde_json::from_str::<crate::proto::Request>(line) else { return };
+        let session = match asked.cmd {
+            Command::Attach { id } => id,
+            Command::Send { session, .. } => session,
+            _ => return,
+        };
+        self.inner().at.insert(n, session);
+    }
+
+    /// The phones connected now, for whoever is at this machine to be shown: each one's name
+    /// and the session it is in (empty where it has opened none), a phone once however many
+    /// connections it has.
+    pub fn here(&self, paths: &Paths) -> Vec<(String, String)> {
+        let open: Vec<(u64, String)> = {
+            let inner = self.inner();
+            let mut open: Vec<(u64, String)> = inner.open.iter().map(|(n, (phone, _))| (*n, phone.clone())).collect();
+            // The latest connection of a phone is where it is.
+            open.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            open
+        };
+        if open.is_empty() {
+            return Vec::new();
+        }
+        let known = phones(paths).unwrap_or_default();
+        let mut here: Vec<(String, String, String)> = Vec::new();
+        for (n, id) in open {
+            let at = self.inner().at.get(&n).cloned().unwrap_or_default();
+            match here.iter_mut().find(|(seen, ..)| *seen == id) {
+                Some(row) if row.2.is_empty() => row.2 = at,
+                Some(_) => {}
+                None => here.push((id.clone(), known.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| "a phone".into()), at)),
+            }
+        }
+        here.sort_by(|a, b| a.1.cmp(&b.1));
+        here.into_iter().map(|(_, name, at)| (name, at)).collect()
     }
 }
 
@@ -383,7 +427,7 @@ async fn serve(engine: &Arc<Engine>, stream: TcpStream, end: CancellationToken, 
     };
     let n = engine.phone.opened(&engine.paths, &phone.id, &end)?;
     tracing::info!(phone = phone.id, "phone: connected");
-    let r = talk(engine, ws, yes, &end, shutdown, started).await;
+    let r = talk(engine, ws, yes, n, &end, shutdown, started).await;
     engine.phone.closed(n);
     tracing::info!(phone = phone.id, "phone: disconnected");
     r
@@ -393,6 +437,7 @@ async fn talk(
     engine: &Arc<Engine>,
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     yes: Value,
+    n: u64,
     end: &CancellationToken,
     shutdown: CancellationToken,
     started: Instant,
@@ -432,12 +477,16 @@ async fn talk(
         })
     };
 
+    let noting = engine.clone();
     let lines = read
         .take_while(|frame| std::future::ready(frame.is_ok()))
         .filter_map(move |frame| {
             *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             std::future::ready(match frame {
-                Ok(Frame::Text(text)) => Some(text.to_string()),
+                Ok(Frame::Text(text)) => {
+                    noting.phone.asked(n, &text);
+                    Some(text.to_string())
+                }
                 _ => None,
             })
         })

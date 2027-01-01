@@ -16,6 +16,9 @@ pub const VAULT_MARK: &str = "◈";
 /// The colour and the mark of a session at work on another machine, over SSH.
 pub const REMOTE: Color = Color::Indexed(214);
 pub const REMOTE_MARK: &str = crate::remote::MARK;
+/// A phone that is connected, in the status line and on the tab of the session it is in.
+pub const PHONE: Color = Color::Indexed(44);
+pub const PHONE_MARK: &str = "▯";
 /// The colour of a shell command the user runs themselves, with `!`.
 pub const SHELL: Color = Color::Green;
 /// What marches across the tab of the input while a `!` command is being typed.
