@@ -506,6 +506,8 @@ struct App {
     want_keys: bool,
     /// Set by /daemonrestart: the window restarts the daemon and reconnects every tab.
     want_restart: bool,
+    /// Set by /setup: the window gives the terminal to `narsil setup`, then takes it back.
+    want_setup: bool,
     /// The number of this tab's connection to the daemon.
     conn_id: u64,
     /// The file open in a window, if one is.
@@ -737,6 +739,54 @@ impl Tabs {
         self.dirty = true;
     }
 
+    /// /setup: hand the terminal to `narsil setup`, which asks what it asked the first time with
+    /// the answers of then as what it offers, and take the terminal back when it is done. What
+    /// was answered is put in force here: the daemon is restarted and every tab reconnected.
+    async fn setup_again(&mut self, terminal: &mut ratatui::DefaultTerminal) {
+        let mouse = self.cfg.tui.mouse;
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        ratatui::restore();
+        // Ctrl-C leaves the setup, and is sent to this window with it: it is the setup's alone.
+        #[cfg(unix)]
+        let _held = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+        let program = crate::service::program();
+        let ran = tokio::task::spawn_blocking(move || {
+            let ran = std::process::Command::new(&program).args(["setup", "--no-restart"]).status();
+            // What it said is gone from sight once the window is drawn again: wait to be told.
+            println!("\nPress Enter to go back to narsil.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+            ran
+        })
+        .await;
+        *terminal = ratatui::init();
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        if mouse {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        }
+        let _ = terminal.clear();
+        self.dirty = true;
+        match ran {
+            Ok(Ok(status)) if status.success() => {
+                // The daemon was started in an environment that may lack a key exported since,
+                // so it is started again and not only told to read its settings.
+                self.restart_daemon().await;
+                for (_, app) in &mut self.tabs {
+                    if let Ok(cfg) = Config::load(&app.paths) {
+                        app.cfg = cfg;
+                    }
+                    app.check_vault();
+                    app.quick_models = None;
+                }
+                if let Ok(cfg) = Config::load(&self.app().paths) {
+                    self.cfg = cfg;
+                }
+            }
+            Ok(Ok(_)) => self.app().note("narsil setup was left before its end: whatever it had not yet saved is as it was. /setup asks again."),
+            Ok(Err(e)) => self.app().error(format!("could not run narsil setup: {e}")),
+            Err(e) => self.app().error(format!("{e}")),
+        }
+    }
+
     /// Open a tab on a fresh connection, in `cwd`. Returns its index.
     async fn open(&mut self, cwd: String) -> Result<usize> {
         let (conn, conn_id) = self.link().await?;
@@ -964,6 +1014,12 @@ impl Tabs {
         let mut frames = tokio::time::interval(Duration::from_millis(16));
         frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if std::mem::take(&mut self.app().want_setup) {
+                // The terminal is the setup's while it asks: nothing here reads the keys meanwhile.
+                drop(term_events);
+                self.setup_again(terminal).await;
+                term_events = EventStream::new();
+            }
             if self.dirty || self.app().dirty {
                 let started = Instant::now();
                 terminal.draw(|f| self.draw(f))?;
@@ -1457,6 +1513,7 @@ impl App {
             keys,
             want_keys: false,
             want_restart: false,
+            want_setup: false,
             conn_id: 0,
             file_view: None,
             text_gg: false,
@@ -4115,6 +4172,8 @@ impl App {
                 self.flash("restarting the daemon…");
                 self.want_restart = true;
             }
+            // By the name such a thing often goes by, too.
+            "/setup" | "/wizard" => self.want_setup = true,
             "/back" => self.back().await,
             "/cd" => {
                 if arg.is_empty() {

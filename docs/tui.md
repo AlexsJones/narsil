@@ -402,7 +402,7 @@ takes it, and more tabs walk through the others. After `/cd`, tab completes fold
 `/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/packs` `/doctor`
 `/kubenodes`
 `/kubeconfig [context]` `/auto` `/ask`
-`/reload` `/daemonrestart` `/title <text>` `/help`.
+`/reload` `/daemonrestart` `/setup` `/title <text>` `/help`.
 
 [Packs](packs.md) add commands of their own. They complete like the rest, are listed in `/help`
 under "From packs", and get a section of the super bar named after the pack.
@@ -439,7 +439,7 @@ time:
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
 | 5 | View | `/panel` `/files` `/theme` |
 | 6 | Inspect | `/trace` `/stats` `/usage` `/logs` `/kubenodes` `/kubeconfig` |
-| 7 | System | `/doctor` `/config` `/reload` `/keys` `/mcp` `/packs` `/daemonrestart` `/help` |
+| 7 | System | `/doctor` `/config` `/reload` `/keys` `/mcp` `/packs` `/daemonrestart` `/setup` `/help` |
 
 Once you have run a command, a section `Recent` stands in front of them with the last six run,
 the latest first, and the bar opens on it. It is section 0; the others keep their numbers.
@@ -534,6 +534,12 @@ switches on and off and removes them: see [Packs](packs.md#in-the-tui).
 `/daemonrestart` stops the daemon and starts it again with the narsil program as it is on disk now
 (after an update, say), and gives every open tab a new connection with its session taken up again.
 Work that was in flight is suspended: goals pick up by themselves, a chat with `/continue`.
+
+`/setup` (or `/wizard`) sets narsil up again without leaving it: the terminal is given to
+`narsil setup`, which asks what it asked the first time (backend, key, model, permissions, sudo,
+vault) and offers what was answered then. When it is done, Enter brings the TUI back, the daemon is
+restarted on the new settings and every tab is reconnected. Left halfway with ctrl+c, it changes
+nothing it had not yet saved, and the TUI comes back as it was.
 
 ## Voice
 

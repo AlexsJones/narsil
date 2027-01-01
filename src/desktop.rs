@@ -778,7 +778,7 @@ async fn boot(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, String> {
         "checks": (!cfg!(debug_assertions) || std::env::var_os("NARSIL_UI_LATEST").is_some()) && std::env::var_os("NARSIL_UI_QUIET").is_none(),
         "talk": talk,
         // What to ask, when narsil is not set up; null when it is.
-        "setup": welcome::questions(&desk).await.map_err(said)?,
+        "setup": welcome::questions(&desk, false).await.map_err(said)?,
     });
     witness("boot", &start);
     Ok(start)

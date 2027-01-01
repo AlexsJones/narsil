@@ -15,7 +15,8 @@ All under `~/.config/narsil/` (`narsil config path` prints the exact locations):
 
 `SOUL.md` and `AGENTS.md` are read when a session's context is built, so edits apply to new sessions
 and after the next compaction. `config.toml` applies after `narsil restart` or `/reload`;
-`narsil setup` restarts a running daemon itself, so what it set up is what is in use.
+`narsil setup` restarts a running daemon itself, so what it set up is what is in use, and so does
+`/setup` in the TUI and in the window, which asks the same from inside narsil.
 
 ## Models
 

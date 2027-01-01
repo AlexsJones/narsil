@@ -1,5 +1,6 @@
 // The first opening: a page over the whole window that asks what `narsil setup`
-// asks, when narsil is not set up. What there is to ask and what comes of the
+// asks, when narsil is not set up. /setup opens it again on a narsil that is: what
+// was answered then is what it offers, and it can be left. What there is to ask and what comes of the
 // answers is src/desktop/welcome.rs; this file holds the answers until the last
 // of them, and nothing is written down before that.
 //
@@ -30,9 +31,23 @@ function welcome(questions) {
     reached: null,
     next: null,
     skip: null,
-    a: { provider: "", base_url: "", key: "", copy_key: true, model: "", window: 0, mode: questions.mode, sudo: questions.sudo, vault: questions.vault },
+    // Asked again, it starts from what narsil is set up with. (The key is never sent here:
+    // one that is kept is used unless another is typed.)
+    a: {
+      provider: questions.provider || "",
+      base_url: questions.base_url || "",
+      key: "",
+      copy_key: true,
+      model: questions.model || "",
+      window: 0,
+      mode: questions.mode,
+      sudo: questions.sudo,
+      vault: questions.vault,
+    },
     ownKey: false,
   };
+  // A sheet that was open is not left behind the page.
+  if (questions.again) shut();
   for (const part of ["side", "panel"]) $(part).inert = true;
   document.querySelector("main").inert = true;
   $("welcome").hidden = false;
@@ -53,7 +68,9 @@ function welcomeGo(step) {
       return item;
     }),
   );
-  $("welcome-back").hidden = step === 0;
+  // Asked again, the page can be left from its first step; the first time there is nowhere to go.
+  $("welcome-back").hidden = step === 0 && !w.q.again;
+  $("welcome-back").textContent = step === 0 ? "Cancel" : "Back";
   welcomeBusy("");
   welcomeWrong("");
   $("welcome-body").replaceChildren();
@@ -174,12 +191,13 @@ function welcomeSwitch(name, help, on, onChange) {
 // ---- 1: the backend ---------------------------------------------------------------
 
 function welcomeBackend(body) {
-  welcomeSay("Welcome to narsil", "Choose where its model comes from. Others can be added later.");
+  if (w.q.again) welcomeSay("Set narsil up again", "Choose where its model comes from. Nothing changes until the last step.");
+  else welcomeSay("Welcome to narsil", "Choose where its model comes from. Others can be added later.");
   const items = w.q.backends.map((b) => ({
     value: b.key,
     name: b.name,
     about: b.about,
-    badge: b.in_env ? "Key found" : b.key === "local" && w.local?.length ? "Running" : "",
+    badge: b.in_env ? "Key found" : b.kept ? "Key saved" : b.key === "local" && w.local?.length ? "Running" : "",
   }));
   const pick = (key) => {
     if (key === w.a.provider) return;
@@ -246,7 +264,7 @@ function welcomeConnect(body) {
     );
     draw();
   } else {
-    welcomeSay(`Connect to ${b.name}`, "Your key goes to this backend and nowhere else.");
+    welcomeSay(`Connect to ${b.name}`, b.kept ? "A key for it is saved already. Enter one only to replace it." : "Your key goes to this backend and nowhere else.");
     const key = welcomeKey("API key", b);
     key.querySelector("input").dataset.first = "";
     body.appendChild(key);
@@ -257,7 +275,8 @@ function welcomeConnect(body) {
 
 function welcomeKey(label, b) {
   const box = el("div");
-  const input = welcomeInput(w.a.key, (v) => (w.a.key = v), { type: "password", placeholder: "Paste the key" });
+  const kept = welcomeChosen().kept && !(welcomeChosen().in_env && w.ownKey);
+  const input = welcomeInput(w.a.key, (v) => (w.a.key = v), { type: "password", placeholder: kept ? "Leave empty to keep the saved key" : "Paste the key" });
   const eye = el("button", "w-eye", "Show");
   eye.type = "button";
   eye.setAttribute("aria-pressed", "false");
@@ -323,7 +342,8 @@ function welcomeReach() {
   };
   if (b.key === "local" && !w.a.base_url.trim()) w.a.base_url = b.base_url;
   if (b.key === "custom" && !w.a.base_url.trim()) return wrong("Enter the endpoint's base URL.");
-  if (b.needs_key && !w.a.key.trim() && (!b.in_env || w.ownKey)) return wrong("Enter an API key to go on.");
+  // No key typed will do where there is one already: in the environment, or kept from before.
+  if (b.needs_key && !w.a.key.trim() && (b.in_env ? w.ownKey : !b.kept)) return wrong("Enter an API key to go on.");
   const to = JSON.stringify([w.a.provider, w.a.base_url, w.a.key]);
   if (w.reached?.to === to) return welcomeGo(2);
   welcomeAsk(
@@ -526,17 +546,32 @@ function welcomeCheck(body) {
 // ---- done -----------------------------------------------------------------------------------
 
 function welcomeDone(text, well) {
+  const again = w.q.again;
+  welcomeShut();
+  trouble(text, well, well ? 5000 : 12000);
+  invoke("bar", {}).then((info) => (bar.info = info), () => {});
+  readVault();
+  readDaemon();
+  // The daemon was started again under a window that was in use: its sessions are read afresh.
+  if (again) refresh();
+}
+
+// Take the page away, whether it was answered or left.
+function welcomeShut() {
   // The key typed is not kept by the page any longer than it was needed.
   w = null;
   $("welcome-body").replaceChildren();
   $("welcome").hidden = true;
   for (const part of ["side", "panel"]) $(part).inert = false;
   document.querySelector("main").inert = false;
-  trouble(text, well, well ? 5000 : 12000);
-  invoke("bar", {}).then((info) => (bar.info = info), () => {});
-  readVault();
-  readDaemon();
   $("input").focus();
+}
+
+// Leave a page that was asked for again: narsil stays as it was set up.
+function welcomeLeave() {
+  if (!w?.q.again || w.busy) return;
+  welcomeShut();
+  trouble("Setup was left: nothing was changed", true);
 }
 
 const welcomePart = (id) => document.getElementById(id);
@@ -544,13 +579,18 @@ welcomePart("welcome-form").addEventListener("submit", (e) => {
   e.preventDefault();
   if (w && !w.busy) w.next?.();
 });
-welcomePart("welcome-back").onclick = () => w && w.step > 0 && welcomeGo(w.step - 1);
+welcomePart("welcome-back").onclick = () => {
+  if (!w) return;
+  if (w.step > 0) welcomeGo(w.step - 1);
+  else welcomeLeave();
+};
 welcomePart("welcome-skip").onclick = () => w?.skip?.run();
 
 // `narsil setup` may have been run in a terminal since: then there is nothing left to ask.
 window.addEventListener("focus", async () => {
   const here = w;
-  if (!here || here.busy) return;
+  // (Asked for again, it is there to change a narsil that is set up.)
+  if (!here || here.busy || here.q.again) return;
   const q = await invoke("setup_questions").catch(() => here.q);
   if (q === null && w === here && !here.busy) welcomeDone("narsil has been set up", true);
 });
@@ -566,5 +606,6 @@ document.addEventListener(
   true,
 );
 welcomePart("welcome").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") welcomeLeave();
   if (!((e.metaKey || e.ctrlKey) && ["=", "+", "-", "0"].includes(e.key))) e.stopPropagation();
 });
