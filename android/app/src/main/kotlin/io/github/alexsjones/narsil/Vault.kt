@@ -37,7 +37,7 @@ class Vault(context: Context) {
 
     /** Null when there is none, or when it can no longer be opened: then the phone is paired again. */
     fun read(): Paired? = runCatching {
-        val bytes = { name: String -> Base64.decode(kept.getString(name, null) ?: return null, Base64.NO_WRAP) }
+        fun bytes(name: String) = Base64.decode(checkNotNull(kept.getString(name, null)), Base64.NO_WRAP)
         val cipher = Cipher.getInstance(CIPHER).apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes("iv"))) }
         val host = kept.getString("host", null) ?: return null
         Paired(host, kept.getInt("port", 0), String(cipher.doFinal(bytes("token"))), kept.getString("computer", null) ?: host)
