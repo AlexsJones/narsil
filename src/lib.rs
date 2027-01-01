@@ -20,6 +20,7 @@ mod mcp;
 mod memory;
 mod obsidian;
 mod pack;
+mod phone;
 mod proto;
 mod provider;
 mod remote;

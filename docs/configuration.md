@@ -66,13 +66,14 @@ after is that they are used with care and do not spread.
 - **They are masked in what narsil keeps.** A memory entry, a work note or a goal's journal with a
   credential in it is saved with that part masked, and the agent is told to record where the
   credential lives instead of what it is. Memory is plain text that is read into every later session.
-- **They are masked in what narsil shows**: tool calls in the TUI, and `narsil trace`.
+- **They are masked in what narsil shows**: tool calls in the TUI, `narsil trace`, and what a
+  [phone](phone.md) is sent.
 
 The model is still sent what a tool returned, unmasked, because it may need it. If you would rather a
 provider never saw a particular credential, keep it somewhere the agent has no reason to read.
 `mask_secrets = false` under `[permissions]` turns the masking off.
 
 Also configured in `config.toml`: [the Obsidian vault](obsidian.md), [MCP servers](mcp.md) (and, outside it, [packs](packs.md)),
-[the hosts a session can work on over SSH](ssh.md#hosts), [key bindings](tui.md),
+[the hosts a session can work on over SSH](ssh.md#hosts), [the way in for a phone](phone.md), [key bindings](tui.md),
 [what is logged](observability.md), [limits on goals](continuity.md#goals), and
 [llmfit, for questions about local models](local-models.md).

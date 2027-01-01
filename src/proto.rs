@@ -25,6 +25,29 @@ pub enum Command {
     SessionCreate { cwd: String, title: Option<String>, model: Option<String> },
     /// Session info, full message history, and anything awaiting approval.
     SessionGet { id: String },
+    /// The sessions, latest first, as a list shows them (`[SessionRow]`). A client that can
+    /// open the database reads it there; this is for one that cannot.
+    SessionList {
+        #[serde(default)]
+        limit: i64,
+    },
+    /// The sessions in which every one of these words was said: `[{session, message, said}]`.
+    SessionSearch { query: String },
+    /// `SessionGet` a part at a time: the last `limit` messages (0: all there are) of those
+    /// with an id over `after` and under `before` (0: no such bound). `more` says whether
+    /// there are earlier ones that were asked for and left out. To carry on after being
+    /// away, attach, then read `after` the last message that arrived.
+    SessionRead {
+        id: String,
+        #[serde(default)]
+        after: i64,
+        #[serde(default)]
+        before: i64,
+        #[serde(default)]
+        limit: i64,
+    },
+    /// Everything that waits for a yes or a no, in every session (`[Asked]`).
+    Approvals,
     /// Receive live events for this session tree. One attachment per connection.
     Attach { id: String },
     /// `images` are paths to image files on this machine, sent to the model
@@ -34,6 +57,9 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<String>,
+        /// Images sent themselves, by a client with no files on this machine.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<Picture>,
     },
     /// Stop the current run. For a goal's session this also pauses the goal.
     Interrupt { session: String },
@@ -103,6 +129,59 @@ pub enum Command {
     /// or the server marks read-only. One at a time for each client: a call
     /// made while another is under way stops that one, which answers with an error.
     McpCall { server: String, tool: String, input: Value },
+    /// The phone gateway (`phone.rs`): whether it is on, whether it is listening, and the
+    /// phones that are paired.
+    PhoneStatus,
+    /// Turn the gateway on or off in config.toml. Answers with the status once it is so.
+    PhoneTurn { on: bool },
+    /// A code to pair one phone with: `{code, port}`. It is good once, for five minutes.
+    PhonePair,
+    /// Forget a phone, by its id or its name, and hang up on it.
+    PhoneForget { phone: String },
+}
+
+/// An image sent with a message by its content.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Picture {
+    #[serde(default)]
+    pub name: String,
+    /// The file, in base64.
+    pub data: String,
+}
+
+// Commands are printed when something is wrong with one; a photograph is not worth a megabyte of that.
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Picture({:?}, {} characters)", self.name, self.data.len())
+    }
+}
+
+/// A session as a list shows it.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SessionRow {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    /// "chat" or "goal".
+    pub kind: String,
+    pub goal_id: Option<String>,
+    pub model: String,
+    pub mode: String,
+    pub running: bool,
+    /// How many questions in it wait for a yes or a no.
+    pub asking: usize,
+    pub updated_at: i64,
+}
+
+/// A question that waits, and which session it is asked in.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Asked {
+    /// The session to open to see it: the top of the tree that the one asking is in.
+    pub root: String,
+    pub title: String,
+    pub cwd: String,
+    #[serde(flatten)]
+    pub approval: ApprovalInfo,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -198,8 +277,11 @@ mod tests {
             Command::SessionGet { id: "abc".into() },
             Command::Approve { id: "appr".into(), decision: "allow".into() },
             Command::GoalAction { id: "g1".into(), action: "pause".into() },
-            Command::Send { session: "s".into(), text: "hi\nthere".into(), images: Vec::new() },
-            Command::Send { session: "s".into(), text: "look".into(), images: vec!["/tmp/a.png".into()] },
+            Command::Send { session: "s".into(), text: "hi\nthere".into(), images: Vec::new(), pictures: Vec::new() },
+            Command::Send { session: "s".into(), text: "look".into(), images: vec!["/tmp/a.png".into()], pictures: Vec::new() },
+            Command::Send { session: "s".into(), text: "look".into(), images: Vec::new(), pictures: vec![Picture { name: "a.png".into(), data: "AAEC".into() }] },
+            Command::SessionRead { id: "abc".into(), after: 4, before: 0, limit: 50 },
+            Command::PhoneForget { phone: "p1".into() },
             Command::SessionCreate { cwd: "/w".into(), title: None, model: Some("p/m".into()) },
             Command::Models,
             Command::SshHosts,

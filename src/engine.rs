@@ -125,6 +125,8 @@ pub struct Engine {
     /// Found out again after a restart.
     no_images: Mutex<HashSet<String>>,
     shutting_down: AtomicBool,
+    /// The door other devices come in by.
+    pub phone: crate::phone::Gateway,
 }
 
 impl Engine {
@@ -326,6 +328,7 @@ impl Engine {
             pending_models: Mutex::new(HashMap::new()),
             no_images: Mutex::new(HashSet::new()),
             shutting_down: AtomicBool::new(false),
+            phone: Default::default(),
         })
     }
 
@@ -1222,6 +1225,11 @@ impl Engine {
             .filter(|p| p.root == root)
             .map(|p| p.info.clone())
             .collect()
+    }
+
+    /// Everything that waits for an answer, with the root of the session tree it is in.
+    pub fn all_approvals(&self) -> Vec<(String, ApprovalInfo)> {
+        self.approvals.lock().unwrap_or_else(|e| e.into_inner()).values().map(|p| (p.root.clone(), p.info.clone())).collect()
     }
 
     // ---- run control ------------------------------------------------------

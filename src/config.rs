@@ -118,6 +118,22 @@ pub struct Config {
     pub llmfit: LlmfitConfig,
     pub mcp: McpConfig,
     pub ssh: SshConfig,
+    pub phone: PhoneConfig,
+}
+
+/// The phone gateway (see `phone.rs`): a way in for an app on another device.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct PhoneConfig {
+    pub enabled: bool,
+    /// Listened on at 127.0.0.1 and nowhere else; `tailscale serve` has the same one on the tailnet.
+    pub port: u16,
+}
+
+impl Default for PhoneConfig {
+    fn default() -> Self {
+        PhoneConfig { enabled: false, port: 4517 }
+    }
 }
 
 /// Other machines a session can work on over SSH (see `remote.rs`): narsil
@@ -904,6 +920,12 @@ pub fn render_config(c: &Config) -> String {
     s.push_str("# unless this is true.\n");
     s.push_str(&format!("resume_interrupted_chats = {}\n\n", c.daemon.resume_interrupted_chats));
 
+    s.push_str("[phone]\n");
+    s.push_str("# A way in for the narsil app on a phone that is paired with this machine. It listens on\n");
+    s.push_str("# 127.0.0.1 only, and `narsil phone on` has tailscale put it on your tailnet: docs/phone.md.\n");
+    s.push_str(&format!("enabled = {}\n", c.phone.enabled));
+    s.push_str(&format!("port = {}\n\n", c.phone.port));
+
     s.push_str("[voice]\n");
     s.push_str("# F2 in the TUI records, then transcribes into the input box.\n");
     s.push_str(&format!("enabled = {}\n", c.voice.enabled));
@@ -1176,6 +1198,7 @@ mod tests {
             McpServerConfig { command: "npx".into(), args: vec!["-y".into(), "server".into()], tools: vec!["read".into()], ..Default::default() },
         );
 
+        c.phone = PhoneConfig { enabled: true, port: 4600 };
         let text = render_config(&c);
         let back: Config = toml::from_str(&text).expect("rendered config parses");
         assert_eq!(back.model.default, c.model.default);
