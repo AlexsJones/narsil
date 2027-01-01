@@ -763,8 +763,12 @@ async fn cmd_phone(paths: &Paths, cmd: PhoneCmd) -> Result<()> {
                 return Ok(());
             }
             println!("putting it on your tailnet: {}", by_hand(port, true));
-            if let Err(e) = phone::on_tailnet(port, true).await {
-                bail!("{e:#}\nnarsil is ready, and tailscale is not. Once it is, run: {}", by_hand(port, true));
+            match phone::on_tailnet(port, true).await {
+                Ok(true) => println!("this account can tell tailscale itself from now on, so it will not ask again"),
+                Ok(false) => {}
+                // What is left to do is in what it said, when it is to make this account the operator.
+                Err(e) if e.downcast_ref::<phone::NotOperator>().is_some() => bail!("{e:#}\nnarsil is ready, and tailscale is not."),
+                Err(e) => bail!("{e:#}\nnarsil is ready, and tailscale is not. Once it is, run: {}", by_hand(port, true)),
             }
             println!("done; `narsil phone pair` pairs a phone");
         }
@@ -772,8 +776,9 @@ async fn cmd_phone(paths: &Paths, cmd: PhoneCmd) -> Result<()> {
             let now = conn.call(Command::PhoneTurn { on: false }).await?;
             let port = now["port"].as_u64().unwrap_or_default() as u16;
             println!("off: no phone can connect");
-            if phone::on_tailnet(port, false).await.is_err() {
-                println!("if tailscale was serving it, this takes that away: {}", by_hand(port, false));
+            if let Err(e) = phone::on_tailnet(port, false).await {
+                println!("tailscale did not take it off the tailnet: {e:#}");
+                println!("if it was serving it, this takes that away: {}", by_hand(port, false));
             }
         }
         PhoneCmd::Pair { host } => {
