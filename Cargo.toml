@@ -80,6 +80,17 @@ inherits = "release"
 debug = true
 strip = false
 
+# What `make dev` and `make desktop` install: narsil for this machine, rebuilt often.
+# Optimised enough to use all day, but without the link-time pass over the whole program
+# that a release gets, and keeping what did not change between one build and the next.
+[profile.local]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 256
+incremental = true
+strip = "debuginfo"
+
 [dev-dependencies]
 # The tests under tests/ drive the built binary and read what it left behind.
 

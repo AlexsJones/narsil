@@ -36,12 +36,12 @@
 BREW_NARSIL = $(shell brew --prefix)/bin/narsil
 
 dev:
-	cargo install --path .
+	cargo install --path . --profile local
 	$(HOME)/.cargo/bin/narsil service install
 	$(HOME)/.cargo/bin/narsil restart
 
 desktop:
-	cargo install --path . --features desktop
+	cargo install --path . --profile local --features desktop
 	$(HOME)/.cargo/bin/narsil service install
 	$(HOME)/.cargo/bin/narsil restart
 	$(HOME)/.cargo/bin/narsil ui --install

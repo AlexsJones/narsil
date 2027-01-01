@@ -18,6 +18,10 @@ make dev        # this checkout as the local agent: built, in ~/.cargo/bin, and 
 make release    # back to the latest release, as a user has it: Homebrew's, and what the daemon runs
 ```
 
+`make dev` and `make desktop` build with the `local` profile of `Cargo.toml`: optimised, but without
+the link-time pass a release gets, and keeping between builds what did not change. The first build
+takes a few minutes; one after a change, seconds. What is released is still built `--release`.
+
 Two narsils on one machine (cargo's and Homebrew's) are what is behind a warning that the daemon is
 one version and the program another: the unit runs one of them and `narsil` on the PATH is the
 other. Each of the two commands leaves the unit and the PATH on the same one; `make release` also
