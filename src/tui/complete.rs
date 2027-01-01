@@ -45,7 +45,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/config", "", "edit config.toml: change, reset to defaults, save"),
     cmd("/files", "", "show or hide the file explorer"),
     cmd("/daemonrestart", "", "stop and start the daemon, and reconnect"),
-    cmd("/setup", "", "set narsil up again: backend, key, model, permissions, vault (/wizard)"),
+    cmd("/wizard", "", "set narsil up again: backend, key, model, permissions, vault (/setup)"),
     cmd("/forget", "<id>", "delete a memory"),
     cmd("/voice", "", "start or stop voice input"),
     cmd("/logs", "[errors]", "the log, filtered, in a window"),
@@ -62,7 +62,7 @@ pub const COMMANDS: &[Cmd] = &[
 ];
 
 /// Other names the commands answer to, which a pack may not take either.
-pub const ALIASES: &[&str] = &["/?", "/exit", "/q", "/goals", "/c", "/models", "/providers", "/mem", "/k8snodes", "/wizard"];
+pub const ALIASES: &[&str] = &["/?", "/exit", "/q", "/goals", "/c", "/models", "/providers", "/mem", "/k8snodes", "/setup"];
 
 /// Whether `name` is one of narsil's own commands, by its name or another it answers to.
 pub fn builtin(name: &str) -> bool {
@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(names("/go"), vec!["/goal"]);
         assert!(names("/goals").is_empty(), "the old name of the list still runs, but is no longer offered");
         assert_eq!(names("/TR"), vec!["/trace"]);
-        assert_eq!(names("/s"), vec!["/sessions", "/stats", "/setup", "/ssh"]);
+        assert_eq!(names("/s"), vec!["/sessions", "/stats", "/ssh"]);
         assert_eq!(names("/").len(), COMMANDS.len());
         assert!(names("/zzz").is_empty());
         assert!(names("/goal fix the tests").is_empty(), "past the name there is nothing to complete");
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(completed(trace, true), "/trace");
         assert_eq!(hint("/go", 80).as_deref(), Some("tab: /goal start a goal here, or list the goals"));
         let two = hint("/s", 80).unwrap();
-        assert!(two.starts_with("tab: /sessions ") && two.ends_with(" · /stats · /setup · /ssh"), "{two}");
+        assert!(two.starts_with("tab: /sessions ") && two.ends_with(" · /stats · /ssh"), "{two}");
         assert!(hint("/", 40).unwrap().ends_with(" · …"));
         assert_eq!(hint("/zz", 80), None);
     }
