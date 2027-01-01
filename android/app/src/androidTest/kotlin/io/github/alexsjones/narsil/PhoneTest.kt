@@ -6,6 +6,7 @@ import android.net.Uri
 import android.util.Base64
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -14,6 +15,7 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -72,26 +74,31 @@ class PhoneTest {
             compose.onNodeWithContentDescription("Message").performTextInput("Tidy the imports too")
             shot("6-typing")
             compose.onNodeWithContentDescription("Send").performClick()
+            // The page has filled: what is new is still what is seen.
             see("Nothing to tidy")
+            instrumentation.uiAutomation.executeShellCommand("input keyevent 4").close()
+            Thread.sleep(1500)
+            shot("7-followed")
+            compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("bash"))
             compose.onAllNodesWithText("bash").onFirst().performClick()
-            shot("7-details")
+            shot("8-details")
 
             instrumentation.uiAutomation.executeShellCommand("cmd uimode night yes").close()
             Thread.sleep(2500)
-            see("Nothing to tidy")
-            shot("8-dark")
+            see("The clock is the cause")
+            shot("9-dark")
             compose.onNodeWithContentDescription("More").performClick()
             see("Change model")
-            shot("9-menu")
+            shot("10-menu")
             compose.onNodeWithText("Change model").performClick()
             compose.waitUntilAtLeastOneExists(hasText("mock/", substring = true), 20_000)
-            shot("10-models")
+            shot("11-models")
             instrumentation.uiAutomation.executeShellCommand("input keyevent 4").close()
             compose.waitUntilDoesNotExist(hasText("Model for this session"), 10_000)
             compose.onNodeWithContentDescription("Back").performClick()
             compose.waitUntilAtLeastOneExists(hasContentDescription("Search"), 10_000)
             see("Why is the login test failing?")
-            shot("11-sessions-dark")
+            shot("12-sessions-dark")
         }
     }
 }
