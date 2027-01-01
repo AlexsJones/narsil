@@ -66,28 +66,32 @@ class PhoneTest {
             see("The clock is the cause")
             shot("5-answered")
 
+            // With the keyboard up, as it is for whoever types: what sends has to be in reach over it.
+            compose.onNodeWithContentDescription("Message").performClick()
+            Thread.sleep(2500)
             compose.onNodeWithContentDescription("Message").performTextInput("Tidy the imports too")
+            shot("6-typing")
             compose.onNodeWithContentDescription("Send").performClick()
             see("Nothing to tidy")
             compose.onAllNodesWithText("bash").onFirst().performClick()
-            shot("6-details")
+            shot("7-details")
 
             instrumentation.uiAutomation.executeShellCommand("cmd uimode night yes").close()
             Thread.sleep(2500)
             see("Nothing to tidy")
-            shot("7-dark")
+            shot("8-dark")
             compose.onNodeWithContentDescription("More").performClick()
             see("Change model")
-            shot("8-menu")
+            shot("9-menu")
             compose.onNodeWithText("Change model").performClick()
             compose.waitUntilAtLeastOneExists(hasText("mock/", substring = true), 20_000)
-            shot("9-models")
+            shot("10-models")
             instrumentation.uiAutomation.executeShellCommand("input keyevent 4").close()
             compose.waitUntilDoesNotExist(hasText("Model for this session"), 10_000)
             compose.onNodeWithContentDescription("Back").performClick()
             compose.waitUntilAtLeastOneExists(hasContentDescription("Search"), 10_000)
             see("Why is the login test failing?")
-            shot("10-sessions-dark")
+            shot("11-sessions-dark")
         }
     }
 }
