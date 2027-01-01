@@ -1,0 +1,115 @@
+name: release pr
+
+# A release is a pull request merged. While there is anything on main that is not
+# released, this keeps one pull request open, from the branch `release/next`: it
+# puts the next version in Cargo.toml and Cargo.lock, and lists what the release
+# will hold. Each push to main makes it again on top of main, so it never falls
+# behind. Merging it starts release.yml on main with `publish` ticked, which is the
+# release made by hand from the Actions tab: tagged, built, published, and the
+# Homebrew tap updated.
+#
+# The next version is the minor after the last. To release another (a patch, or
+# 1.0.0), run this by hand with `version` filled in: the pull request is made
+# again for that one.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to propose, as in 0.30.1. Empty, the minor after the last release.
+        type: string
+        default: ""
+
+# One at a time, in order: two pushes close together do not both write the branch.
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BRANCH: release/next
+
+jobs:
+  release-pr:
+    # Not in a fork, which has no releases of its own to make.
+    if: github.repository == 'AlexsJones/narsil'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the branch of the pull request
+      pull-requests: write # the pull request
+      actions: write # starting release.yml
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The tags, and the commits since the last of them.
+          fetch-depth: 0
+
+      # The push that is the pull request being merged is the word to release.
+      - name: Whether this push merged the release pull request
+        id: merged
+        if: github.event_name == 'push'
+        run: |
+          if gh pr list --state merged --head "$BRANCH" --base main --json mergeCommit --jq '.[].mergeCommit.oid' | grep -qx "$GITHUB_SHA"; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Release it
+        if: steps.merged.outputs.release == 'true'
+        run: |
+          gh workflow run release.yml --ref main -f publish=true
+          git push origin --delete "$BRANCH" || true
+          echo "::notice::The release pull request was merged: release.yml has been started on main"
+
+      - name: What there is to propose
+        id: plan
+        if: steps.merged.outputs.release != 'true'
+        env:
+          NEXT_VERSION: ${{ inputs.version }}
+        run: .github/release-pr.sh | tee -a "$GITHUB_OUTPUT"
+
+      - name: Propose it
+        if: steps.plan.outputs.state == 'propose'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          LAST: ${{ steps.plan.outputs.last }}
+        run: |
+          {
+            echo "Merging this releases narsil $VERSION: \`release.yml\` is started on \`main\`, which tags \`v$VERSION\`, builds and publishes it, and updates the Homebrew tap."
+            echo
+            echo "It is made again on top of \`main\` at every push there. For another version (a patch, or 1.0.0), run the *release pr* workflow by hand with that version."
+            echo
+            echo "## Since $LAST"
+            echo
+            git log --reverse --format='- %s (%h)' "$LAST..HEAD"
+          } > "$RUNNER_TEMP/body.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git commit -q -m "Version $VERSION" Cargo.toml Cargo.lock
+          git push --force origin "$BRANCH"
+          open=$(gh pr list --state open --head "$BRANCH" --base main --json number --jq '.[0].number')
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --title "Version $VERSION" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base main --head "$BRANCH" --title "Version $VERSION" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+      # A version put on main by hand, or nothing new: a pull request left open would propose what is not wanted.
+      - name: Nothing to propose
+        if: steps.plan.outputs.state == 'pending' || steps.plan.outputs.state == 'nothing'
+        env:
+          STATE: ${{ steps.plan.outputs.state }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          open=$(gh pr list --state open --head "$BRANCH" --base main --json number --jq '.[0].number')
+          if [ -n "$open" ]; then
+            gh pr close "$open" --delete-branch --comment "main has moved on: there is nothing for this to release as it stands."
+          fi
+          if [ "$STATE" = pending ]; then
+            echo "::notice::main says $VERSION, which is not released yet. Unless its release is running already, run the release workflow on main with publish ticked. Pull requests are proposed from the release after."
+          fi
