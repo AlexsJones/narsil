@@ -11,6 +11,18 @@ subagents and compaction are exercised without a model.
 `tests/images.rs` holds the scenarios for images sent with a message; there the mock's `!images` step
 answers with the images it was sent, and its model `mock/blind` refuses a request that has one.
 
+## The narsil of this machine
+
+```sh
+make dev        # this checkout as the local agent: built, in ~/.cargo/bin, and what the daemon runs
+make release    # back to the latest release, as a user has it: Homebrew's, and what the daemon runs
+```
+
+Two narsils on one machine (cargo's and Homebrew's) are what is behind a warning that the daemon is
+one version and the program another: the unit runs one of them and `narsil` on the PATH is the
+other. Each of the two commands leaves the unit and the PATH on the same one; `make release` also
+takes cargo's copy away.
+
 ## Tests for memory and work in flight
 
 There are three layers, and a change to memory, the work graph or the vault should leave all of them
