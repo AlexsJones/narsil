@@ -219,6 +219,21 @@ async fn serve_client(engine: Arc<Engine>, stream: UnixStream, shutdown: Cancell
 
 /// The conversation with a client, whatever it comes over: `lines` are what it says, and
 /// what it is told goes to `out_tx`. Over when `lines` are.
+/// The phones connected now and the session each is in, by that session's id and the id of
+/// the session it is a subagent of: what a window marks with.
+fn phones_here(engine: &Engine) -> Vec<Value> {
+    let store = &engine.store;
+    engine
+        .phone
+        .here(&engine.paths)
+        .into_iter()
+        .map(|(name, at)| {
+            let session = if at.is_empty() { None } else { store.resolve_session(&at).ok().and_then(|id| store.require_session(&id).ok()) };
+            json!({ "name": name, "session": session.as_ref().map(|s| s.id.as_str()).unwrap_or(""), "root": session.as_ref().map(|s| s.root_id.as_str()).unwrap_or("") })
+        })
+        .collect()
+}
+
 pub async fn converse(
     engine: Arc<Engine>,
     mut lines: impl futures_util::Stream<Item = String> + Unpin,
@@ -461,6 +476,7 @@ async fn handle(
                 "running": engine.running_sessions(),
                 "goals": store.goal_list(false)?,
                 "doing": store.spans_open()?,
+                "phones": phones_here(engine),
             }))
         }
         Command::Shutdown => {

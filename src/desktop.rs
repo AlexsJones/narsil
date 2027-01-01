@@ -911,6 +911,8 @@ async fn daemon_state(app: AppHandle, desk: State<'_, Desk>) -> Result<Value, St
         "version": status["version"],
         "uptime": status["uptime_secs"],
         "working": status["running"].as_array().map(|running| running.len()).unwrap_or(0),
+        // The phones connected now, and the session each is in.
+        "phones": status["phones"].as_array().cloned().unwrap_or_default(),
         "stale": crate::service::outdated(&status).map(|word| word.replace("(or /daemonrestart in the TUI) ", "").replace("Run `narsil restart`", "Restart it here")),
     }))
 }

@@ -269,6 +269,17 @@ struct Objective {
     goal: Option<String>,
 }
 
+/// A phone that is connected: its name, and the session it is in with that session's root.
+#[derive(Clone, Debug, PartialEq)]
+struct PhoneHere {
+    name: String,
+    session: String,
+    root: String,
+}
+
+/// How often the daemon is asked which phones are connected.
+const PHONES_EVERY: Duration = Duration::from_secs(3);
+
 enum Bg {
     /// A `!` command has ended: the name it was given, and what the daemon said of it.
     Shell { id: String, result: Result<Value, String> },
@@ -288,6 +299,8 @@ enum Bg {
     Ssh { asked: SshAsked, result: Result<Value, String> },
     /// The daemon's count of calls for the activity visualiser: the live one, or the history.
     Viz { live: bool, result: Result<Value, String> },
+    /// The phones connected now, and the session each is in (its own id, and its root's).
+    Phones(Vec<PhoneHere>),
     /// The connected vault's notes, relative to its root, found off the UI thread.
     VaultNotes { root: std::path::PathBuf, notes: Vec<std::path::PathBuf> },
     /// The Kubernetes cluster behind kubeconfig, read off the UI thread: its
@@ -514,6 +527,9 @@ struct App {
     want_keys: bool,
     /// Set by /daemonrestart: the window restarts the daemon and reconnects every tab.
     want_restart: bool,
+    /// The phones connected to the daemon now, and when that was last asked.
+    phones: Vec<PhoneHere>,
+    phones_asked: Option<Instant>,
     /// Set by /setup: the window gives the terminal to `narsil setup`, then takes it back.
     want_setup: bool,
     /// The number of this tab's connection to the daemon.
@@ -1091,6 +1107,7 @@ impl Tabs {
                     // and only that tab reads the cluster for its strip or window.
                     self.app().poll_viz();
                     self.app().poll_k8s();
+                    self.app().poll_phones();
                     // "Go to tab" does not wait for ever: its hint is gone after a few seconds.
                     if self.going.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
                         self.going = None;
@@ -1194,6 +1211,8 @@ impl Tabs {
     fn draw_bar(&mut self, f: &mut Frame, area: Rect) {
         let each = (area.width as usize / self.tabs.len().max(1)).clamp(10, 28);
         let mut labels = Vec::new();
+        // The tab on screen is the one that asks which phones are connected.
+        let phones = self.tabs[self.active].1.phones.clone();
         for (i, (_, app)) in self.tabs.iter().enumerate() {
             let title = match &app.session {
                 Some(s) if !s.title.is_empty() => s.title.clone(),
@@ -1209,6 +1228,8 @@ impl Tabs {
             } else {
                 String::new()
             };
+            // A phone is in this tab's session: said before anything else of it.
+            let mark = if app.phone_here(&phones) { format!(" {}{mark}", render::PHONE_MARK) } else { mark };
             let label = format!(" {} {}{mark} ", i + 1, first_line(&title, each.saturating_sub(6)));
             let style = if i == self.active {
                 Style::new().fg(Color::Black).bg(Color::LightBlue).add_modifier(Modifier::BOLD)
@@ -1521,6 +1542,8 @@ impl App {
             keys,
             want_keys: false,
             want_restart: false,
+            phones: Vec::new(),
+            phones_asked: None,
             want_setup: false,
             conn_id: 0,
             file_view: None,
@@ -2048,6 +2071,28 @@ impl App {
             self.read_k8s();
             self.dirty = true;
         }
+    }
+
+    /// Ask the daemon, every few seconds, which phones are connected and where each is. The
+    /// tab on screen asks, and the tab bar marks the others by what it was told.
+    fn poll_phones(&mut self) {
+        if self.phones_asked.is_some_and(|at| at.elapsed() < PHONES_EVERY) {
+            return;
+        }
+        self.phones_asked = Some(Instant::now());
+        let tx = self.bg_tx.clone();
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            let Ok(status) = conn.call(Command::Status).await else { return };
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            let here = status["phones"].as_array().map(|all| all.iter().map(|p| PhoneHere { name: text(&p["name"]), session: text(&p["session"]), root: text(&p["root"]) }).collect());
+            let _ = tx.send(Bg::Phones(here.unwrap_or_default()));
+        });
+    }
+
+    /// Whether a phone is in the session this tab shows, or in one of its tree.
+    fn phone_here(&self, phones: &[PhoneHere]) -> bool {
+        self.session.as_ref().is_some_and(|s| phones.iter().any(|p| !p.session.is_empty() && (p.session == s.id || p.root == s.root_id)))
     }
 
     /// Move the activity visualiser on a tick, and ask the daemon for counts
@@ -2656,6 +2701,12 @@ impl App {
             Bg::Viz { live, result } => {
                 self.viz.got(live, result);
                 self.dirty = true;
+            }
+            Bg::Phones(here) => {
+                if here != self.phones {
+                    self.phones = here;
+                    self.dirty = true;
+                }
             }
             Bg::Ssh { asked, result } => self.on_ssh(asked, result).await,
             Bg::Shell { id, result } => self.on_shell(&id, result),
@@ -6896,15 +6947,25 @@ impl App {
             Some((false, _)) => (format!("{} vault away · ", render::VAULT_MARK), Style::new().fg(Color::Yellow)),
             None => (String::new(), Style::new()),
         };
+        // A phone that is connected: said by name, and loudly when it is in this very session.
+        let in_here = self.phone_here(&self.phones);
+        let (phone, phone_style) = match self.phones.as_slice() {
+            [] => (String::new(), Style::new()),
+            [one] if in_here => (format!("{} {} is here · ", render::PHONE_MARK, first_line(&one.name, 20)), Style::new().fg(render::PHONE).add_modifier(Modifier::BOLD)),
+            [one] => (format!("{} {} · ", render::PHONE_MARK, first_line(&one.name, 20)), Style::new().fg(render::PHONE)),
+            many if in_here => (format!("{} {} phones, one here · ", render::PHONE_MARK, many.len()), Style::new().fg(render::PHONE).add_modifier(Modifier::BOLD)),
+            many => (format!("{} {} phones · ", render::PHONE_MARK, many.len()), Style::new().fg(render::PHONE)),
+        };
         // The machine the session works on, when it is not this one.
         let host = self.on_host().map(|host| format!("{} ssh {} · ", render::REMOTE_MARK, first_line(&host, 28))).unwrap_or_default();
         let width = area.width as usize;
-        let room = width.saturating_sub(right.chars().count() + vault.chars().count() + host.chars().count() + 1);
+        let room = width.saturating_sub(right.chars().count() + vault.chars().count() + host.chars().count() + phone.chars().count() + 1);
         let left = if left.chars().count() > room { format!("{}…", left.chars().take(room.saturating_sub(1)).collect::<String>()) } else { left };
-        let gap = width.saturating_sub(left.chars().count() + vault.chars().count() + host.chars().count() + right.chars().count());
+        let gap = width.saturating_sub(left.chars().count() + vault.chars().count() + host.chars().count() + phone.chars().count() + right.chars().count());
         let line = Line::from(vec![
             Span::styled(left, style),
             Span::raw(" ".repeat(gap)),
+            Span::styled(phone, phone_style),
             Span::styled(host, Style::new().fg(render::REMOTE).add_modifier(Modifier::BOLD)),
             Span::styled(vault, vault_style),
             Span::styled(right, Style::new().fg(Color::DarkGray)),

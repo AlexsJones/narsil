@@ -357,6 +357,8 @@ function sessionItem(s, said) {
   const name = el("div", "name");
   if (s.running) name.appendChild(el("span", "dot"));
   name.appendChild(el("span", "", s.title));
+  const phones = phonesIn(s.id);
+  if (phones.length) name.appendChild(phoneMark(phones));
   const sub = el("div", "sub");
   sub.appendChild(el("span", "", s.model));
   sub.appendChild(el("span", "age", s.age));
@@ -622,6 +624,8 @@ function drawTabs() {
     if (s?.running) tab.appendChild(el("span", "dot"));
     const name = !id ? "New session" : s ? s.title : id === current ? $("title").textContent : "…";
     tab.appendChild(el("span", "name", name));
+    const phones = phonesIn(id);
+    if (phones.length) tab.appendChild(phoneMark(phones));
     tab.title = `${name}${i < 9 ? `  ·  ${mac ? "⌘" : "Ctrl+"}${i + 1}` : ""}`;
     const x = el("button", "x", "×");
     x.type = "button";
@@ -2564,7 +2568,47 @@ async function readDaemon() {
     daemon = { up: false, word: String(e) };
   }
   drawDaemon();
+  drawPhones();
   return daemon;
+}
+
+// The phones connected to narsil now: a mark by the daemon's light, and one on the session
+// each is in, in the sidebar and among the tabs.
+const PHONE_ICON = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><rect x="4.25" y="1.75" width="7.5" height="12.5" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7 12h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+let phonesSeen = "";
+const phonesHere = () => (daemon && daemon.phones) || [];
+// The names of the phones in a session, or in one of its subagents.
+const phonesIn = (id) => phonesHere().filter((p) => id && (p.session === id || p.root === id)).map((p) => p.name);
+
+function phoneMark(names) {
+  const mark = el("span", "phone-here");
+  mark.innerHTML = PHONE_ICON;
+  mark.title = `${names.join(", ")} ${names.length === 1 ? "is" : "are"} in this session`;
+  mark.setAttribute("role", "img");
+  mark.setAttribute("aria-label", mark.title);
+  return mark;
+}
+
+function drawPhones() {
+  const here = phonesHere();
+  const button = $("phone");
+  button.hidden = !here.length;
+  if (here.length) {
+    $("phone-word").textContent = here.length === 1 ? here[0].name : `${here.length} phones`;
+    const where = (p) => {
+      const s = listed.find((s) => s.id === p.root || s.id === p.session);
+      return s ? `${p.name}, in “${s.title}”` : `${p.name}, in no session yet`;
+    };
+    button.title = `Connected: ${here.map(where).join("; ")}. Click for /phone`;
+    button.setAttribute("aria-label", button.title);
+  }
+  // The lists are drawn again only when a phone has come, gone or moved.
+  const now = JSON.stringify(here);
+  if (now !== phonesSeen) {
+    phonesSeen = now;
+    drawSessions();
+    drawTabs();
+  }
 }
 
 // Ask whether there is a newer narsil. `loud` says what was found either way.
@@ -2670,6 +2714,9 @@ $("update").onclick = updateNarsil;
   // A daemon older than this window is said to be: it does nothing new until it is restarted.
   readDaemon().then(sayStale);
   setInterval(readDaemon, 20000);
+  // A phone that comes, goes or moves to another session is shown within a few seconds.
+  setInterval(() => !renewing && readDaemon(), 4000);
+  $("phone").onclick = () => run("/phone");
   // Whether there is a newer narsil: asked once the window is up, and a few times a day after.
   if (start.checks) {
     setTimeout(() => checkRelease(false), 4000);

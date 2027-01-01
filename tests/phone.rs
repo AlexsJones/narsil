@@ -241,3 +241,34 @@ async fn a_phone_renames_a_session_and_deletes_one_that_is_not_at_work() {
     }
     panic!("the session was not deleted once it had stopped");
 }
+
+#[tokio::test]
+async fn the_computer_is_told_which_phones_are_connected_and_the_session_each_is_in() {
+    let (narsil, port) = reachable();
+    let dir = narsil.dir("project");
+    let session = narsil.ask(&dir, "the first thing");
+    let (mut phone, _) = pair(&narsil, port, "Alex's phone").await;
+
+    // Connected, and in no session yet.
+    let now = phone.call(json!({ "op": "status" })).await.unwrap();
+    assert_eq!(now["phones"], json!([{ "name": "Alex's phone", "session": "", "root": "" }]));
+
+    // The session it opens is where it is: by a part of the id too, as one is given.
+    phone.call(json!({ "op": "attach", "id": &session.id[..8] })).await.unwrap();
+    let now = phone.call(json!({ "op": "status" })).await.unwrap();
+    assert_eq!(now["phones"], json!([{ "name": "Alex's phone", "session": session.id, "root": session.id }]));
+
+    // A second phone is listed beside it; one that has gone is not listed at all.
+    let (mut other, _) = pair(&narsil, port, "Tablet").await;
+    let now = other.call(json!({ "op": "status" })).await.unwrap();
+    assert_eq!(now["phones"].as_array().map(Vec::len), Some(2), "{now}");
+    drop(phone);
+    for _ in 0..50 {
+        let now = other.call(json!({ "op": "status" })).await.unwrap();
+        if now["phones"] == json!([{ "name": "Tablet", "session": "", "root": "" }]) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the phone that left is still listed");
+}
