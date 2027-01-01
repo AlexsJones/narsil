@@ -34,11 +34,15 @@ up to you, and can change from one minute to the next, because every way in show
   installs beside the command: the same commands and the same sessions, with a pointer, tabs, a
   trace you can click through, your vault's notes beside the conversation, and images pasted or
   dropped in.
+- **From your phone.** The [Android app](docs/phone.md) shows the same sessions over your own
+  Tailscale network: read them, talk in them, stop them, and answer what the agent asks. `/phone`
+  in the terminal or the window turns it on and shows the QR code to pair by, and both show when a
+  phone is connected and which session it is in.
 - **From a script.** `narsil run "…"` sends one prompt and prints the answer, and `narsil goal add`
   leaves work to be done unattended.
 
 Start something in the terminal and open it in the window, close the window and carry on over SSH
-from somewhere else: nothing stops when what you were looking through closes.
+or from your phone somewhere else: nothing stops when what you were looking through closes.
 
 <p align="center">
   <img src="assets/demo.gif" alt="narsil working on a request: the plan with two subagents at work and the activity meter pulsing; the super bar sliding out over the input, walked by section to the files it made and changed and by letter to the MCP servers it has connected to; then the trace of every step, the tokens it used, and the themes tried on from the super bar" width="920">
@@ -54,6 +58,9 @@ from somewhere else: nothing stops when what you were looking through closes.
 - **Work on a machine without installing anything on it.** [`/ssh`](docs/ssh.md) moves a session
   to a host: its shell and file tools act there over your own ssh, and the memory, the plan and
   the record of every step stay with you.
+- **It is in your pocket, and still on your machine.** A [paired phone](docs/phone.md) reaches the
+  daemon over your tailnet: nothing is opened to the internet and nobody else's server is in
+  between. Allow or deny a command from wherever you are, while the work stays on your computer.
 - **Layer your own on top.** A [pack](docs/packs.md) adds your organisation's tools, slash
   commands and context from a private git repository, with nothing to fork.
 - **It remembers in files you can read.** What it knows and what it is doing are Markdown notes,
@@ -159,6 +166,16 @@ the application ([what that needs](docs/desktop.md#building-it)).
 Later, `narsil update` brings narsil up to date the way it was installed, the application with it,
 and restarts the daemon; in the window, an arrow beside the daemon's light does the same when
 there is a newer release.
+
+To use narsil from a phone as well, put the Android app on it (Android 8 and later, a preview for
+now: open [narsil.apk](https://github.com/AlexsJones/narsil/raw/android-preview/narsil.apk) on the
+phone), have [Tailscale](https://tailscale.com) on both, and pair them
+([more](docs/phone.md#turning-it-on)):
+
+```sh
+narsil phone on       # listen, and have tailscale put it on your tailnet
+narsil phone pair     # a QR code for the app to scan (or /phone pair inside narsil)
+```
 
 ```sh
 narsil -c                                      # carry on the latest session here (narsil ui -c in the window)
