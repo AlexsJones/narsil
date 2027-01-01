@@ -16,6 +16,7 @@
 //! docs/phone.md says all of this to whoever writes the other end.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -577,13 +578,184 @@ fn tailscale() -> Option<std::path::PathBuf> {
 
 async fn ask_tailscale(args: &[&str]) -> Result<String> {
     let program = tailscale().context("tailscale is not installed here (https://tailscale.com/download)")?;
-    let asked = tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
-    // Serve waits for somebody to turn HTTPS on for the tailnet, at an address it prints.
-    let out = tokio::time::timeout(Duration::from_secs(20), asked).await.context("tailscale did not answer; run the command yourself to see what it is waiting for")??;
+    run_tailscale(&program, args, Run::AsIs, Duration::from_secs(20)).await
+}
+
+/// How to run `tailscale`. `AsIs` is this account. The rest are for the one
+/// time it refuses, and a person has to say so.
+enum Run {
+    AsIs,
+    /// Passwordless. Fails at once if a password would be asked.
+    SudoN,
+    /// The system password dialog, on a machine that has a screen.
+    Pkexec,
+    /// A prompt in this terminal. Not for the TUI: it has the terminal already.
+    Sudo,
+}
+
+async fn run_tailscale(program: &std::path::Path, args: &[&str], how: Run, wait: Duration) -> Result<String> {
+    let mut cmd = match how {
+        Run::AsIs => tokio::process::Command::new(program),
+        Run::SudoN => {
+            let mut c = tokio::process::Command::new("sudo");
+            c.arg("-n").arg(program);
+            c
+        }
+        Run::Pkexec => {
+            // Its own agent asks in the terminal, which is the TUI's when there is one: only
+            // the dialog of the desktop is wanted, and failing that, sudo is tried in its turn.
+            let mut c = tokio::process::Command::new("pkexec");
+            c.arg("--disable-internal-agent").arg(program);
+            c
+        }
+        Run::Sudo => {
+            let mut c = tokio::process::Command::new("sudo");
+            c.arg(program);
+            c
+        }
+    };
+    cmd.args(args).kill_on_drop(true);
+    // A prompt in the terminal has to be seen, and the password is read from the
+    // terminal, not from a pipe. Capturing that would hide the question.
+    if matches!(how, Run::Sudo) {
+        cmd.stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit()).stderr(std::process::Stdio::inherit());
+        let status = tokio::time::timeout(wait, cmd.status()).await.context("tailscale did not answer; run the command yourself to see what it is waiting for")??;
+        if !status.success() {
+            bail!("sudo did not change tailscale");
+        }
+        return Ok(String::new());
+    }
+    // The others have nothing to read, and a closed stdin stops one that would sit there.
+    cmd.stdin(std::process::Stdio::null());
+    let out = tokio::time::timeout(wait, cmd.output()).await.context("tailscale did not answer; run the command yourself to see what it is waiting for")??;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Tailscale said this account may not change it. What it tells you to run, once,
+/// is `sudo tailscale set --operator=$USER`.
+fn needs_operator(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("access denied") || e.contains("checkprefs") || e.contains("set --operator")
+}
+
+fn account() -> Result<String> {
+    let name = std::env::var("USER").unwrap_or_default();
+    let name = if !name.is_empty() {
+        name
+    } else {
+        let out = std::process::Command::new("id").arg("-un").output()?;
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+        bail!("this account has no name tailscale can be told");
+    }
+    Ok(name)
+}
+
+/// The one command that makes later `tailscale serve` need no password.
+fn operator_command(user: &str) -> String {
+    format!("sudo tailscale set --operator={user}")
+}
+
+fn graphical() -> bool {
+    // A Mac has its screen unless it is being reached from another machine.
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none();
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn have(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(name).is_file()))
+}
+
+/// This account was not made tailscale's operator: why, and the one command left for a
+/// person to run. The window and the TUI show that command on a line of its own.
+#[derive(Debug)]
+pub struct NotOperator {
+    pub why: String,
+    pub command: String,
+}
+
+impl std::fmt::Display for NotOperator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. Run this once, then turn phones on again:\n\n    {}\n", self.why, self.command)
+    }
+}
+
+impl std::error::Error for NotOperator {}
+
+fn prompt_failed(said: &str, user: &str) -> NotOperator {
+    let why = if cancelled(said) {
+        "the password prompt was cancelled".to_string()
+    } else if said.is_empty() {
+        "tailscale was not changed".to_string()
+    } else {
+        said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(said).trim_end_matches('.').to_string()
+    };
+    NotOperator { why, command: operator_command(user) }
+}
+
+/// Make this account tailscale's operator, so `serve` can be run as the user from
+/// then on. A password is asked only when nothing quieter will do.
+async fn grant_operator(tty: bool) -> Result<()> {
+    let user = account()?;
+    let program = tailscale().context("tailscale is not installed here (https://tailscale.com/download)")?;
+    // The form tailscale itself prints: `set --operator=$USER`.
+    let flag = format!("--operator={user}");
+    let set = ["set", flag.as_str()];
+    let wait = Duration::from_secs(180);
+    if run_tailscale(&program, &set, Run::SudoN, Duration::from_secs(20)).await.is_ok() {
+        return Ok(());
+    }
+    if graphical() && have("pkexec") {
+        match run_tailscale(&program, &set, Run::Pkexec, wait).await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let said = format!("{e:#}");
+                // Cancelled or refused: do not ask a second time in the terminal.
+                // A dialog that could not be shown may still be asked there.
+                if cancelled(&said) || !tty {
+                    return Err(anyhow::Error::new(prompt_failed(&said, &user)));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if graphical() {
+        return mac_admin(&program, &set).await.map_err(|e| anyhow::Error::new(prompt_failed(&format!("{e:#}"), &user)));
+    }
+    if tty && std::io::stdin().is_terminal() {
+        return run_tailscale(&program, &set, Run::Sudo, wait).await.map(drop).map_err(|e| anyhow::Error::new(prompt_failed(&format!("{e:#}"), &user)));
+    }
+    Err(prompt_failed("no password prompt could be shown", &user).into())
+}
+
+fn cancelled(said: &str) -> bool {
+    let lower = said.to_ascii_lowercase();
+    lower.contains("dismiss") || lower.contains("not authorized") || lower.contains("cancel")
+}
+
+/// A single shell word. The Mac path can contain spaces; the account name cannot.
+#[cfg(target_os = "macos")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "macos")]
+async fn mac_admin(program: &std::path::Path, args: &[&str]) -> Result<()> {
+    let line = std::iter::once(shell_quote(&program.display().to_string())).chain(args.iter().copied().map(shell_quote)).collect::<Vec<_>>().join(" ");
+    let escaped = line.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("do shell script \"{escaped}\" with administrator privileges");
+    let asked = tokio::process::Command::new("osascript").args(["-e", &script]).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(180), asked).await.context("the password prompt was not answered")??;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 /// This machine's name on the tailnet, out of `tailscale status --json`.
@@ -610,9 +782,30 @@ pub fn serve_args(port: u16, on: bool) -> Vec<String> {
     if on { vec!["serve".into(), "--bg".into(), https, format!("http://127.0.0.1:{port}")] } else { vec!["serve".into(), https, "off".into()] }
 }
 
-pub async fn on_tailnet(port: u16, on: bool) -> Result<()> {
+/// Put the gateway on the tailnet, or take it off. True when this call is the
+/// one that made this account tailscale's operator.
+///
+/// `tailscale serve` is refused until then. The first time, that is asked for:
+/// a password dialog where there is a screen, sudo in a terminal where there
+/// is not. `tty` is whether this terminal may be used to ask. The window and
+/// the TUI pass false, because they already have the screen.
+pub async fn on_tailnet(port: u16, on: bool) -> Result<bool> {
+    put(port, on, std::io::stdin().is_terminal()).await
+}
+
+async fn put(port: u16, on: bool, tty: bool) -> Result<bool> {
     let args = serve_args(port, on);
-    ask_tailscale(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.map(drop)
+    let as_str: Vec<&str> = args.iter().map(String::as_str).collect();
+    match ask_tailscale(&as_str).await {
+        Ok(_) => Ok(false),
+        // Only to turn it on: nobody is asked for a password to take away what is not served.
+        Err(e) if on && needs_operator(&format!("{e:#}")) => {
+            grant_operator(tty).await?;
+            ask_tailscale(&as_str).await.context("this account can now tell tailscale, but putting narsil on the tailnet still failed")?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// What the QR code says: where to connect, and the code to be paired by.
@@ -707,8 +900,8 @@ fn refusal_said(refusal: &str) -> String {
 
 /// `/phone [on | off | pair | forget <phone>]`, as `narsil phone` does each: alone, how things stand.
 pub async fn asked(conn: &crate::client::Conn, arg: &str) -> Result<Answer> {
-    let by_hand = |port: u16, on: bool| format!("tailscale {}", serve_args(port, on).join(" "));
     let port_of = |v: &Value| v["port"].as_u64().unwrap_or_default() as u16;
+    let by_hand = |port: u16, on: bool| format!("tailscale {}", serve_args(port, on).join(" "));
     let (word, rest) = arg.trim().split_once(' ').map(|(w, r)| (w, r.trim())).unwrap_or((arg.trim(), ""));
     let (mut said, mut link, mut commands) = (String::new(), None, Vec::new());
     match (word, rest) {
@@ -719,20 +912,29 @@ pub async fn asked(conn: &crate::client::Conn, arg: &str) -> Result<Answer> {
                 bail!("{why}. Another port can be given in config.toml, under [phone]");
             }
             let port = port_of(&now);
-            said = match on_tailnet(port, true).await {
-                Ok(()) => "Paired phones can connect now, over your tailnet.".into(),
-                Err(e) => {
-                    let refusal = format!("{e:#}");
-                    commands = to_run(&refusal, by_hand(port, true));
-                    format!("One step is left. narsil is listening, but tailscale did not put it on your tailnet ({}).", refusal_said(&refusal))
-                }
+            // The window and the TUI have the screen. A sudo prompt in it would fight them;
+            // a dialog is used instead, and only a terminal of its own may ask in place.
+            said = match put(port, true, false).await {
+                Ok(false) => "Paired phones can connect now, over your tailnet.".into(),
+                Ok(true) => "Paired phones can connect now, over your tailnet. This account can tell tailscale itself from now on, so it will not ask again.".into(),
+                Err(e) => match e.downcast_ref::<NotOperator>() {
+                    Some(not) => {
+                        commands = vec![("Run this once in a terminal, then /phone on again".to_string(), not.command.clone())];
+                        format!("One step is left. narsil is listening, but this account may not tell tailscale to serve it ({}).", not.why)
+                    }
+                    None => {
+                        let refusal = format!("{e:#}");
+                        commands = to_run(&refusal, by_hand(port, true));
+                        format!("One step is left. narsil is listening, but tailscale did not put it on your tailnet ({}).", refusal_said(&refusal))
+                    }
+                },
             };
         }
         ("off", "") => {
             let now = conn.call(Command::PhoneTurn { on: false }).await?;
             let port = port_of(&now);
-            said = match on_tailnet(port, false).await {
-                Ok(()) => "Off: no phone can connect. Those that are paired stay so.".into(),
+            said = match put(port, false, false).await {
+                Ok(_) => "Off: no phone can connect. Those that are paired stay so.".into(),
                 Err(e) => {
                     commands = to_run(&format!("{e:#}"), by_hand(port, false));
                     "Off: no phone can connect. If tailscale was serving it, it still is, to nobody.".into()
@@ -903,6 +1105,17 @@ mod tests {
         let said = v.to_string();
         assert!(!said.contains(&key) && said.contains("masked by narsil"), "{said}");
         assert_eq!(v["n"], 3);
+    }
+
+    #[test]
+    fn only_a_refusal_to_change_tailscale_is_asked_for() {
+        let said = "Access denied: checkprefs access denied\n\nUse 'sudo tailscale set --operator=axjns'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.";
+        assert!(needs_operator(said));
+        assert!(!needs_operator("tailscale is not connected (it says \"NeedsLogin\"): sign in to it first"));
+        assert!(!needs_operator("tailscale is not installed here"));
+        assert!(cancelled("Request dismissed") && cancelled("Not authorized") && !cancelled("a password is required"));
+        assert_eq!(operator_command("axjns"), "sudo tailscale set --operator=axjns");
+        assert!(prompt_failed("Request dismissed", "axjns").why.contains("cancelled") && prompt_failed("Request dismissed", "axjns").command == "sudo tailscale set --operator=axjns");
     }
 
     #[test]

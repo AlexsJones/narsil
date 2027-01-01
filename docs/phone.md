@@ -21,7 +21,7 @@ narsil phone pair     # a QR code for the app to scan
 | | |
 | --- | --- |
 | `narsil phone` | Whether phones can connect, and which are paired |
-| `narsil phone on` | Turn it on. `--no-serve` leaves tailscale alone and prints the command it would have run |
+| `narsil phone on` | Turn it on. The first time, tailscale may ask for your password so this account can serve narsil itself; after that it does not. `--no-serve` leaves tailscale alone and prints the command it would have run |
 | `narsil phone off` | Turn it off and hang up on any phone connected. Those paired stay paired |
 | `narsil phone pair` | Show a QR code. It pairs one phone, once, within five minutes |
 | `narsil phone forget <name>` | Cut a phone off at once. It has to be paired again to come back |
@@ -58,6 +58,14 @@ on before a phone is paired: `/phone pair` says so, and does not turn it on by i
 - **In a session**, the menu has its plan and subagents, the model, compaction, and its name.
 
 The app is connected while it is open. It does not notify you of anything when it is not.
+
+### The first time, tailscale asks who you are
+
+`tailscale serve` is refused to an account that is not tailscale's *operator*. The first time that
+happens, narsil makes this account the operator (`tailscale set --operator=<you>`), which needs an
+administrator once: without a word where `sudo` asks for no password, else by the system's password
+dialog, else, for `narsil phone on` in a terminal, by `sudo` there. After that nothing is asked.
+Cancel it, or have no way to be asked (over ssh, say), and narsil shows the one command to run.
 
 ### Seeing that a phone is there
 
