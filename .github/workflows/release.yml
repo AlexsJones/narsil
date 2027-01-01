@@ -5,6 +5,7 @@ name: release
 # rehearsal: everything is built and packaged, nothing is published. Run by hand
 # on main with `publish` ticked it is a release of the version in Cargo.toml: the
 # tag is made here, once the Linux builds are done and before anything is published.
+# That last is what release-pr.yml does when its pull request is merged.
 on:
   push:
     tags: ["v*"]

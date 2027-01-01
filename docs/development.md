@@ -122,7 +122,22 @@ way, with a stand-in, so those tests need no host either; `[ssh] program` is how
 
 ## Releasing
 
-The git tag is the version. Put the version in `Cargo.toml` and `Cargo.lock` on `main`, then either:
+The git tag is the version, and a release is a pull request merged.
+
+While `main` holds anything that is not released, `.github/workflows/release-pr.yml` keeps one pull
+request open, *Version 0.N.0*, from the branch `release/next`. It puts the next version in
+`Cargo.toml` and `Cargo.lock` (the minor after the last release) and lists the commits the release
+will hold; every push to `main` makes it again on top of `main`. **Merging it is the release**: the
+workflow starts `release.yml` on `main` with *publish* ticked. For another version (a patch, or
+1.0.0), run *release pr* by hand from the Actions tab with that version, and the pull request is
+made again for it.
+
+The pull request is opened by GitHub Actions, so `ci` does not run on it: it changes two lines, and
+`main` beneath it has been tested. It needs *Allow GitHub Actions to create and approve pull
+requests* switched on in the repository's Actions settings.
+
+A release can still be made without it. Put the version in `Cargo.toml` and `Cargo.lock` on `main`,
+then either:
 
 - **From GitHub**: Actions, *release*, *Run workflow*, on `main` with *publish* ticked. It tags the
   commit with the version in `Cargo.toml` once the Linux builds are done, and releases it. It refuses, before
