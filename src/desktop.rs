@@ -889,6 +889,35 @@ async fn bar(app: AppHandle, desk: State<'_, Desk>, choices: Option<String>) -> 
     sheets::bar(&desk, &app, choices.as_deref()).await.map_err(said)
 }
 
+/// The directories that fit what has been typed after `/cd `, as the TUI completes them, and
+/// whether what is typed is itself one to work in. On another machine there is nothing to
+/// list from here: `away` says so.
+#[tauri::command]
+async fn directories(desk: State<'_, Desk>, typed: String) -> Result<Value, String> {
+    let here = desk.here().await;
+    if crate::remote::split(&here).is_some() {
+        return Ok(json!({ "here": here, "away": true, "items": [], "is_dir": false }));
+    }
+    // Off the thread that draws: a folder on a drive that does not answer is waited for.
+    let listed = tauri::async_runtime::spawn_blocking(move || {
+        let base = std::path::Path::new(&here);
+        let typed = typed.trim_start();
+        let is_dir = !typed.is_empty() && crate::tools::resolve(&here, typed).is_dir();
+        let mut items = crate::tui::complete::directories(typed, base);
+        // Up and home are a pick away where nothing has been typed yet.
+        if typed.is_empty() {
+            if base.parent().is_some() {
+                items.insert(0, "../".into());
+            }
+            items.push("~/".into());
+        }
+        json!({ "here": here, "away": false, "items": items, "is_dir": is_dir })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(listed)
+}
+
 /// How the daemon stands, for the light at the foot of the sidebar: whether it
 /// answers, which narsil it is and how long it has been up, and what there is to
 /// say of one that is not this version (it goes on as it was until it is restarted).
@@ -1085,7 +1114,7 @@ pub fn run(open: Open) -> Result<()> {
         .manage(desk)
         .invoke_handler(tauri::generate_handler![
             boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, daemon_state, update_check, update_run, reopen, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of,
-            welcome::setup_questions, welcome::setup_local, welcome::setup_models, welcome::setup_try, welcome::setup_keep, welcome::setup_folder
+            directories, welcome::setup_questions, welcome::setup_local, welcome::setup_models, welcome::setup_try, welcome::setup_keep, welcome::setup_folder
         ])
         .setup(move |app| {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
