@@ -215,3 +215,29 @@ async fn a_phone_hears_of_a_question_wherever_it_is_asked_and_answers_it() {
     }
     panic!("the command that was allowed did not run");
 }
+
+#[tokio::test]
+async fn a_phone_renames_a_session_and_deletes_one_that_is_not_at_work() {
+    let (narsil, port) = reachable();
+    let dir = narsil.dir("project");
+    let (mut phone, _) = pair(&narsil, port, "p").await;
+    let made = phone.call(json!({ "op": "session_create", "cwd": dir })).await.unwrap();
+    let sid = made["session"]["id"].as_str().unwrap().to_string();
+    phone.call(json!({ "op": "send", "session": sid, "text": script(&["!bash touch x", "!say done"]) })).await.unwrap();
+    let asked = phone.event("approval").await;
+    phone.call(json!({ "op": "session_rename", "id": sid, "title": " A better name\nand more" })).await.unwrap();
+    assert_eq!(phone.call(json!({ "op": "session_list" })).await.unwrap()[0]["title"], "A better name");
+    assert!(phone.call(json!({ "op": "session_rename", "id": sid, "title": " " })).await.is_err());
+
+    let no = phone.call(json!({ "op": "session_delete", "id": sid })).await.unwrap_err();
+    assert!(no.contains("at work"), "{no}");
+    phone.call(json!({ "op": "approve", "id": asked["event"]["id"], "decision": "deny" })).await.unwrap();
+    for _ in 0..100 {
+        if phone.call(json!({ "op": "session_delete", "id": sid })).await.is_ok() {
+            assert_eq!(phone.call(json!({ "op": "session_list" })).await.unwrap(), json!([]));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the session was not deleted once it had stopped");
+}

@@ -459,6 +459,8 @@ pub fn admit(cmd: &Command) -> Result<()> {
         | Command::SessionList { .. }
         | Command::SessionSearch { .. }
         | Command::SessionRead { .. }
+        | Command::SessionRename { .. }
+        | Command::SessionDelete { .. }
         | Command::Approvals
         | Command::Attach { .. }
         | Command::Interrupt { .. }
