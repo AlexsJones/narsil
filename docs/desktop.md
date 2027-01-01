@@ -100,7 +100,7 @@ with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl
   and `/logs` offer their choices in the bar itself.
 - **Sheets** where the TUI has a window: `/model`, `/providers`, `/usage`, `/stats`, `/trace`,
   `/packs`, `/sessions`, `/goals`, `/budget`, `/memory`, `/mcp`, `/agents`, `/doctor`, `/logs`,
-  `/config`, `/keys`, `/help`, `/theme`, `/files`, `/ssh`, `/vault`, `/kubeconfig`, `/kubenodes`.
+  `/config`, `/keys`, `/help`, `/theme`, `/files`, `/ssh`, `/vault`, `/phone`, `/kubeconfig`, `/kubenodes`.
 - **Themes.** The TUI's twelve and the system's own light and dark. A theme is tried on as the light
   moves over it and kept with Enter or a click; it is kept in `config.toml`, so the TUI wears it too.
 - **The sessions**, down the left, and slid away with Ctrl+B (⌘B) or the button at the head of

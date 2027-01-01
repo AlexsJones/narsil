@@ -571,31 +571,164 @@ pub fn link(host: &str, port: u16, code: &str) -> String {
     format!("narsil://pair?host={host}&port={port}&code={code}")
 }
 
-/// A QR code for a terminal, two modules to a character. Its colours are given, since one
-/// drawn in the terminal's own is inside out on a dark one, and some cameras will not read that.
-pub fn qr(text: &str) -> Result<String> {
+/// The dark modules of the QR code that says `text`, a row at a time, with the clear border
+/// of two around it that a camera looks for.
+pub fn modules(text: &str) -> Result<Vec<Vec<bool>>> {
     let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L).map_err(|e| anyhow::anyhow!("making the QR code: {e}"))?;
     let (width, dark) = (code.width() as i64, code.to_colors());
     let at = |x: i64, y: i64| (0..width).contains(&x) && (0..width).contains(&y) && dark[(y * width + x) as usize] == qrcode::Color::Dark;
-    let mut out = String::new();
-    for y in (-2..width + 2).step_by(2) {
-        out.push_str("\x1b[38;2;0;0;0;48;2;255;255;255m");
-        for x in -2..width + 2 {
-            out.push(match (at(x, y), at(x, y + 1)) {
+    Ok((-2..width + 2).map(|y| (-2..width + 2).map(|x| at(x, y)).collect()).collect())
+}
+
+/// The code as lines of text, two modules to a character: to be drawn black on white.
+pub fn qr_rows(text: &str) -> Result<Vec<String>> {
+    let grid = modules(text)?;
+    let row = |upper: &[bool], lower: Option<&Vec<bool>>| -> String {
+        upper
+            .iter()
+            .enumerate()
+            .map(|(x, up)| match (*up, lower.is_some_and(|l| l[x])) {
                 (true, true) => '█',
                 (true, false) => '▀',
                 (false, true) => '▄',
                 (false, false) => ' ',
-            });
+            })
+            .collect()
+    };
+    Ok(grid.chunks(2).map(|pair| row(&pair[0], pair.get(1))).collect())
+}
+
+/// A QR code for a terminal. Its colours are given, since one drawn in the terminal's own is
+/// inside out on a dark one, and some cameras will not read that.
+pub fn qr(text: &str) -> Result<String> {
+    Ok(qr_rows(text)?.iter().map(|row| format!("\x1b[38;2;0;0;0;48;2;255;255;255m{row}\x1b[0m\n")).collect())
+}
+
+/// The code as a picture, for a page to show: black on white whatever the page's colours.
+pub fn qr_svg(text: &str) -> Result<String> {
+    let grid = modules(text)?;
+    let side = grid.len();
+    let mut path = String::new();
+    for (y, row) in grid.iter().enumerate() {
+        for (x, _) in row.iter().enumerate().filter(|(_, dark)| **dark) {
+            path.push_str(&format!("M{x} {y}h1v1h-1z"));
         }
-        out.push_str("\x1b[0m\n");
     }
-    Ok(out)
+    Ok(format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {side} {side}' width='{px}' height='{px}' shape-rendering='crispEdges'><rect width='{side}' height='{side}' fill='white'/><path d='{path}' fill='black'/></svg>",
+        px = side * 6
+    ))
+}
+
+// ---- /phone: the same from inside narsil, in the TUI and in the window --------------
+
+/// What came of `/phone`: what to say of it, how things stand now, and a link to pair by
+/// when one was asked for.
+pub struct Answer {
+    pub said: String,
+    pub status: Value,
+    pub link: Option<String>,
+}
+
+/// `/phone [on | off | pair | forget <phone>]`, as `narsil phone` does each: alone, how things stand.
+pub async fn asked(conn: &crate::client::Conn, arg: &str) -> Result<Answer> {
+    let by_hand = |port: u16, on: bool| format!("tailscale {}", serve_args(port, on).join(" "));
+    let port_of = |v: &Value| v["port"].as_u64().unwrap_or_default() as u16;
+    let (word, rest) = arg.trim().split_once(' ').map(|(w, r)| (w, r.trim())).unwrap_or((arg.trim(), ""));
+    let (mut said, mut link) = (String::new(), None);
+    match (word, rest) {
+        ("" | "status", "") => {}
+        ("on", "") => {
+            let now = conn.call(Command::PhoneTurn { on: true }).await?;
+            if let Some(why) = now["trouble"].as_str().filter(|t| !t.is_empty()) {
+                bail!("{why}. Another port can be given in config.toml, under [phone]");
+            }
+            let port = port_of(&now);
+            said = match on_tailnet(port, true).await {
+                Ok(()) => "Paired phones can connect now, over your tailnet.".into(),
+                Err(e) => format!("narsil is listening, and tailscale did not put it on your tailnet: {e:#}. Once tailscale is ready, run: {}", by_hand(port, true)),
+            };
+        }
+        ("off", "") => {
+            let now = conn.call(Command::PhoneTurn { on: false }).await?;
+            let port = port_of(&now);
+            said = match on_tailnet(port, false).await {
+                Ok(()) => "Off: no phone can connect. Those that are paired stay so.".into(),
+                Err(_) => format!("Off: no phone can connect. If tailscale was serving it, this takes that away: {}", by_hand(port, false)),
+            };
+        }
+        ("pair", "") => {
+            if conn.call(Command::PhoneStatus).await?["listening"] != json!(true) {
+                bail!("phones cannot connect yet: /phone on lets them, and then /phone pair");
+            }
+            // Before a code is made: one that cannot be shown would only replace one that was.
+            let host = tailnet_name().await.context("finding this machine's name on the tailnet")?;
+            let got = conn.call(Command::PhonePair).await?;
+            link = Some(self::link(&host, port_of(&got), got["code"].as_str().unwrap_or_default()));
+            said = "Scan this in the narsil app. It works once, for five minutes, and lets that phone have the agent do anything it can do here.".into();
+        }
+        ("forget", who) if !who.is_empty() => {
+            let gone = conn.call(Command::PhoneForget { phone: who.to_string() }).await?;
+            said = format!("Forgot {}: it is cut off, and cannot come back without pairing again.", gone["name"].as_str().unwrap_or(who));
+        }
+        _ => bail!("/phone shows how things stand; /phone on, /phone off, /phone pair and /phone forget <phone> change them"),
+    }
+    Ok(Answer { said, status: conn.call(Command::PhoneStatus).await?, link })
+}
+
+/// How things stand, in a line: whether phones can connect.
+pub fn standing(status: &Value) -> String {
+    match (status["on"].as_bool(), status["trouble"].as_str().unwrap_or_default()) {
+        (Some(true), "") => format!("On: paired phones can connect (127.0.0.1:{}, over your tailnet)", status["port"]),
+        (Some(true), why) => format!("On, but {why}"),
+        _ => "Off: no phone can connect".into(),
+    }
+}
+
+/// The phones that are paired: each one's id, its name, and when it was last here.
+pub fn paired(status: &Value) -> Vec<(String, String, String)> {
+    let phones = status["phones"].as_array().cloned().unwrap_or_default();
+    phones
+        .iter()
+        .map(|p| {
+            let seen = if p["connected"] == true { "connected".to_string() } else { format!("seen {} ago", crate::util::fmt_age(p["last_seen"].as_i64().unwrap_or(0))) };
+            (p["id"].as_str().unwrap_or_default().to_string(), p["name"].as_str().unwrap_or_default().to_string(), seen)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_code_is_the_same_in_a_terminal_a_window_and_a_page() {
+        let link = link("box.tail0000.ts.net", 4517, "0123456789abcdef0123456789abcdef");
+        let grid = modules(&link).unwrap();
+        let side = grid.len();
+        assert!(grid.iter().all(|row| row.len() == side), "square");
+        // The clear border, and the corner a camera finds the code by.
+        assert!(grid[0].iter().chain(&grid[1]).all(|dark| !dark) && grid.iter().all(|row| !row[0] && !row[1]));
+        assert!(grid[2][2..9].iter().all(|dark| *dark));
+        let rows = qr_rows(&link).unwrap();
+        assert_eq!(rows.len(), side.div_ceil(2));
+        assert!(rows.iter().all(|row| row.chars().count() == side));
+        assert_eq!(qr(&link).unwrap().lines().count(), rows.len());
+        let svg = qr_svg(&link).unwrap();
+        let dark = grid.iter().flatten().filter(|d| **d).count();
+        assert_eq!(svg.matches("h1v1h-1z").count(), dark);
+        assert!(svg.contains(&format!("viewBox='0 0 {side} {side}'")) && svg.contains("fill='white'"));
+    }
+
+    #[test]
+    fn how_things_stand_is_said_in_a_line_and_a_row_a_phone() {
+        assert_eq!(standing(&json!({ "on": false, "port": 4517, "trouble": "" })), "Off: no phone can connect");
+        assert!(standing(&json!({ "on": true, "port": 4517, "trouble": "" })).starts_with("On: paired phones can connect (127.0.0.1:4517"));
+        assert_eq!(standing(&json!({ "on": true, "port": 4517, "trouble": "the port is taken" })), "On, but the port is taken");
+        let phones = paired(&json!({ "phones": [{ "id": "p1", "name": "Alex's phone", "last_seen": now(), "connected": true }] }));
+        assert_eq!(phones, vec![("p1".to_string(), "Alex's phone".to_string(), "connected".to_string())]);
+        assert!(paired(&json!({})).is_empty());
+    }
 
     fn somewhere() -> (std::path::PathBuf, Paths) {
         let dir = std::env::temp_dir().join(format!("narsil-phone-{}-{}", std::process::id(), crate::util::new_id()));
