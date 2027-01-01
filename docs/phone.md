@@ -1,13 +1,14 @@
 # narsil from a phone
 
-> The app is not out yet. This is narsil's side of it: how a phone is let in, and the protocol the app
-> speaks.
-
 A phone that is paired with narsil can read its sessions, talk in them, stop them, and say yes or no
 to what the agent asks. It reaches your machine over your own [Tailscale](https://tailscale.com)
 network, so nothing is opened to the internet and nobody else's server is in between.
 
 ## Turning it on
+
+Put the app on the phone. It is for Android 8 and later, and for now a preview: open
+[narsil.apk](https://github.com/AlexsJones/narsil/raw/android-preview/narsil.apk) on the phone and
+allow the browser to install it. A newer one installs over it.
 
 You need Tailscale on this machine and on the phone, signed in to the same tailnet, with MagicDNS and
 HTTPS certificates turned on for it.
@@ -41,6 +42,19 @@ It is off until you turn it on. A machine that is asleep cannot be reached.
 In the window the sheet has a button for each, and *Forget* beside each phone. The gateway has to be
 on before a phone is paired: `/phone pair` says so, and does not turn it on by itself.
 
+## Using it
+
+- **Sessions.** The same ones as on the computer, latest first, with what is at work and what waits
+  for you at the top. Hold one to rename or delete it.
+- **Talking.** What you send goes to the agent on your computer, which does it there: runs commands,
+  edits files, and answers on both. Send more while it works to add to what it is doing, or stop it.
+- **Questions.** When it asks before a command, the whole command is shown, with Allow and Deny.
+- **New session.** Say what to do and in which folder of the computer. *Keep going until it is done*
+  makes it a [goal](goals.md).
+- **In a session**, the menu has its plan and subagents, the model, compaction, and its name.
+
+The app is connected while it is open. It does not notify you of anything when it is not.
+
 ## What keeps others out
 
 - narsil listens on `127.0.0.1` only. `tailscale serve` puts that on your tailnet, encrypted.
@@ -62,7 +76,7 @@ A goal started from a phone works unattended, as any goal does (`goal_mode` unde
 
 ## The protocol
 
-For whoever writes the other end. It is the protocol of narsil's own socket
+For whoever writes another app. The one above is in [`android/`](../android). It is the protocol of narsil's own socket
 ([`src/proto.rs`](../src/proto.rs)) over a WebSocket: one JSON object to a text message.
 
 ### Pairing and connecting
