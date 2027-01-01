@@ -161,6 +161,9 @@ with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl
   are for clicking: the model opens the choosing of another, and the directory opens the system's
   own window for choosing one (as `/cd` with nothing after it does). With no session yet, the
   directory chosen is where the next one will work.
+- **Typing a directory.** After `/cd ` the bar lists the folders that fit what is typed, from where
+  the session works now (`../` and `~/` among them). Tab completes the one the light is on, Enter
+  goes into it, and Enter on *Work in …* moves there. *Choose a folder…* is the system's window.
 - **Tabs.** Ctrl+T (⌘T) opens another, Ctrl+W closes the one in front (its session goes on), and
   Ctrl+Tab or Ctrl+1…9 go between them; Ctrl+click or middle-click a session to open it in a tab of
   its own. A tab shows when its session is working. They are kept for the next opening. While the

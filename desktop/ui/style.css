@@ -554,6 +554,9 @@ main > header {
 .tab.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .tab.crumb { color: var(--text); font-weight: 600; }
 .tab.crumb::before { content: "‹ "; color: var(--soft); }
+/* Beside the crumb of /cd: where the session works now, which is what a path typed starts from. */
+.cd-from { flex: 1; min-width: 0; align-self: center; padding: 0 8px; overflow: hidden; direction: rtl; text-align: left; color: var(--soft); font: 11.5px/1.6 var(--mono); text-overflow: ellipsis; white-space: nowrap; }
+.pick.dir b { font-family: var(--mono); font-weight: 500; }
 /* The sections are made again with every letter typed: they do not come in anew each time. */
 #super-tabs .tab { animation: none; }
 
@@ -597,6 +600,8 @@ main > header {
 .pick.on.off .args, .pick.on.off .does, .pick.on.off .now { color: var(--soft); }
 .pick.no { animation: nudge 0.18s; }
 .pick.nothing { grid-template-columns: 1fr; color: var(--soft); padding: 14px 10px; }
+/* There is nothing in it to take, so the light does not go on it. */
+.pick.nothing.on { background: none; color: var(--soft); box-shadow: none; }
 
 #super-foot { flex: none; display: flex; gap: 14px; padding: 6px 14px 7px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; white-space: nowrap; overflow: hidden; }
 #super-foot kbd { font: inherit; color: var(--soft); padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; margin-right: 4px; }

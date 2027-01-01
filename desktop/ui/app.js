@@ -1943,6 +1943,8 @@ const bar = {
   info: { off: {}, state: {} },
   // The choices of each chooser, once asked for.
   choices: {},
+  // The directories that fit what is typed after /cd: what was typed, and what narsil found.
+  dirs: { typed: null, found: null, before: null },
   // What was in the message box before the bar was called up over it.
   draft: null,
 };
@@ -1950,6 +1952,9 @@ const bar = {
 // What the message box says the bar should show: nothing; the commands, searched
 // by `query`; or the choices of `cmd`, searched by `query`.
 function reading() {
+  // A directory may have spaces in it: everything after `/cd ` is the directory.
+  const cd = $("input").value.match(/^\/cd\s+(.*)$/);
+  if (cd && !cd[1].includes("\n")) return { level: "dirs", cmd: "/cd", typed: cd[1], query: cd[1] };
   const m = $("input").value.match(/^(\/\S*)(?:(\s+)(\S*))?$/);
   if (!m) return null;
   if (m[2] === undefined) return { level: "commands", query: m[1].slice(1).toLowerCase() };
@@ -2010,7 +2015,29 @@ function commandPick(c, section, match) {
   };
 }
 
+// The directories to go to: where what is typed leads, then the folders that fit it.
+function dirPicks(want) {
+  // (The list before is not trusted to say that what is typed now is a directory.)
+  const found = bar.dirs.found || (bar.dirs.before && { ...bar.dirs.before, is_dir: false });
+  const picks = [];
+  if (!want.typed) picks.push({ kind: "choice", name: "Choose a folder…", does: "in the system's own window", glyph: "…", run: "/cd" });
+  if (!found) return [...picks, { kind: "nothing", name: "Listing…" }];
+  if (found.away) return [{ kind: "nothing", name: "Type a directory of that machine, then Enter" }];
+  if (found.is_dir) picks.unshift({ kind: "choice", name: `Work in ${want.typed}`, does: "narsil works there from now on", glyph: "↵", run: `/cd ${want.typed}` });
+  // What has been typed of the name being looked for is lit in each that fits.
+  const from = want.typed.lastIndexOf("/") + 1;
+  const typedName = want.typed.length - from;
+  for (const dir of found.items) {
+    const name = dir.slice(from);
+    const at = dir.toLowerCase().startsWith(want.typed.toLowerCase()) ? Array.from({ length: typedName }, (_, i) => i) : [];
+    picks.push({ kind: "dir", name, at, glyph: "▸", does: dir === "../" ? "the folder above" : dir === "~/" ? "your home folder" : "", dir });
+  }
+  if (!picks.length) picks.push({ kind: "nothing", name: `No folder here starts with ${want.typed.slice(from)}` });
+  return picks;
+}
+
 function barPicks(want) {
+  if (want.level === "dirs") return dirPicks(want);
   if (want.level === "choices") {
     const found = bar.choices[want.cmd];
     const picks = [];
@@ -2108,7 +2135,9 @@ function light(i) {
 
 function foot(want) {
   const keys =
-    want.level === "choices"
+    want.level === "dirs"
+      ? [["↑↓", "choose"], ["↵", "go in, or work there"], ["tab", "complete"], ["esc", "back"]]
+      : want.level === "choices"
       ? [["↑↓", "choose"], ["↵", "use it"], ["esc", "back"]]
       : want.query
         ? [["↑↓", "move"], ["↵", "run"], ["tab", "complete"], ["esc", "close"]]
@@ -2141,6 +2170,7 @@ function superBar() {
     bar.open = true;
     bar.section = 0;
     bar.choices = {};
+    bar.dirs = { typed: null, found: null, before: null };
     // How things stand is asked each time the bar comes up. It is drawn at once with what
     // was last known, and again only if that has changed, so nothing is waited for.
     invoke("bar", {}).then((info) => {
@@ -2164,8 +2194,38 @@ function superBar() {
     );
   }
 
+  if (want.level === "dirs" && bar.dirs.typed !== want.typed) {
+    // Asked at each letter; an answer to what is no longer typed is let go. What was listed
+    // for the letters before stays in sight until the new list is here, so the rows do not blink.
+    const typed = want.typed;
+    bar.dirs = { typed, found: null, before: bar.dirs.found || bar.dirs.before };
+    invoke("directories", { typed }).then(
+      (found) => {
+        if (bar.dirs.typed !== typed) return;
+        bar.dirs.found = found;
+        if (bar.open) superBar();
+      },
+      () => {
+        if (bar.dirs.typed !== typed) return;
+        bar.dirs.found = { here: "", items: [], is_dir: false, away: false };
+        if (bar.open) superBar();
+      },
+    );
+  }
+
   const tabs = $("super-tabs");
-  if (want.level === "choices") {
+  if (want.level === "dirs") {
+    const crumb = el("button", "tab crumb", "/cd");
+    crumb.type = "button";
+    crumb.onmousedown = (e) => {
+      e.preventDefault();
+      setInput("/");
+    };
+    // Cut at its start when it is too long for the row: the end of a path is what tells it apart.
+    const here = el("span", "cd-from", `\u200e${(bar.dirs.found || bar.dirs.before)?.here || ""}`);
+    here.title = "Where this session works now";
+    tabs.replaceChildren(crumb, here);
+  } else if (want.level === "choices") {
     const crumb = el("button", "tab crumb", want.cmd);
     crumb.type = "button";
     crumb.onmousedown = (e) => {
@@ -2193,7 +2253,7 @@ function superBar() {
   }
 
   bar.picks = barPicks(want);
-  const shape = `${want.level}:${want.cmd || ""}:${want.query ? "search" : bar.section}:${bar.choices[want.cmd] ? "known" : ""}`;
+  const shape = want.level === "dirs" ? `dirs:${want.typed}` : `${want.level}:${want.cmd || ""}:${want.query ? "search" : bar.section}:${bar.choices[want.cmd] ? "known" : ""}`;
   const list = $("super-list");
   const changed = shape !== bar.shape;
   list.replaceChildren(...bar.picks.map(pickRow));
@@ -2225,6 +2285,11 @@ function takePick() {
   if (p.kind === "session") {
     closeBar();
     open(p.id);
+    return;
+  }
+  if (p.kind === "dir") {
+    // Into the folder: it is what is typed now, and its own folders are listed.
+    setInput(`/cd ${p.dir}`);
     return;
   }
   if (p.kind === "choice") {
@@ -2277,12 +2342,15 @@ function barKey(e) {
   } else if (e.key === "Tab") {
     const p = bar.picks[bar.pick];
     if (p?.kind === "command") setInput(`${p.name} `);
+    else if (p?.kind === "dir") setInput(`/cd ${p.dir}`);
+    // The first folder that fits, when the light is on "Work in…" and there is more to type.
+    else if (want.level === "dirs" && bar.picks.some((q) => q.kind === "dir")) setInput(`/cd ${bar.picks.find((q) => q.kind === "dir").dir}`);
     else if (p?.kind === "choice" && p.run.includes(" ")) setInput(p.run);
     else shake();
   } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     takePick();
   } else if (e.key === "Escape") {
-    if (want.level === "choices") setInput("/");
+    if (want.level === "choices" || want.level === "dirs") setInput("/");
     else closeBar();
   } else {
     return false;
