@@ -48,6 +48,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +56,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -168,15 +170,28 @@ private fun Transcript(c: Conversation, desk: Desk, modifier: Modifier) {
     val items = remember(c) { c.items.asReversed() }
     val atTop by remember { derivedStateOf { (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= list.layoutInfo.totalItemsCount - 4 } }
     LaunchedEffect(atTop, c.first) { if (atTop && c.more) desk.earlier() }
+    // A list keeps in place what it shows when something is put in before it, which would leave each new
+    // reply out of sight. So at the end it is held to the end, and only a finger takes it from there.
+    var following by remember { mutableStateOf(true) }
+    LaunchedEffect(list) {
+        snapshotFlow { list.isScrollInProgress to list.canScrollBackward }.collect { (moving, below) -> if (moving || !below) following = !below }
+    }
     val mine = c.sending.size
-    LaunchedEffect(mine) { if (mine > 0) list.animateScrollToItem(0) }
-    LazyColumn(modifier.fillMaxSize(), list, contentPadding = PaddingValues(16.dp), reverseLayout = true, verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)) {
-        items(c.approvals, key = { "a" + it.id }) { a -> ApprovalCard(a, null, { desk.answer(a, it) }) }
-        if (c.running && c.approvals.isEmpty() && c.writing.isBlank() && items.none { it is Item.Tool && it.running }) item("working") {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) { Dot(tints.busy, "Working", pulsing = true); Text("Working", color = tints.soft, style = MaterialTheme.typography.bodyMedium) }
+    LaunchedEffect(mine) { if (mine > 0) { following = true; list.requestScrollToItem(0) } }
+    SideEffect { if (following && !list.isScrollInProgress) list.requestScrollToItem(0) }
+    val scope = rememberCoroutineScope()
+    Box(modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(16.dp), reverseLayout = true, verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)) {
+            items(c.approvals, key = { "a" + it.id }) { a -> ApprovalCard(a, null, { desk.answer(a, it) }) }
+            if (c.running && c.approvals.isEmpty() && c.writing.isBlank() && items.none { it is Item.Tool && it.running }) item("working") {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) { Dot(tints.busy, "Working", pulsing = true); Text("Working", color = tints.soft, style = MaterialTheme.typography.bodyMedium) }
+            }
+            items(items, key = { it.key }, contentType = { it::class }) { Shown(it) }
+            if (c.more) item("more") { Box(Modifier.fillMaxWidth(), Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) } }
         }
-        items(items, key = { it.key }, contentType = { it::class }) { Shown(it) }
-        if (c.more) item("more") { Box(Modifier.fillMaxWidth(), Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) } }
+        if (!following) Surface(Modifier.align(Alignment.BottomCenter).padding(10.dp), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest, shadowElevation = 3.dp) {
+            Act(R.drawable.ic_down, "Go to the latest", Modifier.size(40.dp)) { scope.launch { list.animateScrollToItem(0) } }
+        }
     }
 }
 

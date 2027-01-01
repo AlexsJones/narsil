@@ -15,7 +15,7 @@ I'd take the first. Shall I?
 ? imports
 !say Nothing to tidy: every import in `tests/test_login.py` is used.
 ====
-? release notes
+? Release notes
 !bash git log --oneline -5 ;; !say Written to `NOTES.md`.
 ====
 ? disk
