@@ -71,7 +71,7 @@ private fun motion(): Boolean {
 /** A question from the agent, with its yes and its no. What would be run is shown whole. */
 @Composable
 fun ApprovalCard(a: Approval, where: String?, onAnswer: (Boolean) -> Unit, modifier: Modifier = Modifier, onOpen: (() -> Unit)? = null) {
-    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = tints.busy.copy(alpha = 0.12f), onClick = onOpen ?: {}, enabled = onOpen != null) {
+    Surface(onClick = onOpen ?: {}, modifier = modifier.fillMaxWidth(), enabled = onOpen != null, shape = RoundedCornerShape(14.dp), color = tints.busy.copy(alpha = 0.12f)) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Dot(tints.busy, "Waiting for you")
