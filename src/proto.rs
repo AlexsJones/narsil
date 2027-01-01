@@ -46,6 +46,11 @@ pub enum Command {
         #[serde(default)]
         limit: i64,
     },
+    /// Call a session something else.
+    SessionRename { id: String, title: String },
+    /// Delete a session, with its subagents and all that is theirs. Refused while any of them
+    /// is at work. A goal it was working on is cancelled. The files it changed stay.
+    SessionDelete { id: String },
     /// Everything that waits for a yes or a no, in every session (`[Asked]`).
     Approvals,
     /// Receive live events for this session tree. One attachment per connection.

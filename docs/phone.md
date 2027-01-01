@@ -107,6 +107,7 @@ What happens meanwhile is pushed, with no request:
 | `session_search` | `query` | Sessions in which every word was said |
 | `session_create` | `cwd`, `title`, `model` | A new session in a directory of the computer |
 | `session_read` | `id`, `after`, `before`, `limit` | The session and a part of its messages |
+| `session_rename`, `session_delete` | `id`, `title`; `id` | Delete is refused while the session is at work |
 | `attach` | `id` | Be pushed this session's events. One at a time |
 | `send` | `session`, `text`, `pictures` | Say something. `pictures` is `[{ "name", "data" }]`, `data` in base64 |
 | `interrupt`, `resume`, `compact` | `session` | |

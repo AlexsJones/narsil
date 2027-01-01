@@ -568,6 +568,37 @@ async fn handle(
             let found = store.sessions_saying(&words, 30)?;
             Ok(json!(found.into_iter().map(|(s, message, said)| json!({ "session": s, "message": message, "said": said })).collect::<Vec<_>>()))
         }
+        Command::SessionRename { id, title } => {
+            let id = store.resolve_session(&id)?;
+            let title = crate::util::first_line(title.trim(), 200);
+            if title.is_empty() {
+                bail!("a session needs a name");
+            }
+            store.set_title(&id, &title)?;
+            engine.emit(&store.require_session(&id)?, Event::SessionChanged);
+            Ok(Value::Null)
+        }
+        Command::SessionDelete { id } => {
+            let id = store.resolve_session(&id)?;
+            let session = store.require_session(&id)?;
+            let mut family = vec![id.clone()];
+            let mut at = 0;
+            while at < family.len() {
+                family.extend(store.children(&family[at])?.into_iter().map(|c| c.id));
+                at += 1;
+            }
+            if family.iter().any(|id| engine.is_running(id)) {
+                bail!("that session is at work: stop it first, then delete it");
+            }
+            // A goal still to be worked on would only begin again in a new session.
+            if let Some(goal) = session.goal_id.as_ref().and_then(|g| store.goal_get(g).ok().flatten())
+                && !matches!(goal.status.as_str(), "completed" | "cancelled")
+            {
+                engine.set_goal_status(&goal.id, "cancelled", "cancelled by the user")?;
+            }
+            store.delete_session(&id)?;
+            Ok(Value::Null)
+        }
         Command::Approvals => {
             let asked = engine.all_approvals().into_iter().map(|(root, approval)| {
                 let s = store.require_session(&root)?;
