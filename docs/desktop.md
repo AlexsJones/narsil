@@ -81,7 +81,7 @@ the daemon is restarted on them. If `narsil setup` is run in a terminal meanwhil
 that when it is next in front, and stops asking. Changing sudo's own rules needs a password, so that
 part is left to `narsil setup`.
 
-`/setup` (or `/wizard`) opens the same page on a narsil that is set up, to change any of it. The
+`/wizard` (or `/setup`) opens the same page on a narsil that is set up, to change any of it. The
 backend, the model, the permissions and the vault in use are what it starts from, and a key saved
 before need not be typed again. Cancel or Esc leaves it with nothing changed; at the last step the
 answers are saved and the daemon restarted on them, as the first time.

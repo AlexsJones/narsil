@@ -781,7 +781,7 @@ impl Tabs {
                     self.cfg = cfg;
                 }
             }
-            Ok(Ok(_)) => self.app().note("narsil setup was left before its end: whatever it had not yet saved is as it was. /setup asks again."),
+            Ok(Ok(_)) => self.app().note("narsil setup was left before its end: whatever it had not yet saved is as it was. /wizard asks again."),
             Ok(Err(e)) => self.app().error(format!("could not run narsil setup: {e}")),
             Err(e) => self.app().error(format!("{e}")),
         }
@@ -4172,8 +4172,8 @@ impl App {
                 self.flash("restarting the daemon…");
                 self.want_restart = true;
             }
-            // By the name such a thing often goes by, too.
-            "/setup" | "/wizard" => self.want_setup = true,
+            // By the name of the command that does it in a terminal, too.
+            "/wizard" | "/setup" => self.want_setup = true,
             "/back" => self.back().await,
             "/cd" => {
                 if arg.is_empty() {
