@@ -18,6 +18,8 @@ link=$("$NARSIL_BIN" phone pair --host 10.0.2.2 | grep -o 'narsil://pair[^ ]*')
 cd - > /dev/null
 
 adb shell cmd uimode night no
+# The keyboard on the screen, as on a phone, though the emulator has one of its own.
+adb shell settings put secure show_ime_with_hard_keyboard 1
 adb install -r -t app/build/outputs/apk/debug/app-debug.apk
 adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 # (am says 0 whatever came of the tests: what it prints is what tells.)
