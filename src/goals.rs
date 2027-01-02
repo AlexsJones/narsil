@@ -83,10 +83,19 @@ pub async fn supervise(engine: Arc<Engine>, shutdown: CancellationToken) {
 
 /// The session a goal works in, made if it has none: briefed with the objective and
 /// with what memory holds on it.
+///
+/// A new goal is asked after from two sides at once: by whoever added it, who wants a
+/// session to open, and by the supervisor, which has seen it and means to work on it.
+/// They must be given the same one. So the asking is done one at a time, and the goal's
+/// session is read from the store here, not taken from `goal`, which either side read
+/// before the other had made it.
 pub fn ensure_session(engine: &Arc<Engine>, goal: &Goal) -> Result<String> {
-    if let Some(sid) = &goal.session_id {
-        if engine.store.get_session(sid)?.is_some() {
-            return Ok(sid.clone());
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let has = engine.store.goal_get(&goal.id)?.and_then(|now| now.session_id).or_else(|| goal.session_id.clone());
+    if let Some(sid) = has {
+        if engine.store.get_session(&sid)?.is_some() {
+            return Ok(sid);
         }
     }
     let cfg = engine.cfg();
@@ -102,8 +111,9 @@ pub fn ensure_session(engine: &Arc<Engine>, goal: &Goal) -> Result<String> {
     })?;
     let brief = [Block::Text { text: context::goal_brief(&goal.id, &goal.objective) }];
     engine.store.append_message(&session.id, Role::User, MsgKind::Message, &brief)?;
-    engine.recall_note(&session, &goal.objective);
     engine.store.goal_set_session(&goal.id, &session.id)?;
+    // Looking through memory and the vault can take seconds, on a drive that is slow to answer.
+    engine.recall_note(&session, &goal.objective);
     Ok(session.id)
 }
 
@@ -273,5 +283,37 @@ async fn drive(engine: &Arc<Engine>, goal_id: &str, cancel: &CancellationToken) 
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Paths, ProviderConfig};
+    use crate::store::Store;
+
+    #[test]
+    fn a_goal_asked_after_from_two_sides_at_once_has_one_session() {
+        let dir = std::env::temp_dir().join(format!("narsil-goal-{}-{}", std::process::id(), crate::util::new_id()));
+        let paths = Paths { config_dir: dir.join("config"), data_dir: dir.join("data"), state_dir: dir.join("state"), runtime_dir: dir.join("run") };
+        let mut cfg = Config::default();
+        cfg.providers.insert("p".into(), ProviderConfig::default());
+        let engine = Engine::new(paths, cfg, Store::open_memory().unwrap());
+        // As it is read by whoever added it and by the supervisor: before it has a session.
+        let goal = engine.store.goal_create("tidy the harbour wall", "/w", "p/m").unwrap();
+        assert!(goal.session_id.is_none());
+
+        let sides: Vec<_> = (0..4)
+            .map(|_| {
+                let (engine, goal) = (engine.clone(), goal.clone());
+                std::thread::spawn(move || ensure_session(&engine, &goal).unwrap())
+            })
+            .collect();
+        let given: Vec<String> = sides.into_iter().map(|side| side.join().unwrap()).collect();
+        assert!(given.iter().all(|sid| *sid == given[0]), "{given:?}");
+        // And asked again with what was read before, it is still that one.
+        assert_eq!(ensure_session(&engine, &goal).unwrap(), given[0]);
+        assert_eq!(engine.store.goal_get(&goal.id).unwrap().unwrap().session_id.as_deref(), Some(given[0].as_str()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
