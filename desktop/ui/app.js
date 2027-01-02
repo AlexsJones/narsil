@@ -796,7 +796,11 @@ async function readVault() {
   vault.notes = found.notes || [];
   if (!found.there) {
     $("vault-count").textContent = "out of reach";
-    $("vault-list").replaceChildren(el("div", "none", "The vault cannot be reached just now."));
+    // Why, a way to look again and where it is set are in /vault.
+    const why = el("button", "why", "Why, and its settings");
+    why.type = "button";
+    why.onclick = () => run("/vault");
+    $("vault-list").replaceChildren(el("div", "none", "The vault cannot be reached just now."), why);
     return;
   }
   drawVault();
@@ -1256,6 +1260,8 @@ function took(r, cmd, quiet) {
   if (r.sheet) show(r.sheet, cmd);
   if (r.offered) offer(r.offered);
   if (r.reread && sheetAgain && !$("veil").hidden) run(sheetAgain);
+  // The vault's settings may have changed: the notes under the sessions follow.
+  if (r.sheet?.id === "vault") readVault();
   if (r.flash) trouble(r.flash, true);
   if (r.insert !== undefined) {
     shut();
@@ -1313,7 +1319,9 @@ async function run(text, quiet) {
 // One setting, changed where it stands: a switch for what is on or off, a
 // field for the rest. What is typed is kept when the field is left or Enter is
 // pressed, and what narsil will not have is said and the field put back.
-function setting(s) {
+// `via` is the command that keeps it, when the sheet has one of its own: its
+// answer may be the sheet again, as the change left it.
+function setting(s, via) {
   const row = el("div", "setting filtered");
   const words = el("div", "words");
   const name = el("div", "name");
@@ -1330,14 +1338,24 @@ function setting(s) {
     reset.hidden = !s.changed || s.default == null;
     reset.title = `As narsil comes: ${s.default === "" ? "empty" : s.default}`;
     if (s.kind === "switch") field.setAttribute("aria-checked", s.value);
-    else field.value = s.value;
+    else field.value = field.dataset.was = s.value;
   };
   const keep = async (text) => {
     const asked = text === null ? { path: s.path } : { path: s.path, text };
-    const r = await call("command", { text: `//set ${JSON.stringify(asked)}` });
+    const from = sheetId;
+    const r = await call("command", { text: `${via || "//set"} ${JSON.stringify(asked)}` });
     if (r?.setting) Object.assign(s, r.setting);
     paint();
-    if (r) took({ flash: r.flash, theme: r.theme });
+    if (!r) return;
+    // The sheet as the change left it, unless it was closed meanwhile or another
+    // field is part typed, which drawing it again would lose.
+    const at = document.activeElement;
+    const typing = at?.tagName === "INPUT" && !!at.closest("#sheet-body") && at.value !== at.dataset.was;
+    if (!r.sheet || typing || sheetId !== from || $("veil").hidden) return took({ flash: r.flash, theme: r.theme });
+    const name = at?.dataset?.name;
+    took(r);
+    // The keys stay where they were: on the next field, when Tab left this one.
+    if (name) [...$("sheet-body").querySelectorAll("[data-name]")].find((f) => f.dataset.name === name)?.focus();
   };
   if (s.kind === "switch") {
     field.type = "button";
@@ -1440,7 +1458,7 @@ function block(b) {
     }
     box.appendChild(table);
   } else if (b.type === "settings") {
-    for (const s of b.items) box.appendChild(setting(s));
+    for (const s of b.items) box.appendChild(setting(s, b.via));
   } else if (b.type === "swatches") {
     const grid = el("div", "swatch-grid");
     for (const it of b.items) {
@@ -1860,7 +1878,7 @@ function show(sheet, cmd) {
     if (open && sheet.deeper && sheetCmd) trail.push({ cmd: sheetCmd, at: body.scrollTop, filter: $("sheet-filter").value });
     else if (!sheet.deeper) trail = [];
   }
-  if (cmd) sheetCmd = cmd;
+  if (sheet.cmd || cmd) sheetCmd = sheet.cmd || cmd;
   sheetAgain = sheet.again || null;
   $("sheet").classList.toggle("wide", !!sheet.wide);
   if (!same && sheet.id === "trace") traceAt = { chosen: null, folded: new Set(), failed: false, timer: traceAt.timer };

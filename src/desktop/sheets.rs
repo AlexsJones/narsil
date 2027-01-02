@@ -1414,27 +1414,118 @@ async fn ssh(desk: &Desk, app: &AppHandle, arg: &str) -> Result<Value> {
     }
 }
 
-/// The notes of the Obsidian vault narsil keeps its memory in.
-async fn vault(desk: &Desk, filter: &str) -> Result<Value> {
+/// The Obsidian vault: how it is reached, its settings, each changed where it stands, and
+/// its notes. It opens whether or not a vault is set or in reach, since that is when its
+/// settings are wanted most. `said` is what was just done here, to be said over it.
+async fn vault(desk: &Desk, filter: &str, said: Option<String>) -> Result<Value> {
     let cfg = Config::load(&desk.paths)?;
     let set = cfg.obsidian.vault.trim().to_string();
-    if set.is_empty() {
-        return Ok(flash("no vault is set: `narsil setup` connects one, or [obsidian] vault in config.toml"));
-    }
     let root = crate::util::expand_tilde(&set);
     let (folder, exclude) = (cfg.obsidian.folder.clone(), cfg.obsidian.exclude.clone());
     let at = root.clone();
     // A vault on a drive that does not answer is waited for off the thread that draws.
-    let notes = tauri::async_runtime::spawn_blocking(move || crate::obsidian::Vault::present(&at).then(|| crate::obsidian::Vault::at(at, &folder, &exclude).notes())).await?;
-    let Some(notes) = notes else { return Ok(flash(format!("the vault at {set} is out of reach"))) };
-    let items = notes
-        .iter()
-        .map(|rel| json!({ "title": rel.display().to_string(), "run": format!("//note {}", root.join(rel).display()) }))
+    let (link, notes, known) = tauri::async_runtime::spawn_blocking(move || {
+        let known = crate::obsidian::known_vaults();
+        if at.as_os_str().is_empty() {
+            return (None, None, known);
+        }
+        let link = crate::obsidian::Link::look(&at);
+        let notes = link.there.then(|| crate::obsidian::Vault::at(at, &folder, &exclude).notes());
+        (Some(link), notes, known)
+    })
+    .await?;
+    Ok(vault_shown(&cfg, &root, link.as_ref(), notes.as_deref(), &known, filter, said))
+}
+
+/// The /vault sheet, from what was found. `link` is None when no vault is set, and `notes`
+/// when the vault is not there to be listed.
+fn vault_shown(
+    cfg: &Config,
+    root: &std::path::Path,
+    link: Option<&crate::obsidian::Link>,
+    notes: Option<&[std::path::PathBuf]>,
+    known: &[std::path::PathBuf],
+    filter: &str,
+    said: Option<String>,
+) -> Value {
+    let set = cfg.obsidian.vault.trim();
+    let there = link.is_some_and(|link| link.there);
+    let state = match link {
+        None => "No vault is set".to_string(),
+        Some(link) => {
+            let said = link.describe();
+            let mut letters = said.chars();
+            letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or(said)
+        }
+    };
+    let about = match link {
+        None => "Give its folder under obsidian.vault below, or choose one Obsidian knows.".to_string(),
+        Some(link) => [set.to_string(), link.drive_line()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "),
+    };
+    let mut connection = json!({ "title": state, "sub": about, "on": there, "bad": link.is_some() && !there });
+    if link.is_some() {
+        connection["actions"] = json!([{ "label": "Look again", "run": "//vault-look" }]);
+    }
+    let mut blocks = vec![list("Connection", vec![connection])];
+
+    let items = crate::tui::settings::listing(cfg)
+        .into_iter()
+        .filter(|s| s.path.first().is_some_and(|table| table == "obsidian"))
+        .map(|s| {
+            json!({
+                "name": s.name, "path": s.path, "help": s.help.join(" "), "kind": s.kind, "value": s.value,
+                "default": s.default, "changed": s.default.as_ref().is_some_and(|d| *d != s.value), "at_start": s.at_start,
+            })
+        })
         .collect::<Vec<_>>();
-    let count = items.len();
-    let mut made = sheet("vault", "The vault", vec![if items.is_empty() { text("", "There are no notes in it yet.", false) } else { list("", items) }]);
+    blocks.push(json!({ "type": "settings", "title": "Settings", "items": items, "via": "//vault-set" }));
+
+    // The vaults of the Obsidian app, a click from being the one narsil uses.
+    let offered = known
+        .iter()
+        .map(|path| {
+            let on = !set.is_empty() && path.as_path() == root;
+            let asked = json!({ "path": ["obsidian", "vault"], "text": path.display().to_string() });
+            let mut item = json!({ "title": path.display().to_string(), "on": on });
+            if on {
+                item["badge"] = json!("in use");
+            } else {
+                item["run"] = json!(format!("//vault-set {asked}"));
+            }
+            item
+        })
+        .collect::<Vec<_>>();
+    if !offered.is_empty() {
+        blocks.push(list("Vaults Obsidian knows", offered));
+    }
+
+    let count = notes.map(|notes| notes.len()).unwrap_or(0);
+    blocks.push(match notes {
+        None if link.is_none() => text("Notes", "Its notes are listed here once a vault is set.", false),
+        None => text("Notes", "Its notes are listed here when the vault is in reach again.", false),
+        Some([]) => text("Notes", "There are no notes in it yet.", false),
+        Some(notes) => list(
+            &format!("Notes · {count}"),
+            notes.iter().map(|rel| json!({ "title": rel.display().to_string(), "run": format!("//note {}", root.join(rel).display()) })).collect(),
+        ),
+    });
+
+    let mut made = sheet("vault", "The vault", blocks);
     made["sheet"]["filter"] = json!(filter);
-    made["sheet"]["hint"] = json!(format!("{set} · {count} notes"));
+    made["sheet"]["hint"] = json!("A change is kept in config.toml as it is made, and the daemon reads it at once. Type to find a note or a setting.");
+    // Whatever was done to bring it here, it is /vault that shows it again.
+    made["sheet"]["cmd"] = json!("/vault");
+    if let Some(said) = said {
+        made["flash"] = json!(said);
+    }
+    made
+}
+
+/// Keep one of the vault's settings, as `//set` does, and show the vault as that leaves it.
+async fn vault_keep(desk: &Desk, app: &AppHandle, arg: &str) -> Result<Value> {
+    let kept = config_keep(desk, app, arg).await?;
+    let mut made = vault(desk, "", kept["flash"].as_str().map(String::from)).await?;
+    made["setting"] = kept["setting"].clone();
     Ok(made)
 }
 
@@ -2050,7 +2141,9 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
         }
         "//packcall" => pack_deeper(desk, app, arg).await,
         "/ssh" => ssh(desk, app, arg).await,
-        "/vault" => vault(desk, arg).await,
+        "/vault" => vault(desk, arg, None).await,
+        "//vault-look" => vault(desk, "", Some("looked again".into())).await,
+        "//vault-set" => vault_keep(desk, app, arg).await,
         "/phone" => phone(desk, app, arg).await,
         #[cfg(feature = "k8s")]
         "/kubeconfig" => {
@@ -2126,6 +2219,54 @@ mod tests {
             ok: data.get("failed").is_none(),
             data,
         }
+    }
+
+    #[test]
+    fn the_vault_sheet_has_its_connection_its_settings_and_its_notes() {
+        use crate::obsidian::Link;
+        use std::path::{Path, PathBuf};
+        let mut cfg = Config::default();
+        let known = [PathBuf::from("/home/me/nas/Vault"), PathBuf::from("/home/me/Other")];
+        let titles = |made: &Value| made["sheet"]["blocks"].as_array().unwrap().iter().map(|b| b["title"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+
+        // No vault set: it still opens, with the settings and the vaults there are to choose.
+        let made = vault_shown(&cfg, Path::new(""), None, None, &known, "", None);
+        assert_eq!(titles(&made), ["Connection", "Settings", "Vaults Obsidian knows", "Notes"]);
+        let blocks = &made["sheet"]["blocks"];
+        assert_eq!(blocks[0]["items"][0]["title"], "No vault is set");
+        assert!(blocks[0]["items"][0]["actions"].is_null());
+        let settings = blocks[1]["items"].as_array().unwrap();
+        assert!(settings.iter().any(|s| s["name"] == "obsidian.vault") && settings.iter().all(|s| s["path"][0] == "obsidian"), "{settings:?}");
+        assert_eq!(blocks[1]["via"], "//vault-set");
+        let choose = blocks[2]["items"][0]["run"].as_str().unwrap();
+        let asked: Value = serde_json::from_str(choose.strip_prefix("//vault-set ").unwrap()).unwrap();
+        assert_eq!(asked, json!({ "path": ["obsidian", "vault"], "text": "/home/me/nas/Vault" }));
+
+        // Away: why is said, it can be looked for again, and the settings are still there to change.
+        cfg.obsidian.vault = "/home/me/nas/Vault".into();
+        let root = Path::new("/home/me/nas/Vault");
+        let away = Link { there: false, waiting: false, drive: Some(("10.0.0.7:/vol".into(), "nfs".into())), server: Some(("10.0.0.7".into(), false)) };
+        let made = vault_shown(&cfg, root, Some(&away), None, &known, "", Some("looked again".into()));
+        let blocks = &made["sheet"]["blocks"];
+        let row = &blocks[0]["items"][0];
+        assert_eq!(row["title"], "Away: 10.0.0.7 cannot be reached from this network");
+        assert!(row["sub"].as_str().unwrap().contains("nfs from 10.0.0.7:/vol") && row["bad"] == true, "{row}");
+        assert_eq!(row["actions"][0]["run"], "//vault-look");
+        assert_eq!(blocks[1]["type"], "settings");
+        assert_eq!(blocks[2]["items"][0]["badge"], "in use");
+        assert!(blocks[2]["items"][0]["run"].is_null() && blocks[3]["type"] == "text");
+        assert_eq!(made["flash"], "looked again");
+        assert_eq!(made["sheet"]["cmd"], "/vault");
+
+        // There: its notes, each a click from being read.
+        let there = Link { there: true, ..Default::default() };
+        let notes = [PathBuf::from("People/Ada.md")];
+        let made = vault_shown(&cfg, root, Some(&there), Some(&notes), &[], "ada", None);
+        let blocks = &made["sheet"]["blocks"];
+        assert_eq!(titles(&made), ["Connection", "Settings", "Notes · 1"]);
+        assert_eq!(blocks[0]["items"][0]["title"], "Connected");
+        assert_eq!(blocks[2]["items"][0]["run"], "//note /home/me/nas/Vault/People/Ada.md");
+        assert_eq!(made["sheet"]["filter"], "ada");
     }
 
     #[test]

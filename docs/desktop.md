@@ -130,6 +130,13 @@ with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl
   open the notes they name, the notes that link to it are listed beneath, and it can be named in
   the message, or opened in Obsidian or your editor. Parts of the vault closed to narsil are not
   shown.
+- **`/vault`** is the vault's connection, its settings and its notes in one sheet. The connection
+  says whether the vault is there and, when it is not, why (the machine that serves its drive is
+  named); *Look again* asks now. Every `[obsidian]` setting is changed where it stands, and the
+  vaults the Obsidian app knows are a click from being the one used. The sheet opens with no vault
+  set and with the vault away, which is when its settings are wanted; the notes are under them,
+  and the filter finds a note or a setting. When the vault is out of reach, the pane under the
+  sessions has a way straight to it.
 - **Pasting.** A paste from a terminal (it carried colour codes, or has prompts in it) or a long one
   becomes a chip over the message, with the colour codes and shared indent gone; a click unfolds it,
   and it is sent fenced as output. A copied image becomes a chip with the picture on it and goes to
