@@ -207,6 +207,10 @@ pointer, a path or an address without the brackets and full stops around it, and
 the whole line. What was copied stays lit until the next click or key; Esc lets go of it, and so
 does the interrupt key, which then does nothing else.
 
+Under each prompt you sent are `[copy]` and `[retry]`. `[copy]` copies that prompt. `[retry]` asks
+again: if it never got a reply, it is sent as it stands, images included, rather than copied into
+the transcript a second time. `/resend` does the same for the last prompt that got no reply.
+
 Each fenced code block in a reply from the model has a `[Copy]` tag at the end of its header line,
 after the language name. Click the tag to copy the block's text to the clipboard exactly as the model
 wrote it, without the wrapping the window applies.
@@ -396,7 +400,7 @@ stay in the transcript: change to a model that reads them with `/model` and it i
 Slash commands complete as you type: the rest of the best match shows dimmed, tab or the right arrow
 takes it, and more tabs walk through the others. After `/cd`, tab completes folder names the same way.
 
-`/new` `/clear` `/clearsession` `/sessions` `/resume <id>` `/continue` `/compact` `/goal [objective]`
+`/new` `/clear` `/clearsession` `/sessions` `/resume <id>` `/continue` `/resend` `/compact` `/goal [objective]`
 `/pause` `/budget` `/cleargoal` `/agents` `/back` `/cd <dir>` `/ssh [host [dir] | off]` `/files` `/panel` `/model [text]`
 `/provider [name]` `/memory [query]` `/remember <text>` `/forget <id>` `/trace` `/stats` `/usage`
 `/logs [errors]` `/theme [name]` `/keys` `/config` `/vault` `/mcp` `/packs` `/phone [on | off | pair | forget <phone>]` `/doctor`
@@ -434,7 +438,7 @@ time:
 | | Section | Commands |
 |---|---|---|
 | 1 | Goal | `/goal` `/continue` `/pause` `/budget` `/cleargoal` `/agents` `/back` |
-| 2 | Session | `/new` `/clear` `/clearsession` `/sessions` `/resume` `/title` `/cd` `/ssh` `/compact` `/quit` |
+| 2 | Session | `/new` `/clear` `/clearsession` `/sessions` `/resume` `/title` `/cd` `/ssh` `/compact` `/resend` `/quit` |
 | 3 | Model | `/model` `/provider` `/auto` `/ask` `/voice` |
 | 4 | Memory | `/memory` `/remember` `/forget` `/vault` |
 | 5 | View | `/panel` `/files` `/theme` |
@@ -466,7 +470,7 @@ a new word.
 and theme in use, whether the panel and the file explorer are showing, which of `/auto` and
 `/ask` is on, where the session is working. A command that does not apply as things stand is
 dimmed, the arrows pass over it, and the line says why: `/back` outside a subagent, `/pause`
-with nothing running, `/continue` while it is already working, and what needs a session before
+with nothing running, `/continue` and `/resend` while it is already working, and what needs a session before
 there is one.
 
 **Picking.** A click or enter picks the lit command. One that takes nothing (`/trace`, `/panel`)

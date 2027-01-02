@@ -85,7 +85,7 @@ const fn section(name: &'static str, commands: &'static [&'static str]) -> Secti
 /// offered in when typed by hand is `COMMANDS`' own, and is not this one.
 pub const SECTIONS: &[Section] = &[
     section("Goal", &["/goal", "/continue", "/pause", "/budget", "/cleargoal", "/agents", "/back"]),
-    section("Session", &["/new", "/clear", "/clearsession", "/sessions", "/resume", "/title", "/cd", "/ssh", "/compact", "/quit"]),
+    section("Session", &["/new", "/clear", "/clearsession", "/sessions", "/resume", "/title", "/cd", "/ssh", "/compact", "/resend", "/quit"]),
     section("Model", &["/model", "/provider", "/auto", "/ask", "/voice"]),
     section("Memory", &["/memory", "/remember", "/forget", "/vault"]),
     section("View", &["/panel", "/files", "/theme", "/phone"]),
@@ -815,12 +815,12 @@ mod tests {
             assert!(fills(&COMMANDS[at(name)]).is_some(), "{name} can be told its choice by hand too");
         }
         // Each section fits a window of the usual width, so that nothing in it is out of sight.
-        // Session is the longest of them: with /clearsession and /ssh in it, that is the
-        // width it needs.
+        // Session is the longest of them: with /clearsession, /ssh and /resend in it, that is
+        // the width it needs.
         for (g, s) in SECTIONS.iter().enumerate() {
             let mut bar = Bar::open(&[]);
-            bar.show_section(85, g);
-            assert_eq!(bar.more(85), (false, false), "{}", s.name);
+            bar.show_section(94, g);
+            assert_eq!(bar.more(94), (false, false), "{}", s.name);
         }
     }
 
@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(bar.section(), "Goal");
         bar.turn(width, true);
         assert_eq!((bar.section(), name(&bar)), ("Session", "/new"), "the section's first command is lit");
-        assert_eq!(shown(&bar, width), " /new  /clear  /clearsession  /sessions  /resume  /title  /cd  /ssh  /compact  /quit ");
+        assert_eq!(shown(&bar, 100), " /new  /clear  /clearsession  /sessions  /resume  /title  /cd  /ssh  /compact  /resend  /quit ");
         bar.step(width, true);
         bar.turn(width, false);
         assert_eq!((bar.section(), name(&bar)), ("Goal", "/goal"));

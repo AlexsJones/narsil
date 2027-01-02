@@ -387,6 +387,8 @@ struct App {
     view_h: usize,
     /// The `[Copy]` tags on screen at the last draw: (row, first column, end column, text to copy).
     copy_hits: Vec<(u16, u16, u16, String)>,
+    /// `[copy]` and `[retry]` under a prompt, on screen at the last draw.
+    prompt_hits: Vec<(u16, u16, u16, PromptHit)>,
     /// Where the conversation's text was last drawn, and the first of its laid lines showing there.
     text_at: Rect,
     text_top: usize,
@@ -668,6 +670,13 @@ fn bar_hit(regions: &[BarRegion], column: u16) -> Option<BarHit> {
     regions.iter().find(|(from, to, _)| (*from..*to).contains(&column)).map(|r| r.2)
 }
 
+/// What a click on `[copy]` or `[retry]` under a prompt does.
+#[derive(Clone, Debug, PartialEq)]
+enum PromptHit {
+    Copy(String),
+    Retry(String),
+}
+
 /// The conversation as laid out for a width: see `App::lay_transcript`.
 struct Laid {
     lines: Vec<Line<'static>>,
@@ -675,8 +684,22 @@ struct Laid {
     marks: Vec<Mark>,
     /// Every `[Copy]` tag: (line, first column, end column, text).
     copies: Vec<(usize, u16, u16, String)>,
+    /// `[copy]` and `[retry]` under a prompt: (line, first column, end column, what the click does).
+    acts: Vec<(usize, u16, u16, PromptHit)>,
     /// The message asked after: (its id, its first line, the line after its last).
     target: Option<(i64, usize, usize)>,
+}
+
+/// The line under a prompt, and where `[copy]` and `[retry]` sit on it.
+fn prompt_act_line() -> (Line<'static>, u16, u16, u16, u16) {
+    let style = Style::new().fg(Color::Black).bg(Color::Cyan);
+    let (indent, copy, retry) = ("  ", "[copy]", "[retry]");
+    let copy_from = indent.len() as u16;
+    let copy_to = copy_from + copy.len() as u16;
+    let retry_from = copy_to + 1;
+    let retry_to = retry_from + retry.len() as u16;
+    let line = Line::from(vec![Span::raw(indent), Span::styled(copy, style), Span::raw(" "), Span::styled(retry, style)]);
+    (line, copy_from, copy_to, retry_from, retry_to)
 }
 
 /// What a mouse button pressed on the tab bar does there.
@@ -1466,6 +1489,7 @@ impl App {
             scroll: 0,
             view_h: 20,
             copy_hits: Vec::new(),
+            prompt_hits: Vec::new(),
             text_at: Rect::default(),
             text_top: 0,
             select: None,
@@ -4122,6 +4146,7 @@ impl App {
                     Err(e) => self.error(format!("{e:#}")),
                 }
             }
+            "/resend" => self.resend_prompt(arg).await,
             "/compact" => {
                 let Some(sid) = need_session(self) else { return };
                 self.background("compact", Command::Compact { session: sid });
@@ -4477,13 +4502,14 @@ impl App {
         let running = self.run_state == "running";
         let goal = self.goal.as_ref().map(|g| g.status.as_str()).unwrap_or_default();
         match &self.session {
-            None => off.extend(["/continue", "/compact", "/title", "/pause"].map(|name| (name, "no session yet"))),
+            None => off.extend(["/continue", "/resend", "/compact", "/title", "/pause"].map(|name| (name, "no session yet"))),
             Some(_) => {
                 if !running && goal != "active" {
                     off.push(("/pause", "nothing is running"));
                 }
                 if running && !matches!(goal, "paused" | "blocked") {
                     off.push(("/continue", "already working"));
+                    off.push(("/resend", "already working"));
                 }
             }
         }
@@ -4825,8 +4851,10 @@ impl App {
                     MouseEventKind::ScrollUp => self.scroll_by(3),
                     MouseEventKind::ScrollDown => self.scroll_by(-3),
                     MouseEventKind::Down(MouseButton::Left) => {
-                        self.click(m.column, m.row);
-                        self.press(m.column, m.row);
+                        if !self.prompt_click(m.column, m.row).await {
+                            self.click(m.column, m.row);
+                            self.press(m.column, m.row);
+                        }
                     }
                     MouseEventKind::Drag(MouseButton::Left) if self.drag(m.column, m.row) => {}
                     MouseEventKind::Up(MouseButton::Left) if self.release() => {}
@@ -4873,6 +4901,39 @@ impl App {
                 return;
             }
             self.click_copy(column, row);
+        }
+    }
+
+    /// A left click on `[copy]` or `[retry]` under a prompt. True when that was the click,
+    /// so it is not also the start of a selection.
+    async fn prompt_click(&mut self, column: u16, row: u16) -> bool {
+        if !matches!(self.overlay, Overlay::None) {
+            return false;
+        }
+        let Some(hit) = self.prompt_at(column, row).cloned() else { return false };
+        match hit {
+            PromptHit::Copy(text) => match clipboard::write_clipboard(&text) {
+                Ok(()) => self.flash("copied the prompt"),
+                Err(e) => self.flash(format!("copy failed: {e}")),
+            },
+            PromptHit::Retry(text) => self.resend_prompt(&text).await,
+        }
+        true
+    }
+
+    /// Ask again for `text`, or for the last prompt that got no reply when it is empty.
+    async fn resend_prompt(&mut self, text: &str) {
+        let Some(sid) = self.sid() else {
+            self.flash("no session open yet");
+            return;
+        };
+        match self.conn.call(Command::Resend { session: sid, text: text.to_string() }).await {
+            Ok(v) => {
+                if let Some(said) = v["resent"].as_str() {
+                    self.flash(said);
+                }
+            }
+            Err(e) => self.error(format!("{e:#}")),
         }
     }
 
@@ -5012,6 +5073,10 @@ impl App {
     /// The text behind the `[Copy]` tag at this screen cell, if there is one.
     fn copy_at(&self, column: u16, row: u16) -> Option<&str> {
         self.copy_hits.iter().find(|(r, start, end, _)| *r == row && (*start..*end).contains(&column)).map(|(.., text)| text.as_str())
+    }
+
+    fn prompt_at(&self, column: u16, row: u16) -> Option<&PromptHit> {
+        self.prompt_hits.iter().find(|(r, start, end, _)| *r == row && (*start..*end).contains(&column)).map(|(.., hit)| hit)
     }
 
     /// A left click on a node's box in the /kubenodes window opens it.
@@ -6672,6 +6737,7 @@ impl App {
         let mut marks: Vec<Mark> = Vec::new();
         // Every [Copy] tag in the transcript: (absolute line, first column, end column, text).
         let mut copies: Vec<(usize, u16, u16, String)> = Vec::new();
+        let mut acts: Vec<(usize, u16, u16, PromptHit)> = Vec::new();
         let mut prev_compact = true;
         for e in &mut self.entries {
             if !self.show_thinking && matches!(e.item, Item::Thinking { .. }) {
@@ -6692,6 +6758,19 @@ impl App {
             all.extend(lines.iter().cloned());
             marks.extend(line_marks.iter().cloned());
             copies.extend(boxes.iter().map(|b| (start + b.line, b.col_start, b.col_end, b.text.clone())));
+            if let Item::User { text } = &e.item {
+                let prompt = text.trim_end();
+                if !prompt.is_empty() {
+                    let (line, copy_from, copy_to, retry_from, retry_to) = prompt_act_line();
+                    let at = all.len();
+                    all.push(line);
+                    // The window's own line: a selection across it copies nothing and adds no line.
+                    marks.push(Mark { lead: u16::MAX, cont: Some(String::new()) });
+                    let prompt = prompt.to_string();
+                    acts.push((at, copy_from, copy_to, PromptHit::Copy(prompt.clone())));
+                    acts.push((at, retry_from, retry_to, PromptHit::Retry(prompt)));
+                }
+            }
             prev_compact = compact;
             if let Some(a) = anchor {
                 match &mut target {
@@ -6721,7 +6800,7 @@ impl App {
             all = self.welcome(width);
         }
         marks.resize(all.len(), Mark::default());
-        Laid { lines: all, marks, copies, target }
+        Laid { lines: all, marks, copies, acts, target }
     }
 
     fn draw_transcript(&mut self, f: &mut Frame, area: Rect) {
@@ -6733,7 +6812,7 @@ impl App {
         // first message at or after its anchor.
         let jump = self.jump.take();
         let selected = if self.panel_focus { self.nav_anchors().get(self.panel_sel).copied() } else { None };
-        let Laid { lines: all, marks, copies, target } = self.lay_transcript(width, jump.or(selected));
+        let Laid { lines: all, marks, copies, acts, target } = self.lay_transcript(width, jump.or(selected));
         // Scrolled back, the page being read holds still: what is written meanwhile at the end
         // puts the end further off, and does not move what is on screen.
         if self.scroll > 0 && self.drawn.1 == width {
@@ -6773,6 +6852,14 @@ impl App {
             .map(|(line, col_start, col_end, text)| {
                 let row = inner.y + (line - start) as u16;
                 (row, inner.x + col_start, inner.x + col_end, text)
+            })
+            .collect();
+        self.prompt_hits = acts
+            .into_iter()
+            .filter(|(line, ..)| (start..start + height).contains(line))
+            .map(|(line, col_start, col_end, hit)| {
+                let row = inner.y + (line - start) as u16;
+                (row, inner.x + col_start, inner.x + col_end, hit)
             })
             .collect();
         if let (true, Some((_, first, end))) = (self.panel_focus, target) {
@@ -8643,9 +8730,14 @@ mod tests {
         assert_eq!(a.copy_at(3, 0), None, "past the mark");
         let expected = "bash {\"command\":\"seq 20\"}\n".to_string()
             + &(1..=12).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
-        assert_eq!(a.copy_at(1, 2), Some(expected.as_str()), "the tool's mark copies call and full output");
-        // The wrapped second line of the message is not a button.
-        assert_eq!(a.copy_at(1, 1), None);
+        assert_eq!(a.copy_at(1, 3), Some(expected.as_str()), "the tool's mark copies call and full output");
+        // The line under the prompt is [copy] and [retry], not the mark, and not a code-block copy.
+        assert_eq!(a.copy_at(1, 1), None, "the indent under the prompt is not the mark");
+        assert_eq!(a.prompt_at(1, 0), None, "the mark stays the copy of the whole entry");
+        assert!(matches!(a.prompt_at(3, 1), Some(PromptHit::Copy(t)) if t == "what is the status of nscale serverless prod"));
+        assert!(matches!(a.prompt_at(10, 1), Some(PromptHit::Retry(t)) if t == "what is the status of nscale serverless prod"));
+        assert_eq!(a.prompt_at(2, 1), None, "one cell before [copy]");
+        assert_eq!(a.prompt_at(9, 1), None, "the gap between the tags");
     }
 
     #[tokio::test]
@@ -8659,7 +8751,7 @@ mod tests {
         a.entries.push(Entry::at(Item::Assistant { text: said.into() }, 2));
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(42, 10)).unwrap();
         term.draw(|f| a.draw_transcript(f, f.area())).unwrap();
-        // Rows: "› go on" (0), a gap (1), the reply wrapped over rows 2 to 4. The text starts at column 1.
+        // Rows: "› go on" (0), [copy] [retry] (1), a gap (2), the reply wrapped over rows 3 to 5. The text starts at column 1.
         let lit = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<(u16, u16)> {
             let buf = term.backend().buffer();
             let mut cells = Vec::new();
@@ -8679,35 +8771,35 @@ mod tests {
         // Pressed on the mark of the request and pulled to the end of the reply: both, without
         // the mark, the reply on one line.
         a.on_term(mouse(MouseEventKind::Down(left), 1, 0)).await;
-        a.on_term(mouse(MouseEventKind::Drag(left), 40, 4)).await;
+        a.on_term(mouse(MouseEventKind::Drag(left), 40, 5)).await;
         assert_eq!(a.selected_text().as_deref(), Some(format!("go on\n\n{said}").as_str()));
         term.draw(|f| a.draw_transcript(f, f.area())).unwrap();
         let cells = lit(&term);
         assert!(cells.contains(&(3, 0)) && !cells.contains(&(1, 0)), "the text is lit and the mark is not: {cells:?}");
         assert!(!cells.iter().any(|(_, y)| *y == 1), "an empty line has nothing to light");
-        a.on_term(mouse(MouseEventKind::Up(left), 40, 4)).await;
+        a.on_term(mouse(MouseEventKind::Up(left), 40, 5)).await;
         assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("copied 3 lines to the clipboard"));
         assert!(a.select.as_ref().is_some_and(|s| !s.held), "it stays lit once copied");
         // Pulled backwards, and off the side of the text: the same as forwards.
-        a.on_term(mouse(MouseEventKind::Down(left), 9, 3)).await;
-        a.on_term(mouse(MouseEventKind::Drag(left), 0, 2)).await;
+        a.on_term(mouse(MouseEventKind::Down(left), 9, 4)).await;
+        a.on_term(mouse(MouseEventKind::Drag(left), 0, 3)).await;
         let first_row = said.split_at(said[..40].rfind(' ').unwrap()).0;
         let picked = a.selected_text().expect("a selection");
         assert!(picked.starts_with(first_row) && !picked.contains('\n'), "{picked:?}");
-        a.on_term(mouse(MouseEventKind::Up(left), 0, 2)).await;
+        a.on_term(mouse(MouseEventKind::Up(left), 0, 3)).await;
         // Esc lets go of it and does nothing else; so does the key that would stop the agent.
         a.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))).await;
         assert_eq!(a.select, None);
         term.draw(|f| a.draw_transcript(f, f.area())).unwrap();
         assert!(lit(&term).is_empty());
         // Two presses in one cell take the word there, three the whole line of text.
-        a.on_term(mouse(MouseEventKind::Down(left), 6, 2)).await;
-        a.on_term(mouse(MouseEventKind::Up(left), 6, 2)).await;
-        a.on_term(mouse(MouseEventKind::Down(left), 6, 2)).await;
+        a.on_term(mouse(MouseEventKind::Down(left), 6, 3)).await;
+        a.on_term(mouse(MouseEventKind::Up(left), 6, 3)).await;
+        a.on_term(mouse(MouseEventKind::Down(left), 6, 3)).await;
         assert_eq!(a.selected_text().as_deref(), Some("quick"));
         assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("copied 5 characters to the clipboard"));
-        a.on_term(mouse(MouseEventKind::Up(left), 6, 2)).await;
-        a.on_term(mouse(MouseEventKind::Down(left), 6, 2)).await;
+        a.on_term(mouse(MouseEventKind::Up(left), 6, 3)).await;
+        a.on_term(mouse(MouseEventKind::Down(left), 6, 3)).await;
         assert_eq!(a.selected_text().as_deref(), Some(said));
         // A window over the conversation keeps the mouse to itself.
         a.select = None;

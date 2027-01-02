@@ -81,6 +81,40 @@ impl Tail {
     }
 }
 
+/// Whether `m` is a prompt the user typed, not a tool result or a note narsil wrote.
+fn is_user_prompt(m: &StoredMessage) -> bool {
+    m.role == Role::User
+        && m.kind == MsgKind::Message
+        && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if !text.trim().is_empty()))
+}
+
+/// The last thing the user asked has no reply yet. A failed request leaves the
+/// prompt in the transcript, and a model change adds a note after it; neither
+/// is a reply. Notes are not a prompt either. A tool result means the request
+/// got through, and finishing that turn is `/continue`'s.
+pub fn prompt_unanswered(messages: &[StoredMessage]) -> bool {
+    for m in messages.iter().rev() {
+        if m.kind == MsgKind::Note {
+            continue;
+        }
+        if m.kind == MsgKind::Compaction || m.role == Role::Assistant || (m.role == Role::User && !is_user_prompt(m)) {
+            return false;
+        }
+        if is_user_prompt(m) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `asked` is the text of this prompt: the whole of it, or one text block of it.
+fn prompt_text_is(m: &StoredMessage, asked: &str) -> bool {
+    let asked = asked.trim();
+    !asked.is_empty()
+        && (blocks_text(&m.blocks).trim() == asked
+            || m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.trim() == asked)))
+}
+
 struct RunHandle {
     cancel: CancellationToken,
     /// Set when the run is being paused or the daemon is stopping, as opposed
@@ -467,6 +501,13 @@ impl Engine {
         }
         self.pending_models.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
         self.apply_model(&session, model)?;
+        // The prompt is still in the transcript. Say so here, not in the note the model is sent.
+        if self.store.messages_between(sid, 0, 0, 40).ok().is_some_and(|(msgs, _)| prompt_unanswered(&msgs)) {
+            self.emit(
+                &session,
+                Event::Notice { level: "info".into(), text: format!("the last prompt has no reply yet; /resend asks {model}") },
+            );
+        }
         Ok(true)
     }
 
@@ -1323,6 +1364,57 @@ impl Engine {
         Ok(())
     }
 
+    /// Ask again. Empty `text` is the last prompt that never got a reply, or one
+    /// still queued: it is already stored, so the run starts rather than a second
+    /// copy being sent. Text that is that prompt is the same. Any other text is
+    /// asked again as a new message. One that already has a reply, and was not
+    /// named, is left alone.
+    pub fn resend(self: &Arc<Self>, sid: &str, text: &str) -> Result<&'static str> {
+        if self.is_running(sid) {
+            bail!("the session is already running");
+        }
+        let session = self.store.require_session(sid)?;
+        let asked = text.trim();
+        if !asked.is_empty() && !self.same_pending(sid, asked)? {
+            self.send_user_message(sid, asked, &[])?;
+            return Ok("asking that again");
+        }
+        let queued = self.store.pending_count(sid)? > 0;
+        if !queued {
+            let (msgs, _) = self.store.messages_between(sid, 0, 0, 40)?;
+            if !prompt_unanswered(&msgs) {
+                bail!("the last prompt already has a reply; press up to edit it and send it again");
+            }
+        }
+        // An active goal retries a failed turn itself. A paused one is set going, and its
+        // supervisor asks. Starting a run here as well would race that.
+        if session.kind == "goal"
+            && let Some(goal) = session.goal_id.as_ref().and_then(|g| self.store.goal_get(g).ok().flatten())
+        {
+            match goal.status.as_str() {
+                "active" => return Ok("the goal tries that prompt again itself"),
+                "paused" | "blocked" => {
+                    self.set_goal_status(&goal.id, "active", "resumed to send the prompt again")?;
+                    return Ok("sending that prompt again");
+                }
+                _ => {}
+            }
+        }
+        self.start_run(sid);
+        Ok(if queued { "sending the queued prompt" } else { "sending that prompt again" })
+    }
+
+    /// `asked` is the prompt still waiting: queued and not yet delivered, or the
+    /// last thing asked, which has no reply. Starting the run sends it; a second
+    /// copy would not.
+    fn same_pending(&self, sid: &str, asked: &str) -> Result<bool> {
+        if self.store.pending_texts(sid)?.iter().any(|t| t.trim() == asked) {
+            return Ok(true);
+        }
+        let (msgs, _) = self.store.messages_between(sid, 0, 0, 40)?;
+        Ok(prompt_unanswered(&msgs) && msgs.iter().rev().find(|m| is_user_prompt(m)).is_some_and(|m| prompt_text_is(m, asked)))
+    }
+
     /// Run a session in the background until its turn ends.
     pub fn start_run(self: &Arc<Self>, sid: &str) {
         let this = self.clone();
@@ -1394,7 +1486,11 @@ impl Engine {
                     Err(e) => {
                         run.record("ok", false).record("outcome", "failed").record("error", format!("{e:#}").as_str());
                         tracing::error!(session = %session.id, "session run failed: {e:#}");
-                        this.emit(&session, Event::Notice { level: "error".into(), text: format!("{e:#}") });
+                        let mut text = format!("{e:#}");
+                        if this.store.messages_between(&session.id, 0, 0, 40).ok().is_some_and(|(msgs, _)| prompt_unanswered(&msgs)) {
+                            text.push_str(" The prompt is still here; /resend tries it again.");
+                        }
+                        this.emit(&session, Event::Notice { level: "error".into(), text });
                     }
                 }
                 this.unregister(&session, state);
@@ -2084,5 +2180,33 @@ mod tests {
         assert!(!said("./build.sh; echo exit=$?", "build ok: 14 targets\nexit=0"));
         assert!(!said("cat build.sh", "if x; then exit 37; fi"), "a script that mentions an exit status was not asked for its own");
         assert!(!said("./build.sh", "exit=37"), "only a command that asked for the status");
+    }
+
+    fn said(role: Role, kind: MsgKind, text: &str) -> StoredMessage {
+        StoredMessage { id: 0, role, kind, blocks: vec![Block::Text { text: text.into() }], created_at: 0 }
+    }
+
+    #[test]
+    fn a_prompt_with_no_reply_is_unanswered_and_a_note_is_not_a_reply() {
+        let ask = said(Role::User, MsgKind::Message, "How do I fix my home nas?");
+        assert!(prompt_unanswered(std::slice::from_ref(&ask)), "a failed turn leaves the prompt");
+        let notes = [
+            ask.clone(),
+            said(Role::User, MsgKind::Note, "Recalled: the NAS is at 192.168.1.199"),
+            said(Role::User, MsgKind::Note, "[narsil] The model for this conversation changed from deepseek/deepseek-v4-pro to xai/grok-4.7."),
+        ];
+        assert!(prompt_unanswered(&notes), "a model-change note and a memory note are not a reply");
+        let answered = [ask, said(Role::Assistant, MsgKind::Message, "Give it a DHCP reservation.")];
+        assert!(!prompt_unanswered(&answered), "an assistant reply is a reply");
+        let tool = StoredMessage {
+            id: 0,
+            role: Role::User,
+            kind: MsgKind::Message,
+            blocks: vec![Block::ToolResult { tool_use_id: "t".into(), content: "ok".into(), is_error: false }],
+            created_at: 0,
+        };
+        assert!(!prompt_unanswered(&[tool]), "a tool result means the request got through");
+        assert!(!prompt_unanswered(&[]));
+        assert!(!prompt_unanswered(&[said(Role::User, MsgKind::Note, "only a note")]));
     }
 }

@@ -1,5 +1,6 @@
 package io.github.alexsjones.narsil.ui
 
+import android.content.ClipData
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
@@ -62,9 +63,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -80,6 +84,7 @@ import io.github.alexsjones.narsil.core.ModelChoice
 import io.github.alexsjones.narsil.core.NarsilException
 import io.github.alexsjones.narsil.core.Picture
 import io.github.alexsjones.narsil.picture
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** The most of a tool's output that is shown. The rest is on the computer. */
@@ -137,7 +142,7 @@ fun ChatPage(desk: Desk, id: String, onBack: () -> Unit) {
         snackbarHost = { SnackbarHost(snack) },
     ) { inside ->
         if (c == null) Box(Modifier.fillMaxSize().padding(inside), Alignment.Center) { if (connection !is Connection.Refused) CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp) }
-        else Transcript(c, desk, Modifier.padding(inside))
+        else Transcript(c, desk, online, Modifier.padding(inside))
     }
     when (sheet) {
         "model" -> ModelSheet(desk, c?.session?.model.orEmpty()) { sheet = null }
@@ -164,7 +169,7 @@ private fun GoalLine(goal: io.github.alexsjones.narsil.core.Goal, online: Boolea
 }
 
 @Composable
-private fun Transcript(c: Conversation, desk: Desk, modifier: Modifier) {
+private fun Transcript(c: Conversation, desk: Desk, online: Boolean, modifier: Modifier) {
     // From the end upwards: the latest is where the page opens and where it stays, until it is scrolled away from.
     val list = rememberLazyListState()
     val items = remember(c) { c.items.asReversed() }
@@ -186,7 +191,7 @@ private fun Transcript(c: Conversation, desk: Desk, modifier: Modifier) {
             if (c.running && c.approvals.isEmpty() && c.writing.isBlank() && items.none { it is Item.Tool && it.running }) item("working") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) { Dot(tints.busy, "Working", pulsing = true); Text("Working", color = tints.soft, style = MaterialTheme.typography.bodyMedium) }
             }
-            items(items, key = { it.key }, contentType = { it::class }) { Shown(it) }
+            items(items, key = { it.key }, contentType = { it::class }) { Shown(it, desk, online && !c.running) }
             if (c.more) item("more") { Box(Modifier.fillMaxWidth(), Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) } }
         }
         if (!following) Surface(Modifier.align(Alignment.BottomCenter).padding(10.dp), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest, shadowElevation = 3.dp) {
@@ -196,14 +201,16 @@ private fun Transcript(c: Conversation, desk: Desk, modifier: Modifier) {
 }
 
 @Composable
-private fun Shown(item: Item) = when (item) {
-    is Item.You -> Box(Modifier.fillMaxWidth().padding(start = 40.dp), Alignment.CenterEnd) {
+private fun Shown(item: Item, desk: Desk, canRetry: Boolean) = when (item) {
+    is Item.You -> Column(Modifier.fillMaxWidth().padding(start = 40.dp), horizontalAlignment = Alignment.End) {
         Surface(Modifier.alpha(if (item.sending) 0.55f else 1f), shape = RoundedCornerShape(16.dp), color = tints.mine) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
                 item.pictures.forEach { Text("Picture: $it", style = MaterialTheme.typography.bodySmall, color = tints.soft) }
                 if (item.text.isNotBlank()) SelectionContainer { Text(item.text, style = MaterialTheme.typography.bodyLarge) }
             }
         }
+        // A picture with no text is not offered: empty text would ask for the last unanswered prompt, not this one.
+        if (item.text.isNotBlank()) PromptActs(item, canRetry && !item.sending, desk)
     }
     is Item.Reply -> SelectionContainer { Markdown(item.text, Modifier.fillMaxWidth()) }
     is Item.Thought -> Folded("Thinking") { Text(item.text, style = MaterialTheme.typography.bodySmall, fontStyle = FontStyle.Italic, color = tints.soft) }
@@ -211,6 +218,23 @@ private fun Shown(item: Item) = when (item) {
     is Item.Note -> Text(item.text, style = MaterialTheme.typography.bodySmall, color = if (item.bad) tints.bad else tints.soft)
     is Item.Divider -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         HorizontalDivider(Modifier.weight(1f)); Text(item.text, style = MaterialTheme.typography.labelSmall, color = tints.soft); HorizontalDivider(Modifier.weight(1f))
+    }
+}
+
+/** Copy and Retry under a prompt. Visible, not only while a finger is down: a phone has no hover. */
+@Composable
+private fun PromptActs(item: Item.You, canRetry: Boolean, desk: Desk) {
+    var copied by remember(item.key) { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) { delay(1300); copied = false } }
+    val clip = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    Row {
+        TextButton({
+            scope.launch { clip.setClipEntry(ClipData.newPlainText("prompt", item.text).toClipEntry()); copied = true }
+        }, Modifier.semantics { contentDescription = "Copy" }) {
+            Text(if (copied) "Copied" else "Copy")
+        }
+        if (canRetry) TextButton({ desk.resend(item.text) }, Modifier.semantics { contentDescription = "Retry" }) { Text("Retry") }
     }
 }
 

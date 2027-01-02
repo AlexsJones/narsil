@@ -197,6 +197,17 @@ function draw(row) {
     }
     const acts = el("div", "say-acts");
     acts.appendChild(copier("Copy", body.text));
+    const retry = el("button", "", "Retry");
+    retry.type = "button";
+    retry.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      // The marks stay in: a retry of a prompt with an image sends the image too.
+      call("resend", { text: body.text }).then((r) => {
+        if (r?.flash) trouble(r.flash, true);
+      });
+    };
+    acts.appendChild(retry);
     node.appendChild(acts);
   } else {
     node.className = `row ${kind}`;

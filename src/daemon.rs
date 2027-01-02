@@ -455,6 +455,7 @@ async fn handle(
             Command::Send { session, .. }
             | Command::Interrupt { session }
             | Command::Resume { session }
+            | Command::Resend { session, .. }
             | Command::SetMode { session, .. }
             | Command::SetModel { session, .. }
             | Command::SetDir { session, .. }
@@ -692,6 +693,11 @@ async fn handle(
             }
             engine.start_run(&id);
             Ok(json!({ "resumed": "session" }))
+        }
+        Command::Resend { session, text } => {
+            let id = store.resolve_session(&session)?;
+            let said = engine.resend(&id, &text)?;
+            Ok(json!({ "resent": said }))
         }
         Command::Approve { id, decision } => {
             let decision = match decision.as_str() {

@@ -515,6 +515,7 @@ pub fn admit(cmd: &Command) -> Result<()> {
         | Command::Attach { .. }
         | Command::Interrupt { .. }
         | Command::Resume { .. }
+        | Command::Resend { .. }
         | Command::SetModel { .. }
         | Command::Models
         | Command::Compact { .. }
@@ -1088,6 +1089,7 @@ mod tests {
         yes(Command::SetMode { session: s(), mode: "ask".into() });
         no(Command::SetMode { session: s(), mode: "auto".into() });
         yes(Command::Send { session: s(), text: "hi".into(), images: vec![], pictures: vec![] });
+        yes(Command::Resend { session: s(), text: String::new() });
         no(Command::Send { session: s(), text: "hi".into(), images: vec!["/etc/a.png".into()], pictures: vec![] });
         no(Command::Shell { session: None, place: "/".into(), command: "ls".into(), id: s(), auth_sock: String::new() });
         no(Command::PhonePair);
