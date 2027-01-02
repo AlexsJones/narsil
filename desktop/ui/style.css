@@ -1055,6 +1055,8 @@ tr.open .twist, .twist.open { transform: rotate(90deg); }
 #vault-head svg { transition: transform 0.12s; }
 #vault.open #vault-head svg { transform: rotate(90deg); }
 #vault-count { margin-left: auto; font-weight: 400; color: var(--faint); }
+#vault-list .why { margin: 2px 14px 8px; padding: 0; border: 0; background: none; color: var(--accent); font-size: 12px; text-align: left; cursor: pointer; }
+#vault-list .why:hover { text-decoration: underline; }
 #vault-body { display: none; flex-direction: column; min-height: 0; }
 #vault.open #vault-body { display: flex; }
 #vault.away #vault-find { display: none; }

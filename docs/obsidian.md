@@ -83,6 +83,9 @@ next time it is looked for, within fifteen seconds in the TUI.
   integration off. Closed parts are separated by commas.
 - **memory notes**, **a note per goal** and **look up notes** are switched with `enter`.
 
+In the [desktop application](desktop.md), `/vault` is a sheet with the same connection and
+settings, each changed where it stands, and the vault's notes beneath them.
+
 What is kept is written to `config.toml` and read by the daemon at once; there is no need to
 restart anything. Raise the wait for a vault reached over a slow link (a VPN, a relayed tunnel),
 where a healthy drive can take more than two seconds to answer the first question.
