@@ -136,7 +136,8 @@ with Ctrl, on a Mac it is ⌘ (Ctrl is left to the text's own keys), except Ctrl
   the model; so does an image file dropped on the window, and any other file dropped is named by its
   path.
 - **Copying.** Every reply, message, code block and tool output has a Copy button; Ctrl+Shift+C
-  copies the last reply as it was written.
+  copies the last reply as it was written. A message also has Retry, which asks that prompt again
+  (`/resend` does the same for the last one that got no reply).
 - **`!`** at the start of a message runs it as a shell command where the session is, as in the TUI.
   A message that begins with a path (`/var/log/…`) is a message; a `/word` that is no command is
   said to be none, and what was typed stays in the box.

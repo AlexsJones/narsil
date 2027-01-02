@@ -1340,6 +1340,14 @@ impl Store {
         Ok(())
     }
 
+    /// The text of each input still queued, oldest first.
+    pub fn pending_texts(&self, session_id: &str) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT text FROM pending_inputs WHERE session_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn pending_count(&self, session_id: &str) -> Result<i64> {
         Ok(self.db().query_row(
             "SELECT COUNT(*) FROM pending_inputs WHERE session_id = ?1",

@@ -186,6 +186,12 @@ class Desk(private val scope: CoroutineScope, private val client: Client) {
 
     fun interrupt() = onOpen { client.call("interrupt", "session" to it) }
     fun resume() = onOpen { client.call("resume", "session" to it) }
+
+    /**
+     * Ask again for a prompt already said. No second bubble is put up here: the computer either
+     * starts the one still waiting, pictures included, or appends the message itself.
+     */
+    fun resend(text: String) = onOpen { client.call("resend", "session" to it, "text" to text) }
     fun compact() = onOpen { client.call("compact", "session" to it, patience = 300_000) }
     fun askFirst() = onOpen { client.call("set_mode", "session" to it, "mode" to "ask"); read(it) }
     fun setModel(model: String) = onOpen { client.call("set_model", "session" to it, "model" to model); read(it) }

@@ -26,7 +26,7 @@ use crate::util::{first_line, fmt_age, fmt_tokens};
 pub(super) const ANSWERED: &[&str] = &[
     "/phone",
     "/help", "/?", "/model", "/models", "/provider", "/providers", "/usage", "/stats", "/trace", "/packs", "/sessions", "/resume", "/goals",
-    "/goal", "/memory", "/mem", "/remember", "/forget", "/mcp", "/agents", "/doctor", "/continue", "/c", "/compact", "/pause", "/auto", "/ask",
+    "/goal", "/memory", "/mem", "/remember", "/forget", "/mcp", "/agents", "/doctor", "/continue", "/c", "/resend", "/compact", "/pause", "/auto", "/ask",
     "/title", "/reload", "/new", "/clearsession", "/clear", "/cd", "/quit", "/exit", "/q", "/theme", "/logs", "/config", "/keys", "/budget",
     "/cleargoal", "/back", "/daemonrestart", "/panel", "/files", "/ssh", "/vault", "/kubeconfig", "/kubenodes", "/k8snodes", "/voice",
     "/setup", "/wizard",
@@ -1133,10 +1133,11 @@ pub(super) async fn bar(desk: &Desk, app: &AppHandle, choices: Option<&str>) -> 
     let mut off: Vec<(&str, &str)> = Vec::new();
     let mut state: Vec<(&str, String)> = vec![("/theme", format!("now {}", native::theme_kept(&desk.paths)))];
     match &session {
-        None => off.extend(["/continue", "/compact", "/title", "/pause", "/trace", "/usage", "/stats", "/agents", "/budget", "/back"].map(|name| (name, "no session yet"))),
+        None => off.extend(["/continue", "/resend", "/compact", "/title", "/pause", "/trace", "/usage", "/stats", "/agents", "/budget", "/back"].map(|name| (name, "no session yet"))),
         Some(s) => {
             if running {
                 off.push(("/continue", "already working"));
+                off.push(("/resend", "already working"));
                 off.push(("/compact", "it is working"));
                 off.push(("/cleargoal", "it is working"));
             } else {
@@ -1895,6 +1896,11 @@ pub(super) async fn run(desk: &Desk, app: &AppHandle, typed: &str) -> Result<Val
             let id = need_session(desk).await?;
             let said = desk.conn(app).await?.call(Command::Resume { session: id }).await?;
             Ok(if said["resumed"] == "goal" { flash("goal resumed") } else { json!({}) })
+        }
+        "/resend" => {
+            let id = need_session(desk).await?;
+            let said = desk.conn(app).await?.call(Command::Resend { session: id, text: arg.to_string() }).await?;
+            Ok(flash(said["resent"].as_str().unwrap_or("sending that prompt again")))
         }
         "/compact" => {
             let id = need_session(desk).await?;

@@ -109,6 +109,7 @@ fn manual(keys: &KeyMap) -> Vec<Section> {
                 Row::new("! <command>", "run a shell command yourself, where the session is: on this machine, or on its host over ssh. The frame of the input and its tab turn to say so as soon as ! is typed. What it prints is shown, and the agent finds it there when you next ask something; esc stops one that is running"),
                 Row::new("/cd <directory>", "move this session to another directory (tab completes folder names): its commands, project memory and work plan are then that directory's"),
                 Row::new("/continue", "pick up an interrupted or paused session where it stopped"),
+                Row::new("/resend", "send a prompt again: the last one that got no reply, or the one under [retry]"),
                 Row::new("/compact", "summarize the conversation and start a fresh context"),
             ],
         },

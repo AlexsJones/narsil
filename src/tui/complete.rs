@@ -40,6 +40,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd("/provider", "[name]", "list providers, or one provider's models"),
     cmd("/panel", "", "show or hide the side panel"),
     cmd("/resume", "<session id>", "open a session by id"),
+    cmd("/resend", "", "send the last prompt again, if it got no reply"),
     cmd("/remember", "<text>", "save a global memory"),
     cmd("/reload", "", "re-read config.toml"),
     cmd("/config", "", "edit config.toml: change, reset to defaults, save"),

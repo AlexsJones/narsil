@@ -55,7 +55,10 @@ on before a phone is paired: `/phone pair` says so, and does not turn it on by i
 - **Questions.** When it asks before a command, the whole command is shown, with Allow and Deny.
 - **New session.** Say what to do and in which folder of the computer. *Keep going until it is done*
   makes it a [goal](goals.md).
-- **In a session**, the menu has its plan and subagents, the model, compaction, and its name.
+- **In a session**, the menu has its plan and subagents, the model, compaction, and its name. Under
+  each thing you said are Copy and Retry. Copy puts that text on the clipboard. Retry asks it
+  again: if it never got a reply, it is sent as it stands rather than copied into the transcript a
+  second time. Retry is not there while the session is working, or while the phone is not connected.
 
 The app is connected while it is open. It does not notify you of anything when it is not.
 
@@ -163,6 +166,7 @@ What happens meanwhile is pushed, with no request:
 | `attach` | `id` | Be pushed this session's events. One at a time |
 | `send` | `session`, `text`, `pictures` | Say something. `pictures` is `[{ "name", "data" }]`, `data` in base64 |
 | `interrupt`, `resume`, `compact` | `session` | |
+| `resend` | `session`, `text` | Ask a prompt again. Empty `text` is the last one that got no reply; otherwise that text, and not a second copy when it is the one still waiting. The answer is `{ "resent": "…" }` |
 | `approvals` | | Every question that waits, in every session |
 | `approve` | `id`, `decision` | `allow` or `deny` |
 | `models`, `set_model` | `session`, `model` | |

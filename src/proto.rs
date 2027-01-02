@@ -70,6 +70,14 @@ pub enum Command {
     Interrupt { session: String },
     /// Continue a session from wherever its transcript left off.
     Resume { session: String },
+    /// Ask again for a prompt. Empty `text` is the last one that never got a
+    /// reply; otherwise that text, and not a second copy when it is the one
+    /// still waiting.
+    Resend {
+        session: String,
+        #[serde(default)]
+        text: String,
+    },
     Approve { id: String, decision: String },
     SetMode { session: String, mode: String },
     SetModel { session: String, model: String },

@@ -833,6 +833,17 @@ async fn send(app: AppHandle, desk: State<'_, Desk>, text: String, images: Vec<S
     Ok(json!({ "talk": started }))
 }
 
+/// Ask again for a prompt in the open session. The text is the one under the
+/// button; empty is the last prompt that never got a reply.
+#[tauri::command]
+async fn resend(app: AppHandle, desk: State<'_, Desk>, text: String) -> Result<Value, String> {
+    let Some(id) = desk.talk.lock().await.session.as_ref().map(|s| s.id.clone()) else {
+        return Err("no session open yet".into());
+    };
+    let came = desk.conn(&app).await.map_err(said)?.call(Command::Resend { session: id, text }).await.map_err(said)?;
+    Ok(json!({ "flash": came["resent"] }))
+}
+
 /// A slash command, or what a row of a sheet was clicked for.
 #[tauri::command]
 async fn command(app: AppHandle, desk: State<'_, Desk>, text: String) -> Result<Value, String> {
@@ -1113,7 +1124,7 @@ pub fn run(open: Open) -> Result<()> {
     tauri::Builder::default()
         .manage(desk)
         .invoke_handler(tauri::generate_handler![
-            boot, sessions, open_session, send, new_session, interrupt, approve, command, bar, panel, resync, daemon_state, update_check, update_run, reopen, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of,
+            boot, sessions, open_session, send, resend, new_session, interrupt, approve, command, bar, panel, resync, daemon_state, update_check, update_run, reopen, keep_image, clipboard_image, adopt, thumb, open_link, zoom, vault_notes, vault_find, sessions_find, row_of,
             directories, welcome::setup_questions, welcome::setup_local, welcome::setup_models, welcome::setup_try, welcome::setup_keep, welcome::setup_folder
         ])
         .setup(move |app| {

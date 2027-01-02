@@ -29,7 +29,8 @@ and a full `/model provider/model-id` switches at once. `/provider` lists the pr
 
 A session can change model at any time, including to another provider. The transcript records the
 change, so the new model knows the earlier turns were not its own, and reasoning signed by the old
-model is no longer replayed.
+model is no longer replayed. A request that fails is still in the transcript; `/resend` asks the
+current model for it, and switching model first asks the new one.
 
 In the middle of a turn the change is made at the session's next step: the request in flight
 finishes where it was sent, what it asked for is done, and the next request goes to the new model.
